@@ -1,0 +1,45 @@
+# Local secrets and personal runtime data: database, QQ targets, family/persona, custom stickers, backups
+.env
+.env.*
+!.env.example
+/data/
+*.db
+*.db-*
+*.db.*
+*.sqlite*
+*.log
+*.bak
+*.bak.*
+*.tar.gz
+
+# Python, editors and build output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private, machine-local Windows launch scripts
+/run.ps1
+/启动管理面板.bat
+/admin_launcher.ps1
+
+# Private keys and local certificate bundles
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Additional local analysis caches
+.mypy_cache/
+.pyright/
+.coverage
+htmlcov/

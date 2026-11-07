@@ -1,0 +1,268 @@
+"""集中配置：读 .env / 环境变量，给出所有可调参数。"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import socket
+from dataclasses import dataclass, field
+
+from . import PROJECT_NAME
+
+
+def _default_session() -> str:
+    """OpenCode Go 要求稳定的 session id，用主机名派生一个确定的。"""
+    try:
+        host = socket.gethostname()
+    except Exception:
+        host = "bubblepost-pet"
+    return "ses_" + hashlib.md5(f"{host}|bubblepost-pet".encode("utf-8")).hexdigest()[:24]
+
+
+def load_dotenv(path: str = ".env") -> None:
+    """极简 .env 解析，不覆盖已存在的真实环境变量。"""
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if val.startswith(('"', "'")):
+                quote = val[0]
+                end = val.rfind(quote)
+                if end > 0:
+                    val = val[1:end]
+            elif val.startswith("#") and raw.split("=", 1)[1][:1].isspace():
+                val = ""
+            else:
+                val = re.split(r"\s+#", val, maxsplit=1)[0]
+            if key:
+                os.environ.setdefault(key, val)
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _bool(name: str, default: bool) -> bool:
+    v = str(os.environ.get(name, str(default))).strip().lower()
+    return v in ("1", "true", "yes", "on", "y")
+
+
+def _family(raw: str) -> dict:
+    """FAMILY_ROLES="10001:爸爸,10002:妈妈" -> {"10001": "爸爸", ...}"""
+    out: dict[str, str] = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if ":" in item or "：" in item:
+            item = item.replace("：", ":")
+            qq, name = item.split(":", 1)
+            qq, name = qq.strip(), name.strip()
+            if qq and name:
+                out[qq] = name
+    return out
+
+
+def _hour_range(text: str) -> tuple[float, float]:
+    try:
+        a, b = text.split("-")
+        ah, am = a.strip().split(":")
+        bh, bm = b.strip().split(":")
+        return (int(ah) + int(am) / 60.0, int(bh) + int(bm) / 60.0)
+    except Exception:
+        return (23.5, 7.5)
+
+
+@dataclass
+class Config:
+    # ---- LLM ----
+    api_key: str = ""
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-chat"
+    temperature: float = 0.95
+    max_tokens: int = 900
+    timeout: int = 60
+    session_id: str = ""
+
+    # ---- 人格 ----
+    pet_name: str = PROJECT_NAME
+    owner_name: str = "爸爸"
+    persona_extra: str = ""
+    persona_file: str = "data/persona.md"   # 存在即覆盖内置人设
+    family: dict = field(default_factory=dict)  # QQ号 -> 称呼，如 {"123":"爸爸","456":"妈妈"}
+    family_file: str = "data/family.md"     # 家庭背景，存在即注入
+    family_in_group: bool = True            # 家庭背景是否也带进群聊
+    sticker_dir: str = "data/stickers"      # 放几张图 = 表情包库
+    sticker_chance: float = 0.55            # 闲聊时发表情包的概率
+    face_chance: float = 0.25               # 句尾带 QQ 表情的概率
+
+    # ---- 生活循环 ----
+    tick_seconds: int = 60                 # 状态衰减间隔
+    autonomy_min_minutes: int = 8          # 自主行动最短间隔
+    autonomy_max_minutes: int = 20         # 自主行动最长间隔
+    quiet_hours: tuple[float, float] = (23.5, 7.5)
+    quiet_hours_text: str = "23:30-07:30"
+    proactive_daily_cap: int = 18           # 每天主动搭话上限
+    play_chance: float = 0.45              # 无事可做时自己玩的概率
+    ignore_cooldown_minutes: int = 90      # 被已读不回后的冷静期
+    energy_drain_per_min: float = 0.03     # 醒着每分钟掉多少精力
+    energy_recover_per_min: float = 0.15   # 静默时段每分钟回多少精力
+    hunger_drain_per_min: float = 0.05     # 每分钟掉多少饥饿
+    # 快捷指令加值（管理面板可滑块覆盖，存 state 表 tune_*，即时生效）
+    feed_normal: float = 10.0              # 加餐加餐 / 吃饭吃饭 → 饥饿
+    feed_big: float = 100.0                # 吃大白饭 → 饥饿（封顶 100）
+    rest_normal: float = 10.0              # 充充电 → 精力
+    rest_big: float = 70.0                 # 睡一大觉 → 精力（封顶 100）
+    vision_enabled: bool = True            # 收到图片时是否尝试 vision 识别（模型不支持可关）
+    sticker_collect_chance: float = 0.3    # 别人发纯图表情包时，收藏进自己库里的概率
+    web_fetch_enabled: bool = True         # 消息里带链接时抓网页内容给模型读
+    web_fetch_max_chars: int = 3000        # 正文摘要最多喂多少字
+
+    # ---- 管理面板 ----
+    admin_enabled: bool = False            # 对外开放的管理页（记忆浏览/人格编辑/重启）
+    admin_host: str = "0.0.0.0"
+    admin_port: int = 5800
+    admin_token: str = ""                  # 不填则面板不启动
+
+    # ---- 数据 ----
+    db_path: str = "data/bubblepost-pet.db"
+    history_turns: int = 12                # 上下文保留轮数
+    history_keep: int = 200                # 每个会话最多留多少条历史
+    memory_recall: int = 6                 # 每次召回记忆条数
+    memory_isolation: bool = True          # 群聊/私聊记忆隔离
+    legacy_memory_recall: bool = False     # 是否召回升级前归属不明的老记忆
+
+    # ---- 统计 / OpenCode Go 额度 ----
+    go_plan: str = "go"                    # go | go-plus | go-teams（只影响显示）
+    go_monthly_limit: float = 0.0          # >0 时覆盖模型默认月额度（美元）
+    go_limit_5h_ratio: float = 0.2         # 5 小时窗口 = 月额度 × 20%
+    go_limit_week_ratio: float = 0.5       # 每周窗口 = 月额度 × 50%
+    go_usage_url: str = ""                 # 官方用量接口，留空=用内置官方地址 zen/go/v1/usage
+    go_usage_probe: bool = True            # 没有显式 URL 时是否请求官方用量接口
+    go_usage_cache_seconds: int = 300
+    go_org_id: str = ""                    # 可选：x-opencode-org-id（个人 Key 已绑定工作区，一般不用配）
+    quota_guard: bool = True               # 额度快用完时暂停自主思考
+    quota_guard_ratio: float = 0.95
+    stats_retention_days: int = 180        # usage/event 保留天数
+
+    # ---- 接入 ----
+    adapter: str = "console"               # console | telegram | onebot
+    telegram_token: str = ""
+    telegram_chat_id: str = ""
+    onebot_api: str = "http://127.0.0.1:3000"
+    onebot_listen_host: str = "127.0.0.1"
+    onebot_listen_port: int = 5700
+    onebot_token: str = ""
+    onebot_group_reply: bool = True
+    group_enabled: bool = True
+    group_require_at: bool = True
+    group_proactive_chance: float = 0.4
+    group_allow_ids: tuple[str, ...] = ()
+    group_reply_all_ids: tuple[str, ...] = ()   # 这些群里不用 @ 也回
+    group_reply_chance: float = 0.7              # 免@群里的回复概率
+    group_cooldown: int = 6                      # 同群回复冷却（秒）
+    owner_ids: tuple[str, ...] = ()
+
+    debug: bool = False
+    fields: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        load_dotenv()
+        qh_text = os.environ.get("QUIET_HOURS", "23:30-07:30")
+        return cls(
+            api_key=(os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY", "")).strip(),
+            base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
+            model=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+            temperature=_float("LLM_TEMPERATURE", 0.95),
+            max_tokens=_int("LLM_MAX_TOKENS", 420),
+            timeout=_int("LLM_TIMEOUT", 60),
+            session_id=os.environ.get("LLM_SESSION_ID", "").strip() or _default_session(),
+            pet_name=os.environ.get("PET_NAME", "").strip() or PROJECT_NAME,
+            owner_name=os.environ.get("OWNER_NAME", "爸爸").strip() or "爸爸",
+            persona_extra=os.environ.get("PERSONA_EXTRA", ""),
+            persona_file=os.environ.get("PERSONA_FILE", "data/persona.md"),
+            family=_family(os.environ.get("FAMILY_ROLES", "")),
+            family_file=os.environ.get("FAMILY_FILE", "data/family.md"),
+            family_in_group=_bool("FAMILY_IN_GROUP", True),
+            sticker_dir=os.environ.get("STICKER_DIR", "data/stickers"),
+            sticker_chance=min(1.0, max(0.0, _float("STICKER_CHANCE", 0.55))),
+            face_chance=min(1.0, max(0.0, _float("FACE_CHANCE", 0.25))),
+            tick_seconds=max(10, _int("TICK_SECONDS", 60)),
+            autonomy_min_minutes=max(1, _int("AUTONOMY_MIN_MINUTES", 8)),
+            autonomy_max_minutes=max(2, _int("AUTONOMY_MAX_MINUTES", 20)),
+            quiet_hours=_hour_range(qh_text),
+            quiet_hours_text=qh_text,
+            proactive_daily_cap=max(0, _int("PROACTIVE_DAILY_CAP", 18)),
+            play_chance=min(1.0, max(0.0, _float("PLAY_CHANCE", 0.45))),
+            ignore_cooldown_minutes=max(5, _int("IGNORE_COOLDOWN_MINUTES", 90)),
+            energy_drain_per_min=min(1.0, max(0.0, _float("ENERGY_DRAIN_PER_MIN", 0.03))),
+            energy_recover_per_min=min(2.0, max(0.0, _float("ENERGY_RECOVER_PER_MIN", 0.15))),
+            hunger_drain_per_min=min(1.0, max(0.0, _float("HUNGER_DRAIN_PER_MIN", 0.05))),
+            feed_normal=min(100.0, max(0.0, _float("FEED_NORMAL", 10.0))),
+            feed_big=min(100.0, max(0.0, _float("FEED_BIG", 100.0))),
+            rest_normal=min(100.0, max(0.0, _float("REST_NORMAL", 10.0))),
+            rest_big=min(100.0, max(0.0, _float("REST_BIG", 70.0))),
+            vision_enabled=_bool("VISION_ENABLED", True),
+            sticker_collect_chance=min(1.0, max(0.0, _float("STICKER_COLLECT_CHANCE", 0.3))),
+            web_fetch_enabled=_bool("WEB_FETCH_ENABLED", True),
+            web_fetch_max_chars=max(500, _int("WEB_FETCH_MAX_CHARS", 3000)),
+            admin_enabled=_bool("ADMIN_ENABLED", False),
+            admin_host=os.environ.get("ADMIN_HOST", "0.0.0.0").strip() or "0.0.0.0",
+            admin_port=max(1, _int("ADMIN_PORT", 5800)),
+            admin_token=os.environ.get("ADMIN_TOKEN", "").strip(),
+            db_path=os.environ.get("DB_PATH", "data/bubblepost-pet.db"),
+            history_turns=max(2, _int("HISTORY_TURNS", 12)),
+            history_keep=max(20, _int("HISTORY_KEEP", 200)),
+            memory_recall=max(0, _int("MEMORY_RECALL", 6)),
+            memory_isolation=_bool("MEMORY_ISOLATION", True),
+            legacy_memory_recall=_bool("LEGACY_MEMORY_RECALL", False),
+            go_plan=os.environ.get("GO_PLAN", "go").strip().lower() or "go",
+            go_monthly_limit=max(0.0, _float("GO_MONTHLY_LIMIT", 0.0)),
+            go_limit_5h_ratio=min(1.0, max(0.01, _float("GO_LIMIT_5H_RATIO", 0.2))),
+            go_limit_week_ratio=min(1.0, max(0.01, _float("GO_LIMIT_WEEK_RATIO", 0.5))),
+            go_usage_url=os.environ.get("GO_USAGE_URL", "").strip(),
+            go_usage_probe=_bool("GO_USAGE_PROBE", True),
+            go_usage_cache_seconds=max(30, _int("GO_USAGE_CACHE_SECONDS", 300)),
+            go_org_id=os.environ.get("GO_ORG_ID", "").strip(),
+            quota_guard=_bool("QUOTA_GUARD", True),
+            quota_guard_ratio=min(1.0, max(0.1, _float("QUOTA_GUARD_RATIO", 0.95))),
+            stats_retention_days=max(7, _int("STATS_RETENTION_DAYS", 180)),
+            adapter=os.environ.get("ADAPTER", "console").strip().lower(),
+            telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
+            onebot_api=os.environ.get("ONEBOT_API", "http://127.0.0.1:3000").rstrip("/"),
+            onebot_listen_host=os.environ.get("ONEBOT_LISTEN_HOST", "127.0.0.1"),
+            onebot_listen_port=_int("ONEBOT_LISTEN_PORT", 5700),
+            onebot_token=os.environ.get("ONEBOT_TOKEN", "").strip(),
+            onebot_group_reply=_bool("ONEBOT_GROUP_REPLY", True),
+            group_enabled=_bool("GROUP_ENABLED", True),
+            group_require_at=_bool("GROUP_REQUIRE_AT", True),
+            group_proactive_chance=min(1.0, max(0.0, _float("GROUP_PROACTIVE_CHANCE", 0.4))),
+            group_allow_ids=tuple(
+                x.strip() for x in os.environ.get("GROUP_ALLOW_IDS", "").split(",") if x.strip()
+            ),
+            group_reply_all_ids=tuple(
+                x.strip() for x in os.environ.get("GROUP_REPLY_ALL_IDS", "").split(",") if x.strip()
+            ),
+            group_reply_chance=min(1.0, max(0.0, _float("GROUP_REPLY_CHANCE", 0.7))),
+            group_cooldown=max(0, _int("GROUP_COOLDOWN", 6)),
+            owner_ids=tuple(
+                x.strip() for x in os.environ.get("OWNER_IDS", "").split(",") if x.strip()
+            ),
+            debug=_bool("DEBUG", False),
+        )

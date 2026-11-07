@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="application-name" content="{project_name_en}">
+<title>{title} · {project_name} · {project_name_en}</title>
+<link rel="stylesheet" href="/assets/admin.css?{q}&amp;v={css_version}">
+<script defer src="/assets/admin.js?{q}&amp;v={js_version}"></script></head><body>
+<div class="app">
+<aside class="sidebar">
+<div class="brand"><div class="brand-mark">🐟</div><div class="brand-txt"><span class="brand-name">{project_name}</span><span class="brand-sub">{project_name_en}</span></div></div>
+<div class="nav-label">控制台</div>
+<nav>{nav}</nav>
+<div class="side-foot"><button class="theme-btn" onclick="toggleTheme()" title="切换主题" aria-label="切换主题"><span class="theme-icon">☀</span></button><span class="side-foot-txt">浅色 / 深色</span></div>
+</aside>
+<div class="main">
+<header class="mobile-head">
+<div class="brand"><div class="brand-mark">🐟</div><span class="brand-name">{project_name}</span></div>
+<button class="theme-btn" onclick="toggleTheme()" title="切换主题" aria-label="切换主题"><span class="theme-icon">☀</span></button>
+</header>
+<main class="container">{body}</main>
+</div>
+</div>
+</body></html>

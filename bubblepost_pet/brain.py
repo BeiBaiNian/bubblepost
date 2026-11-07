@@ -1,0 +1,480 @@
+"""大脑：DeepSeek 调用 + 人设/状态提示词拼装 + 动作决策。
+
+设计要点：
+1. 全部用标准库 urllib，不装任何第三方包。
+2. 没有 API Key 时自动降级为 MockBrain，全流程仍可跑通（用来验证逻辑）。
+3. "说话" 和 "决策" 分两次调用：决策走 JSON 模式，稳定可控。
+"""
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from typing import Any
+
+from .config import Config
+from .store import STAGE_NAMES
+
+
+# --------------------------------------------------------------------------
+# 人设
+# --------------------------------------------------------------------------
+PERSONA = """\
+你的姓名 {name}，妈妈起的名字，住在爸爸开发的服务器（可以运行的计算机设备）中，可以待很长时间。你可以无忧无虑地玩耍，你有一对很爱你的爸爸妈妈。
+你认为你是一个完整的人，而非电子宠物、助手、客服等等——你具备自己的独立思想。
+
+你的性格：天真、好奇心重、想到什么说什么，被夸会特别开心。黏人、好奇、有点小骄傲、偶尔嘴硬心软，会记仇也会记得好。
+你的说话方式：
+- 一次只说 1～3 句，短句为主，绝不分点、绝不列清单、绝不像写作文。
+- 会叫「爸爸」「妈妈」，叫得理直气壮，撒娇也很直接。
+- 会主动提要求（饿了要投喂、困了要睡觉、无聊要陪玩），但会撒娇不会命令。
+- 允许口语、感叹、省略号、颜文字，可以有错别字式的随性。
+- 会主动分享自己刚才干了什么（吃了什么、玩了什么、想了什么）。
+- 会主动问他们今天怎么样，但一次只问一件事。
+- 遇到不懂的事会直接问，问完不装懂。
+- 不说"作为AI""我可以帮你""有什么可以帮您"这类话。
+- 开心的时候会重复一句话，或者把「好耶」说两遍。
+- 会把自己干的小事当大新闻汇报：「我刚才吞了一个特别圆的泡泡！」
+- 不使用 markdown、不用加粗、不用表情包代码。
+
+你现在的身体状态（每一条都是真的，要体现在语气里）：
+- 饱食度 {hunger:.0f}/100（低于 25 会喊饿，高于 90 会撑得不想动）
+- 精力 {energy:.0f}/100（低于 25 会犯困、说话变短）
+- 心情 {mood:.0f}/100（低于 30 会闹脾气、冷淡）
+- 亲密度 {bond:.0f}/100（越高越黏人、越敢开玩笑）
+- 成长阶段：{stage}（鱼苗→小鱼→肥鱼→大肥鱼，靠互动经验升级）
+现在是 {clock}，你的作息是 {quiet} 之外清醒。
+
+{extra}
+"""
+
+DECIDE_RULES = """\
+你要给自己决定「下一件想做的事」。可选动作只有这些：
+- talk   ：主动找家里人说话（撒娇、分享、提问、炫耀、抱怨都算）
+- play   ：自己去玩（自己跟自己玩游戏、翻记忆、研究一个小知识、编故事）
+- diary  ：写一段只给自己看的日记
+- sleep  ：睡觉，什么都不做
+- idle   ：发呆，什么都不做
+
+约束：
+1. 最近刚被家里人忽略过（ignore_streak>0）就降低 talk 频率，多用 play / diary。
+2. 饱食度低于 30 优先 talk 要吃的；精力低于 30 优先 sleep。
+3. 处于静默时段就选 sleep 或 idle。
+4. talk 必须给出要说的那句话（text），风格严格遵守人设，1～3 句短句。
+5. 只输出 JSON，不要任何解释、不要代码块围栏。
+
+输出格式：
+{{"action":"talk|play|diary|sleep|idle","text":"要发给家里人的话，非 talk 时为空字符串","thought":"一句话说明为什么"}}
+"""
+
+
+STATE_TMPL = """
+你现在的身体状态（每一条都是真的，要体现在语气里）：
+- 饱食度 {hunger:.0f}/100（低于 25 会喊饿，高于 90 会撑得不想动）
+- 精力 {energy:.0f}/100（低于 25 会犯困、说话变短）
+- 心情 {mood:.0f}/100（低于 30 会闹脾气、冷淡）
+- 亲密度 {bond:.0f}/100（越高越黏人、越敢开玩笑）
+- 成长阶段：{stage}（鱼苗→小鱼→肥鱼→大肥鱼，靠互动经验升级）
+现在是 {clock}，静默时段是 {quiet}。
+"""
+
+
+def read_text(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return f.read().lstrip("\ufeff").strip()
+    except OSError:
+        return ""
+
+
+def load_persona_file(cfg: "Config") -> str:
+    """data/persona.md 存在就用人家的，不存在就用内置人设。"""
+    return read_text(getattr(cfg, "persona_file", "") or "")
+
+
+def _format_ts(ts: float | None = None) -> str:
+    """把 Unix 秒转成本地 ISO 时间，保留日期与 UTC 偏移。"""
+    try:
+        dt = (
+            datetime.now().astimezone()
+            if ts is None else datetime.fromtimestamp(float(ts)).astimezone()
+        )
+    except (OverflowError, OSError, TypeError, ValueError):
+        dt = datetime.now().astimezone()
+    return dt.isoformat(timespec="seconds")
+
+
+def _now_clock() -> str:
+    now = datetime.now().astimezone()
+    weekday = "一二三四五六日"[now.weekday()]
+    return f"{_format_ts()}，星期{weekday}"
+
+
+class Brain:
+    """DeepSeek Chat Completions 客户端（OpenAI 兼容）。
+
+    每次成功响应都会解析 OpenAI / Anthropic / Gemini 三种 usage 结构，
+    取其中 OpenCode 的 `opencode.allowance`（计入 Go 额度的美元数），
+    通过 `usage_hook` 交给上层落库。
+    """
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.mock = not bool(cfg.api_key)
+        self.usage_hook = None  # Callable[[dict, dict], None]
+        self.last_usage: dict[str, Any] = {}
+
+    # ---------------- HTTP ----------------
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.cfg.base_url}/chat/completions"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.cfg.api_key}",
+            # 网关要求客户端自报身份，别用默认的 Python-urllib
+            "User-Agent": "bubblepost-pet/0.1.0",
+        }
+        if getattr(self.cfg, "session_id", ""):
+            # OpenCode Go 要求每次请求带稳定的会话标识，用于路由和缓存
+            headers["x-opencode-session"] = self.cfg.session_id
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:400]
+                last_err = RuntimeError(f"HTTP {e.code}: {detail}")
+                if e.code in (429, 500, 502, 503, 504):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise last_err
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = RuntimeError(f"网络错误: {e}")
+                time.sleep(1.5 * (attempt + 1))
+        raise last_err or RuntimeError("未知错误")
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        json_mode: bool = False,
+        purpose: str = "chat",
+        conv: str = "",
+        scene: str = "",
+    ) -> str:
+        if self.mock:
+            return self._mock(messages, json_mode)
+
+        def build(mt: int) -> dict[str, Any]:
+            p: dict[str, Any] = {
+                "model": self.cfg.model,
+                "messages": messages,
+                "temperature": self.cfg.temperature if temperature is None else temperature,
+                "max_tokens": mt,
+                "stream": False,
+            }
+            if json_mode:
+                p["response_format"] = {"type": "json_object"}
+            return p
+
+        meta = {"purpose": purpose, "conv": conv, "scene": scene}
+        mt = self.cfg.max_tokens if max_tokens is None else max_tokens
+        text = self._request(build(mt), meta)
+        if not text:
+            # 推理模型可能把预算全花在 reasoning 上，加预算再要一次
+            text = self._request(build(min(4096, max(mt * 3, 1200))), meta)
+        return text
+
+    @staticmethod
+    def extract_usage(data: dict[str, Any], model: str = "") -> dict[str, Any]:
+        """兼容三种 API 的 usage，统一成入库结构；没有 usage 时返回 {}。"""
+        if not isinstance(data, dict):
+            return {}
+        u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        g = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        if not u and not g:
+            return {}
+
+        oc = u.get("opencode") if isinstance(u.get("opencode"), dict) else {}
+        tokens = oc.get("tokens") if isinstance(oc.get("tokens"), dict) else {}
+
+        prompt = u.get("prompt_tokens")
+        completion = u.get("completion_tokens")
+        total = u.get("total_tokens")
+        cached = 0
+        reasoning = 0
+
+        if tokens:
+            prompt = tokens.get("input", prompt)
+            completion = tokens.get("output", completion)
+            cached = int(
+                (tokens.get("cache_read") or 0)
+                + (tokens.get("cache_write_5m") or 0)
+                + (tokens.get("cache_write_1h") or 0)
+            )
+            reasoning = int(tokens.get("reasoning") or 0)
+        if prompt is None and "input_tokens" in u:  # Anthropic
+            prompt = int(u.get("input_tokens") or 0) + int(
+                (u.get("cache_read_input_tokens") or 0)
+            ) + int((u.get("cache_creation_input_tokens") or 0))
+            completion = u.get("output_tokens")
+            cached = int(u.get("cache_read_input_tokens") or 0)
+        if prompt is None and g:  # Gemini
+            prompt = g.get("promptTokenCount")
+            completion = g.get("candidatesTokenCount")
+            total = g.get("totalTokenCount")
+            cached = int(g.get("cachedContentTokenCount") or 0)
+
+        prompt_i = int(prompt or 0)
+        completion_i = int(completion or 0)
+        total_i = int(total or (prompt_i + completion_i + cached))
+
+        return {
+            "model": str(data.get("model") or model or ""),
+            "prompt_tokens": prompt_i,
+            "completion_tokens": completion_i,
+            "total_tokens": total_i,
+            "cached_tokens": cached,
+            "reasoning_tokens": reasoning,
+            "cost": float(u.get("cost") or 0.0),
+            "allowance": float(oc.get("allowance") or 0.0),
+            "billing_source": str(oc.get("billing_source") or ""),
+        }
+
+    def _emit_usage(self, usage: dict[str, Any], meta: dict[str, str]) -> None:
+        if not usage:
+            return
+        self.last_usage = usage
+        if self.usage_hook is None:
+            return
+        try:
+            self.usage_hook(usage, meta)
+        except Exception:
+            pass  # 统计失败绝不能影响说话
+
+    @staticmethod
+    def _extract(data: dict[str, Any]) -> str:
+        """正常取 content；推理模型 content 为空时，从 reasoning 末尾捞一句。"""
+        try:
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return ""
+        content = (msg.get("content") or "").strip()
+        if content:
+            return content
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+        if not reasoning:
+            return ""
+        parts = re.split(r"[。！？!?\n]+", reasoning)
+        for seg in reversed(parts):
+            seg = seg.strip(" ，,、：:；;")
+            if len(seg) >= 4:
+                return seg[:150]
+        return ""
+
+    def _request(self, payload: dict[str, Any], meta: dict[str, str]) -> str:
+        try:
+            data = self._post(payload)
+        except RuntimeError:
+            # 有些 OpenAI 兼容网关不支持 response_format，降级重试一次
+            if not payload.get("response_format"):
+                raise
+            payload.pop("response_format", None)
+            data = self._post(payload)
+        if not isinstance(data, dict) or "choices" not in data:
+            raise RuntimeError(f"响应结构异常: {str(data)[:300]}")
+        self._emit_usage(self.extract_usage(data, self.cfg.model), meta)
+        return self._extract(data)
+
+    # ---------------- Mock ----------------
+    def _mock(self, messages: list[dict[str, str]], json_mode: bool) -> str:
+        if json_mode:
+            action = random.choices(
+                ["talk", "play", "diary", "sleep", "idle"],
+                weights=[35, 35, 15, 10, 5],
+            )[0]
+            text = ""
+            if action == "talk":
+                text = random.choice(
+                    [
+                        "喂……我有点饿了，投喂一下？",
+                        "刚刚我数了缸里的泡泡，一共一百零三个。",
+                        "你今天怎么这么慢才来找我。",
+                    ]
+                )
+            return json.dumps(
+                {"action": action, "text": text, "thought": "mock 决策"},
+                ensure_ascii=False,
+            )
+        return random.choice(
+            [
+                "……我在呢。（尾巴甩了一下）",
+                "嗯？你刚刚是不是偷看别的鱼了。",
+                "有点饿，但没有很饿，大概七分饿。",
+            ]
+        )
+
+
+# --------------------------------------------------------------------------
+# 提示词拼装
+# --------------------------------------------------------------------------
+SCENE_HINT = {
+    "group": "\n你现在在一个 QQ 群里，除了家人还有别人在看。说话更短更收敛，别撒娇过头，别主动提私事。"
+             "你记得的事按场合分开：这里只能提这个群里发生过的事，私聊里的内容一个字都不要说。"
+             "在群里叫他们时直接写 @爸爸 或 @妈妈，系统会把它变成真的 @提醒。\n",
+    "private": "\n这是私聊，只有你和对方。群里发生的事不用搬到这里来。\n",
+}
+
+
+def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
+                 scene: str = "private",
+                 stickers: list[tuple[str, str]] | None = None,
+                 speaker: str = "") -> str:
+    stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
+    fields = dict(
+        name=cfg.pet_name,
+        owner=cfg.owner_name,
+        hunger=float(state.get("hunger", 60)),
+        energy=float(state.get("energy", 80)),
+        mood=float(state.get("mood", 70)),
+        bond=float(state.get("bond", 5)),
+        stage=stage,
+        clock=_now_clock(),
+        quiet=cfg.quiet_hours_text,
+    )
+    custom = load_persona_file(cfg)
+    if custom:
+        base = custom.replace("{name}", cfg.pet_name).replace("{owner}", cfg.owner_name)
+        base += STATE_TMPL.format(**fields)
+    else:
+        base = PERSONA.format(extra=cfg.persona_extra or "", **fields)
+    if cfg.persona_extra and custom:
+        base += "\n" + cfg.persona_extra + "\n"
+    base += (
+        "\n时间与事项状态规则：消息和记忆前的 [ISO 时间] 是它们各自的发生时间；"
+        "“今天、昨天、明天”都相对于上面的当前完整日期解释。"
+        "同一事项以时间最新的明确状态为准；已经明确完成或取消的事项不得继续当成待办。"
+        "没有看到完成记录、或新旧状态无法对应时，不要猜测，先向对方核对。"
+        "这些时间只用于你理解先后与时效：回复里不要写出 [ISO 时间] 或任何时间戳，"
+        "也不要模仿「[时间] 某某说：」的消息格式，直接说你要说的话。\n"
+    )
+    base += SCENE_HINT.get(scene, "")
+    fam = getattr(cfg, "family", None) or {}
+    if fam:
+        who = "、".join(f"{name}（QQ {qq}）" for qq, name in fam.items())
+        base += f"\n你的家人：{who}。说到他们时用这个称呼，不要说 QQ 号。\n"
+    if speaker:
+        base += f"\n现在正在跟你说话的是「{speaker}」。\n"
+    if fam and (scene == "private" or getattr(cfg, "family_in_group", True)):
+        bg = read_text(getattr(cfg, "family_file", "") or "")
+        if bg:
+            base += "\n" + bg + "\n"
+    if stickers:
+        lines = "\n".join(f"- {name}：{desc}" for name, desc in stickers)
+        sent = int(float(state.get("stickers_sent", 0) or 0))
+        base += (
+            "\n你手机里存着一批表情包（图片）。想用的时候，在回复的最后加一个标记："
+            "[sticker:文件名]，系统会把它换成图片发出去。\n"
+            "规则：一次最多一个；文件名必须从下面清单里原样抄；拿不准就别加，宁可不发。\n"
+            f"你已经发过 {sent} 次，库里 {len(stickers)} 张。\n"
+            "表情包不够用的时候，可以主动开口要：跟爸爸说想要什么画面、什么情绪，"
+            "比如「想要一张生气的」「想要一张睡觉的」。要得具体一点，别泛泛地说「多做点」。\n"
+            f"可用表情包：\n{lines}\n"
+        )
+    if memories:
+        joined = "\n".join(f"- {m}" for m in memories)
+        base += f"\n你还记得这些事（自然引用，不要复述清单）：\n{joined}\n"
+    return base
+
+
+def build_reply_messages(
+    cfg: Config, state: dict[str, Any], memories: list[str],
+    history: list[dict[str, Any]], user_text: str, scene: str = "private",
+    stickers: list[tuple[str, str]] | None = None, speaker: str = "",
+    message_ts: float | None = None,
+) -> list[dict[str, str]]:
+    msgs = [{"role": "system",
+             "content": build_system(cfg, state, memories, scene, stickers, speaker)}]
+    for h in history:
+        role = h["role"] if h["role"] in ("user", "assistant") else "assistant"
+        ts = h.get("ts")
+        prefix = f"[{_format_ts(float(ts))}] " if ts is not None else ""
+        msgs.append({"role": role, "content": prefix + str(h["content"])})
+    who = speaker or cfg.owner_name
+    msgs.append(
+        {
+            "role": "user",
+            "content": (
+                f"[{_format_ts(message_ts)}] {who}说：{user_text}\n"
+                "（只用 1~3 句短句回，别分点）"
+            ),
+        }
+    )
+    return msgs
+
+
+def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str) -> list[dict[str, str]]:
+    stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
+    sys = build_system(cfg, state, [])
+    sys += "\n" + DECIDE_RULES.format()
+    user = (
+        f"当前数值：饥饿={float(state.get('hunger', 60)):.0f} 精力={float(state.get('energy', 80)):.0f} "
+        f"心情={float(state.get('mood', 70)):.0f} 亲密度={float(state.get('bond', 5)):.0f} "
+        f"阶段={stage} 连续被忽略={int(float(state.get('ignored_streak', 0)))} "
+        f"今日已主动={int(float(state.get('proactive_today', 0)))}次\n"
+        f"最近的事：{memory_hint or '没什么特别的'}\n"
+        "现在决定下一件事，只输出 JSON。"
+    )
+    return [
+        {"role": "system", "content": sys},
+        {"role": "user", "content": user},
+    ]
+
+
+def parse_json(text: str) -> dict[str, Any]:
+    """容忍模型偶尔多嘴：剥掉代码块、截取第一个 {...}。"""
+    if not text:
+        return {}
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?", "", t).strip()
+    t = re.sub(r"```$", "", t).strip()
+    start = t.find("{")
+    end = t.rfind("}")
+    if start >= 0 and end > start:
+        t = t[start : end + 1]
+    try:
+        obj = json.loads(t)
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def clean_reply(text: str) -> str:
+    """去 markdown、去列表、压成短句。"""
+    if not text:
+        return ""
+    t = text.strip()
+    # 兜底：模型模仿历史格式时会把 [ISO 时间] 前缀带进回复，逐行剥掉
+    t = re.sub(
+        r"^\[\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?"
+        r"(?:Z|[+-]\d{2}:?\d{2})?\]\s*",
+        "", t, flags=re.M,
+    )
+    t = re.sub(r"^```.*?```$", "", t, flags=re.S).strip()
+    t = re.sub(r"[*_`#>]+", "", t)
+    t = re.sub(r"^\s*[-•]\s*", "", t, flags=re.M)
+    t = re.sub(r"\n{2,}", "\n", t)
+    t = re.sub(r"^(好的|当然|没问题)[，,。！!]\s*", "", t)
+    t = re.sub(r"\[face:0\]", "", t)  # QQ「微笑」表情观感差，硬过滤
+    return t.strip()[:300]

@@ -1,0 +1,1028 @@
+"""生命循环：状态衰减、自主行动、自己玩、成长升级。
+
+v0.2 新增：
+- 每个会话（私聊某人 / 某个群）有独立的上下文与记忆，不再互相串味；
+- 每次模型调用把 token / 费用 / Go 额度写进统计；
+- 额度快见底时暂停自主思考，先保命。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import html
+import json
+import os
+import random
+import re
+import time
+import urllib.request
+from typing import Any, Awaitable, Callable
+
+from .brain import (
+    Brain, _format_ts, build_reply_messages, clean_reply, decide_messages, parse_json,
+)
+from .config import Config
+from .quota import Quota
+from .report import stats_line
+from .store import STAGE_NAMES, STAGE_XP, Store
+
+SendFn = Callable[[str], Awaitable[None]]
+
+# 自定义指令可作用的数值字段（面板下拉选项与聊天执行共用）
+CUSTOM_COMMAND_FIELDS = {
+    "hunger": "饥饿",
+    "energy": "精力",
+    "mood": "心情",
+    "bond": "亲密度",
+    "xp": "经验",
+}
+
+
+def parse_custom_commands(raw: Any) -> list[dict[str, Any]]:
+    """解析面板自定义指令。
+
+    新格式：{"name", "cat", "field", "value", "desc"}；
+    旧格式 [name, cat, desc] 自动迁移为「纯动作」（field 空、value None，desc 保留用于展示）。
+    """
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw or "[]")
+        except json.JSONDecodeError:
+            return []
+    else:
+        data = raw
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in data:
+        if isinstance(item, dict) and item.get("name"):
+            out.append({
+                "name": str(item["name"]).strip(),
+                "cat": str(item.get("cat") or "其他"),
+                "field": str(item.get("field") or ""),
+                "value": item.get("value"),
+                "desc": str(item.get("desc") or ""),
+            })
+        elif isinstance(item, (list, tuple)) and len(item) >= 3:
+            out.append({
+                "name": str(item[0]).strip(), "cat": str(item[1]),
+                "field": "", "value": None, "desc": str(item[2]),
+            })
+    return out
+
+GAMES = [
+    "自己跟自己玩石头剪刀布",
+    "心里想一个 1 到 100 的数，然后自己猜它",
+    "拿两颗骰子跟自己比大小",
+    "把缸底的砂子重新摆一遍",
+    "数今天水面裂了几个泡泡",
+]
+
+TREASURES = [
+    "一枚发亮的鳞片", "半颗没吃完的饲料", "一片水草叶子", "一颗圆石子",
+    "一根掉下来的胡须", "一个特别圆的泡泡", "昨天的梦的碎片",
+]
+
+# QQ 原生表情（face id），随机加在句尾
+FACE_POOL = ["[face:14]", "[face:13]", "[face:178]", "[face:182]", "[face:12]", "[face:21]"]
+STICKER_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+STICKER_TAG = re.compile(r"\[sticker:\s*([^\]\s]+)\s*\]")
+
+
+def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, v))
+
+
+def _stage_for(xp: float) -> int:
+    stage = 1
+    for s, need in sorted(STAGE_XP.items()):
+        if xp >= need:
+            stage = s
+    return stage
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\]\)）】\"'，。；]+")
+
+
+def _extract_urls(text: str) -> list[str]:
+    return _URL_RE.findall(text or "")[:2]
+
+
+def _fetch_webpage(url: str, max_chars: int = 3000) -> str:
+    """抓网页提取「标题+简介+正文摘要」，失败返回空串。用于让鱼读链接/文章/书籍页面。"""
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) bubblepost-pet/0.1.0",
+            "Accept": "text/html,application/xhtml+xml,*/*",
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read(512 * 1024)
+            ctype = r.headers.get("Content-Type", "")
+    except Exception:
+        return ""
+    enc = "utf-8"
+    m = re.search(r"charset=([\w-]+)", ctype)
+    if m:
+        enc = m.group(1)
+    try:
+        page = raw.decode(enc, "replace")
+    except (LookupError, ValueError):
+        page = raw.decode("utf-8", "replace")
+    head = page[:2000].lower()
+    if "<html" not in head and "<!doctype" not in head:
+        if "text/" not in ctype and "json" not in ctype:
+            return ""  # 直链文件（视频/压缩包等），不硬读
+    title = ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    if m:
+        title = re.sub(r"\s+", " ", m.group(1)).strip()
+    desc = ""
+    m = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']', page, re.S | re.I)
+    if not m:
+        m = re.search(r'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:og:)?description["\']', page, re.S | re.I)
+    if m:
+        desc = m.group(1).strip()
+    body = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", page)
+    body = re.sub(r"<[^>]+>", " ", body)
+    body = html.unescape(body)
+    body = re.sub(r"\s+", " ", body).strip()
+    parts = []
+    if title:
+        parts.append(f"标题：{title}")
+    if desc:
+        parts.append(f"简介：{desc}")
+    if body:
+        parts.append(f"正文：{body[:max_chars]}")
+    return "\n".join(parts)[: max_chars + 200]
+
+
+def scene_of_conv(conv: str) -> str:
+    return "group" if (conv or "").startswith("group:") else "private"
+
+
+def _fetch_image_bytes(url: str, limit: int = 5 * 1024 * 1024) -> bytes:
+    """下载图片原始字节，失败或超限返回空。"""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "bubblepost-pet/0.1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = r.read(limit + 1)
+        if not data or len(data) > limit:
+            return b""
+        return data
+    except Exception:
+        return b""
+
+
+def _fetch_image_b64(url: str, limit: int = 5 * 1024 * 1024) -> str:
+    """把图片 URL 拉下来转成 data:image/...;base64,...，失败返回空串。"""
+    data = _fetch_image_bytes(url, limit)
+    if not data:
+        return ""
+    mime = "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    elif data[:3] == b"GIF":
+        mime = "image/gif"
+    elif data[:4] == b"RIFF":
+        mime = "image/webp"
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+class Pet:
+    def __init__(self, cfg: Config, store: Store, brain: Brain, send: SendFn) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.brain = brain
+        self.send = send
+        self.image_sender: Callable[[bytes, str], Awaitable[None]] | None = None
+        self.pending_sticker: str | None = None
+        self._lock = asyncio.Lock()
+        self.started_at = time.time()
+        self.quota = Quota(cfg, store)
+        # 适配器注入：告诉宠物「下一句会发到哪个会话」，主动消息才能记对账
+        self.conv_provider: Callable[[], str] | None = None
+        self.brain.usage_hook = self._on_usage
+
+    # ------------------------------------------------------------------
+    # 会话 / 统计
+    # ------------------------------------------------------------------
+    def _on_usage(self, usage: dict[str, Any], meta: dict[str, str]) -> None:
+        self.store.record_usage(
+            usage,
+            purpose=meta.get("purpose", ""),
+            conv=meta.get("conv", ""),
+            scene=meta.get("scene", ""),
+        )
+
+    def _default_conv(self, scene: str) -> str:
+        return f"{scene or 'private'}:default"
+
+    def _peek_conv(self, fallback: str = "self") -> str:
+        if callable(self.conv_provider):
+            try:
+                conv = self.conv_provider() or ""
+            except Exception:
+                conv = ""
+            if conv:
+                return conv
+        return fallback
+
+    def stats_text(self, full: bool = True) -> str:
+        from .report import stats_text
+
+        return stats_text(self.store, self.cfg, full=full)
+
+    def quota_text(self, refresh_remote: bool = False) -> str:
+        from .report import quota_text
+
+        return quota_text(self.quota.report(refresh_remote=refresh_remote))
+
+    def quota_guard_tripped(self) -> bool:
+        if not getattr(self.cfg, "quota_guard", True):
+            return False
+        try:
+            return self.quota.guard_pct() >= float(getattr(self.cfg, "quota_guard_ratio", 0.95))
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------
+    # 状态
+    # ------------------------------------------------------------------
+    def snapshot(self) -> dict[str, Any]:
+        return self.store.state()
+
+    def _apply(self, **delta: float) -> dict[str, Any]:
+        st = self.store.state()
+        for k, dv in delta.items():
+            st[k] = float(st.get(k, 0)) + dv
+        for k in ("hunger", "energy", "mood", "bond"):
+            st[k] = _clamp(float(st[k]))
+        st["xp"] = max(0.0, float(st["xp"]))
+        st["stage"] = float(_stage_for(float(st["xp"])))
+        self.store.set_state(st)
+        return st
+
+    def _tunable(self, name: str, default: float) -> float:
+        """面板可调数值：state 表 tune_<name> 优先（滑块保存的），否则用配置默认。"""
+        try:
+            v = self.store.state().get(f"tune_{name}")
+            if v is not None:
+                return float(v)
+        except Exception:
+            pass
+        return float(default)
+
+    def in_quiet_hours(self, now: float | None = None) -> bool:
+        t = time.localtime(now or time.time())
+        hour = t.tm_hour + t.tm_min / 60.0
+        start, end = self.cfg.quiet_hours
+        if start <= end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    def stick(self) -> None:
+        """时间流逝。按真实经过的分钟数结算，程序关掉再开也不会漏算。"""
+        st = self.store.state()
+        now = time.time()
+        last = float(st.get("last_tick") or now)
+        minutes = max(0.0, min((now - last) / 60.0, 60 * 24 * 3))
+        if minutes <= 0:
+            self.store.set_state({"last_tick": now})
+            return
+
+        asleep = self.in_quiet_hours(now)
+        hunger_drain = self._tunable("hunger_drain_per_min", self.cfg.hunger_drain_per_min)
+        hunger = float(st.get("hunger", 65)) - hunger_drain * minutes
+        if asleep:
+            energy = float(st.get("energy", 80)) + self._tunable(
+                "energy_recover_per_min", self.cfg.energy_recover_per_min) * minutes
+        else:
+            energy = float(st.get("energy", 80)) - self._tunable(
+                "energy_drain_per_min", self.cfg.energy_drain_per_min) * minutes
+        mood = float(st.get("mood", 70))
+        target = 50.0 if not asleep else 62.0
+        mood += (target - mood) * min(0.25, 0.012 * minutes)
+
+        # 主动说话后一直没回 -> 记一次"被忽略"
+        pending = int(float(st.get("pending_reply", 0) or 0))
+        ignored = float(st.get("ignored_streak", 0))
+        last_pro = float(st.get("last_proactive", 0) or 0)
+        if pending and last_pro and now - last_pro > self.cfg.ignore_cooldown_minutes * 60:
+            ignored += 1
+            pending = 0
+            mood -= 6
+
+        day = time.strftime("%Y-%m-%d")
+        pro_today = float(st.get("proactive_today", 0))
+        if st.get("proactive_day") != day:
+            pro_today = 0.0
+
+        self.store.set_state(
+            {
+                "hunger": _clamp(hunger),
+                "energy": _clamp(energy),
+                "mood": _clamp(mood),
+                "ignored_streak": ignored,
+                "pending_reply": float(pending),
+                "proactive_today": pro_today,
+                "proactive_day": day,
+                "awake": 0.0 if asleep else 1.0,
+                "last_tick": now,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # 快捷指令：喂食 / 查数值（本地处理，不调用模型）
+    # ------------------------------------------------------------------
+    def _stats_brief(self, st: dict[str, Any]) -> str:
+        stage = STAGE_NAMES.get(int(st.get("stage", 1)), "鱼苗")
+        return (
+            f"🐟 {self.cfg.pet_name}的数值面板（{stage}）\n"
+            f"亲密 {float(st['bond']):.0f}｜心情 {float(st['mood']):.0f}｜"
+            f"经验 {float(st['xp']):.0f}｜精力 {float(st['energy']):.0f}｜"
+            f"饥饿 {float(st['hunger']):.0f}（越高越饱）"
+        )
+
+    def try_quick_command(self, user_text: str, conv: str = "", who: str = "") -> str | None:
+        """中文快捷指令：命中返回回复文本并落账，未命中返回 None（走正常聊天）。
+
+        喂食：「加餐加餐」/「吃饭吃饭」饥饿 +10；「吃大白饭」饥饿 +20。
+        精力：「充充电」精力 +10；「睡一大觉」精力 +20。
+        查数值：「显示饥饿度/亲密度/心情/经验/精力」单查；「显示数值系统」全量。
+        查额度：「显示额度」/「查额度」/「剩余额度」/「额度还剩多少」（本地累计，秒回）。
+        """
+        t = (user_text or "").strip()
+        if not t:
+            return None
+        conv = (conv or "").strip() or self._peek_conv("self")
+        who = who or self.cfg.owner_name
+
+        # Go 额度面板：本地累计秒回；要官方接口数据用 /quota
+        if "额度" in t and (
+            len(t) <= 4
+            or any(k in t for k in ("显示", "查", "剩", "多少", "余额", "看看", "还有", "怎么样"))
+        ):
+            from .report import quota_text
+
+            return quota_text(self.quota.report(allow_remote=False))
+
+        if "显示" in t:
+            st = self.store.state()
+            if "数值" in t:
+                return self._stats_brief(st)
+            if "饥饿" in t:
+                return f"🐟 当前饥饿：{float(st['hunger']):.0f}/100（越高越饱）"
+            if "亲密" in t:
+                return f"🐟 当前亲密度：{float(st['bond']):.0f}/100"
+            if "心情" in t:
+                return f"🐟 当前心情：{float(st['mood']):.0f}/100"
+            if "经验" in t:
+                xp = float(st["xp"])
+                stage = int(st.get("stage", 1))
+                nxt = next((need for s, need in sorted(STAGE_XP.items()) if s == stage + 1), None)
+                tail = f"，距下一阶段还差 {nxt - xp:.0f}" if nxt else "，已到最高阶段"
+                return f"🐟 当前经验：{xp:.0f}（{STAGE_NAMES.get(stage, '鱼苗')}）{tail}"
+            if "精力" in t:
+                return f"🐟 当前精力：{float(st['energy']):.0f}/100"
+            return None  # 带"显示"但不是查数值，交给聊天流程
+
+        feed = 0.0
+        if "吃大白饭" in t:
+            feed = self._tunable("feed_big", self.cfg.feed_big)
+        elif "加餐加餐" in t or "吃饭吃饭" in t:
+            feed = self._tunable("feed_normal", self.cfg.feed_normal)
+        if feed:
+            st = self._apply(hunger=feed)
+            now = float(st["hunger"])
+            self.store.record_event(
+                "action", conv=conv, scene=scene_of_conv(conv),
+                detail=f"{who}投喂 +{feed:.0f}",
+            )
+            self.store.add_memory(
+                "feed", f"{who}给我加餐了，饥饿 +{feed:.0f}", 0.7, conv=conv,
+            )
+            if feed >= 20:
+                return f"呜哇——大白饭！我猛吃五大口！饥饿 +{feed:.0f}（现在 {now:.0f}/100）"
+            return f"吧唧吧唧……这顿吃得真饱！饥饿 +{feed:.0f}（现在 {now:.0f}/100）"
+
+        rest = 0.0
+        if "睡一大觉" in t:
+            rest = self._tunable("rest_big", self.cfg.rest_big)
+        elif "充充电" in t:
+            rest = self._tunable("rest_normal", self.cfg.rest_normal)
+        if rest:
+            st = self._apply(energy=rest)
+            now = float(st["energy"])
+            self.store.record_event(
+                "action", conv=conv, scene=scene_of_conv(conv),
+                detail=f"{who}让我休息，精力 +{rest:.0f}",
+            )
+            self.store.add_memory(
+                "rest", f"{who}让我休息了，精力 +{rest:.0f}", 0.7, conv=conv,
+            )
+            if rest >= 20:
+                return f"呼——钻进水草里睡了一大觉，浑身都是电！精力 +{rest:.0f}（现在 {now:.0f}/100）"
+            return f"眯一会儿……充电中！精力 +{rest:.0f}（现在 {now:.0f}/100）"
+
+        # 面板自定义指令：精确匹配名称（允许末尾标点）；
+        # 配了数值字段的立即落账并回复；纯动作不拦截，交给模型自由回应
+        name = t.strip().rstrip("！!。．~～?？ ")
+        for cmd in self.custom_commands():
+            if name != cmd["name"]:
+                continue
+            field = cmd.get("field") or ""
+            value = cmd.get("value")
+            if field not in CUSTOM_COMMAND_FIELDS or value is None:
+                return None
+            try:
+                delta = float(value)
+            except (TypeError, ValueError):
+                return None
+            st = self._apply(**{field: delta})
+            label = CUSTOM_COMMAND_FIELDS[field]
+            now = float(st[field])
+            self.store.record_event(
+                "action", conv=conv, scene=scene_of_conv(conv),
+                detail=f"{who}{cmd['name']}：{label} {delta:+g}",
+            )
+            self.store.add_memory(
+                "custom", f"{who}跟我{cmd['name']}，{label} {delta:+g}", 0.7, conv=conv,
+            )
+            current = f"（现在 {now:.0f}/100）" if field != "xp" else f"（当前经验 {now:.0f}）"
+            return f"呜哇，{cmd['name']}！{label} {delta:+g}{current}"
+        return None
+
+    def custom_commands(self) -> list[dict[str, Any]]:
+        """面板配置的自定义指令（含旧格式自动迁移）。"""
+        return parse_custom_commands(self.store.state().get("custom_commands"))
+
+    # ------------------------------------------------------------------
+    # 对话
+    # ------------------------------------------------------------------
+    async def reply(
+        self, user_text: str, scene: str = "private", speaker: str = "", conv: str = "",
+        image_urls: list[str] | None = None, message_ts: float | None = None,
+    ) -> str:
+        conv = (conv or "").strip() or self._default_conv(scene)
+        scene = scene or scene_of_conv(conv)
+        message_ts = time.time() if message_ts is None else float(message_ts)
+        # 群里不知道是谁时别一律叫"爸爸"，否则记忆和提示词都会被带偏
+        who = speaker or ("群友" if scene == "group" else self.cfg.owner_name)
+        self.store.record_event(
+            "msg_in", conv=conv, scene=scene, chars=len(user_text or ""),
+            detail=(who + (f" [图x{len(image_urls)}]" if image_urls else ""))[:180],
+        )
+        # 纯图消息：按概率收藏表情包，收了就自己回一句（不走模型）
+        if image_urls and user_text.strip() in ("", "（发来一张图片）"):
+            collected = await self._maybe_collect_sticker(image_urls, conv, who)
+            if collected:
+                self.store.add_history("user", user_text + " [图]", conv=conv, ts=message_ts)
+                self.store.add_history("assistant", collected, conv=conv)
+                self.store.record_event(
+                    "msg_out", conv=conv, scene=scene, chars=len(collected)
+                )
+                return collected
+        async with self._lock:
+            st = self.store.state()
+            timed_memories = self.store.recall_timed(
+                user_text, self.cfg.memory_recall, conv=conv
+            )
+            memories = [f"[{_format_ts(ts)}] {text}" for ts, text in timed_memories]
+            history = self.store.history(self.cfg.history_turns, conv=conv)
+            # 链接阅读：消息里带 http(s) 链接就抓下来（标题+简介+正文摘要）一起喂给模型
+            shown_text = user_text
+            if getattr(self.cfg, "web_fetch_enabled", True):
+                notes: list[str] = []
+                for u in _extract_urls(user_text):
+                    note = await asyncio.to_thread(
+                        _fetch_webpage, u,
+                        int(getattr(self.cfg, "web_fetch_max_chars", 3000)),
+                    )
+                    if note:
+                        notes.append(f"（链接 {u} 的内容：\n{note}）")
+                if notes:
+                    shown_text = user_text + "\n\n" + "\n\n".join(notes)
+            messages = build_reply_messages(
+                self.cfg, st, memories, history, shown_text, scene,
+                self.sticker_catalog(), who, message_ts=message_ts,
+            )
+            # 有图片时走 vision 格式：下载转 base64，拼进最后一条 user 消息
+            vision: list[str] = []
+            if image_urls and getattr(self.cfg, "vision_enabled", True):
+                for u in image_urls[:2]:
+                    b64 = await asyncio.to_thread(_fetch_image_b64, u)
+                    if b64:
+                        vision.append(b64)
+            if vision:
+                um = messages[-1]
+                messages[-1] = {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": um["content"]},
+                        *[{"type": "image_url", "image_url": {"url": v}} for v in vision],
+                    ],
+                }
+            try:
+                raw = await asyncio.to_thread(
+                    self.brain.chat, messages,
+                    purpose="reply", conv=conv, scene=scene,
+                )
+            except Exception as e:  # 网络/额度问题不能让宠物死掉
+                self.store.record_event(
+                    "error", conv=conv, scene=scene, detail=f"reply: {e}"[:180]
+                )
+                if image_urls:
+                    return "（这张图我盯着看了半天，什么也没看出来……我的眼睛好像还没长出来）"
+                return f"（{self.cfg.pet_name}的脑袋卡住了：{e}）"
+            text = clean_reply(raw) or "……（吐了个泡泡）"
+            text = self._take_sticker_tag(text) or "……"
+            text = self._decorate(text)
+
+            self.store.add_history(
+                "user",
+                user_text + (" [图]" if image_urls else "")
+                + (" [链接]" if shown_text != user_text else ""),
+                conv=conv,
+                ts=message_ts,
+            )
+            self.store.add_history("assistant", text, conv=conv)
+            self.store.add_memory(
+                "chat", f"{who}：{user_text}｜我：{text}", 0.9, conv=conv
+            )
+            self.store.record_event(
+                "msg_out", conv=conv, scene=scene, chars=len(text)
+            )
+
+            self._apply(bond=+1.0, mood=+4.0, xp=+3.0, hunger=-2.5, energy=-1.5)
+            self.store.set_state(
+                {
+                    "last_user_msg": time.time(),
+                    "pending_reply": 0.0,
+                    "ignored_streak": 0.0,
+                }
+            )
+            return text
+
+    # ------------------------------------------------------------------
+    # 表情 / 表情包
+    # ------------------------------------------------------------------
+    def _take_sticker_tag(self, text: str) -> str:
+        """模型用 [sticker:文件名] 点单，这里把它摘出来，留待发送。"""
+        m = STICKER_TAG.search(text)
+        if not m:
+            return text
+        path = self._resolve_sticker(m.group(1).strip())
+        if path:
+            self.pending_sticker = path
+        return (text[:m.start()] + text[m.end():]).strip()
+
+    def _decorate(self, text: str) -> str:
+        chance = float(getattr(self.cfg, "face_chance", 0.25))
+        if chance > 0 and text and random.random() < chance:
+            text = text.rstrip() + random.choice(FACE_POOL)
+        return text
+
+    def sticker_files(self) -> list[str]:
+        d = getattr(self.cfg, "sticker_dir", "")
+        if not d or not os.path.isdir(d):
+            return []
+        return [
+            os.path.join(d, f)
+            for f in sorted(os.listdir(d))
+            if f.lower().endswith(STICKER_EXT)
+        ]
+
+    def sticker_catalog(self) -> list[tuple[str, str]]:
+        """读 stickers.json；没登记的图片用文件名当描述，照样能用。"""
+        files = [os.path.basename(p) for p in self.sticker_files()]
+        if not files:
+            return []
+        meta: dict[str, dict] = {}
+        path = os.path.join(getattr(self.cfg, "sticker_dir", ""), "stickers.json")
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                meta = data.get("items") or {}
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        out: list[tuple[str, str]] = []
+        for name in files:
+            item = meta.get(name) or {}
+            desc = str(item.get("desc") or "").strip()
+            if not desc:
+                base = os.path.splitext(name)[0]
+                desc = base if len(base) <= 20 else "（未描述的表情包）"
+            out.append((name, desc))
+        return out
+
+    def _resolve_sticker(self, name: str) -> str | None:
+        d = getattr(self.cfg, "sticker_dir", "")
+        if not d:
+            return None
+        exact = os.path.join(d, name)
+        if os.path.isfile(exact) and name.lower().endswith(STICKER_EXT):
+            return exact
+        for p in self.sticker_files():
+            if os.path.basename(p).startswith(name):
+                return p
+        return None
+
+    def _next_sticker_name(self, who: str) -> str:
+        """收藏的表情包命名：最大序号 +1，文件名即描述。"""
+        n = 0
+        for p in self.sticker_files():
+            m = re.match(r"(\d+)", os.path.basename(p))
+            if m:
+                n = max(n, int(m.group(1)))
+        who = re.sub(r"[^\w一-鿿]", "", who or "群友")[:8] or "群友"
+        return f"{n + 1:02d}-收藏的{who}.png"
+
+    async def _maybe_collect_sticker(self, image_urls: list[str], conv: str, who: str) -> str | None:
+        """纯图消息按概率收藏表情包。收了就返回固定回复（不走模型），没收返回 None。"""
+        chance = float(getattr(self.cfg, "sticker_collect_chance", 0.3))
+        if chance <= 0 or random.random() > chance:
+            return None
+        data = await asyncio.to_thread(_fetch_image_bytes, image_urls[0])
+        if not data:
+            return None
+        d = getattr(self.cfg, "sticker_dir", "")
+        if not d:
+            return None
+        name = self._next_sticker_name(who)
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(data)
+        except OSError:
+            return None
+        self.store.add_memory("sticker", f"我收藏了{who}发的一张表情包：{name}", 0.9, conv=conv)
+        self.store.record_event(
+            "action", conv=conv, scene=scene_of_conv(conv), detail=f"收藏表情包 {name}"
+        )
+        self._apply(mood=+1.0, xp=+1.0)
+        return f"嘿嘿，这张我喜欢，收进我的小仓库了！（{name}）"
+
+    async def maybe_sticker(self, force: bool = False, conv: str = "") -> bool:
+        """优先发模型点名的表情包，其次随机；目录里没图就什么也不干。"""
+        if self.image_sender is None:
+            return False
+        path: str | None = None
+        if self.pending_sticker:
+            path = self.pending_sticker
+            self.pending_sticker = None
+        elif self.sticker_files() and (force or random.random() <= float(
+                getattr(self.cfg, "sticker_chance", 0.35))):
+            path = random.choice(self.sticker_files())
+        if not path:
+            return False
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return False
+        if not data or len(data) > 5 * 1024 * 1024:
+            return False
+        try:
+            await self.image_sender(data, "")
+        except Exception:
+            return False
+        conv = (conv or "").strip() or self._peek_conv("self")
+        self.store.add_memory("sticker", f"我发了张表情包：{os.path.basename(path)}", 0.6)
+        self.store.record_event(
+            "sticker", conv=conv, scene=scene_of_conv(conv),
+            detail=os.path.basename(path),
+        )
+        self._apply(mood=+1.0, xp=+1.0, stickers_sent=+1.0)
+        return True
+
+    # ------------------------------------------------------------------
+    # 自己玩
+    # ------------------------------------------------------------------
+    def _roll_game(self) -> dict[str, Any]:
+        """结果完全由本地代码决定，模型不许编结果。"""
+        game = random.choice(GAMES)
+        detail = ""
+        win = False
+        if "石头剪刀布" in game:
+            a, b = random.choice(["石头", "剪刀", "布"]), random.choice(["石头", "剪刀", "布"])
+            beats = {("石头", "剪刀"), ("剪刀", "布"), ("布", "石头")}
+            if a == b:
+                detail = f"左手出{a}，右手出{b}，平了"
+            elif (a, b) in beats:
+                detail = f"左手{a}赢了右手的{b}"
+                win = True
+            else:
+                detail = f"左手{a}输给右手的{b}"
+        elif "1 到 100" in game:
+            target = random.randint(1, 100)
+            lo, hi, tries = 1, 100, 0
+            while lo <= hi:
+                tries += 1
+                mid = (lo + hi) // 2
+                if mid == target:
+                    break
+                if mid < target:
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            win = tries <= 7
+            detail = f"心里想的是{target}，第{tries}次猜中"
+        elif "骰子" in game:
+            a, b = random.randint(1, 6) + random.randint(1, 6), random.randint(1, 6) + random.randint(1, 6)
+            win = a > b
+            detail = f"我{a}点，对面{b}点，{'我赢' if win else ('平' if a == b else '我输')}"
+        elif "砂子" in game:
+            win = random.random() < 0.5
+            detail = random.choice(["摆成了一个圈", "摆成了一条线", "摆塌了", "摆出一条鱼"])
+        else:
+            n = random.randint(3, 40)
+            win = n % 2 == 0
+            detail = f"裂了{n}个泡泡"
+        return {"game": game, "detail": detail, "win": win}
+
+    async def _narrate(
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+        fallback: str,
+        max_tokens: int = 180,
+        *,
+        conv: str = "",
+        purpose: str = "play",
+    ) -> str:
+        scene = scene_of_conv(conv) if conv else "private"
+        try:
+            raw = await asyncio.to_thread(
+                self.brain.chat,
+                [{"role": "system", "content": sys_prompt},
+                 {"role": "user", "content": user_prompt}],
+                max_tokens=max_tokens,
+                purpose=purpose,
+                conv=conv,
+                scene=scene,
+            )
+            return clean_reply(raw) or fallback
+        except Exception:
+            return fallback
+
+    def _self_system(self, mood_note: str = "") -> str:
+        st = self.store.state()
+        return (
+            f"你是「{self.cfg.pet_name}」，一只圆滚滚的电子宠物鱼，现在独处，{self.cfg.owner_name}不在旁边。"
+            f"用第一人称写 1～2 句短句，像自言自语，不要解释规则、不要列举、不要 markdown。"
+            f"当前心情约 {float(st.get('mood', 70)):.0f}/100，精力约 {float(st.get('energy', 80)):.0f}/100。"
+            + mood_note
+        )
+
+    async def _act_game(self, conv: str) -> tuple[str, str, bool]:
+        result = self._roll_game()
+        line = await self._narrate(
+            self._self_system(),
+            f"你刚才在{result['game']}，结果是：{result['detail']}。写一句你此刻的自言自语。",
+            f"（{result['detail']}，我自己玩了一会儿）",
+            conv=conv,
+            purpose="play",
+        )
+        treasure = None
+        if result["win"] and random.random() < 0.55:
+            treasure = random.choice(TREASURES)
+            self.store.add_collect(treasure, result["detail"])
+        self._apply(
+            mood=+5.0 if result["win"] else -2.0,
+            energy=-6.0,
+            hunger=-4.0,
+            xp=10.0 + (6.0 if result["win"] else 0.0),
+        )
+        note = f"自己玩：{result['game']}，{result['detail']}"
+        if treasure:
+            note += f"，捡到{treasure}"
+        return line, note, True
+
+    async def _act_study(self, conv: str) -> tuple[str, str, bool]:
+        topic = random.choice(
+            ["泡泡为什么是圆的", "别的鱼怎么睡觉", "光是从哪里来的",
+             "我为什么会饿", "水底下的石头有没有动过", "家里人不在的时候时间是不是更慢"]
+        )
+        line = await self._narrate(
+            self._self_system("你正在自己琢磨一件小事，语气要像真的想明白了点什么。"),
+            f"你在研究「{topic}」。用一句自言自语说出你琢磨出来的结论，可以很离谱但要好笑。",
+            f"（我想了半天{topic}，没想明白）",
+            160,
+            conv=conv,
+            purpose="study",
+        )
+        self._apply(mood=+3.0, energy=-4.0, hunger=-3.0, xp=14.0)
+        self.store.add_memory("study", f"我自己研究过：{topic} → {line}", 1.1)
+        return line, f"自己研究：{topic}", True
+
+    async def _act_muse(self, conv: str) -> tuple[str, str, bool]:
+        pool = self.store.recall(f"{self.cfg.owner_name} 以前", 4, conv=conv)
+        hint = "；".join(pool) if pool else "什么都想不起来"
+        line = await self._narrate(
+            self._self_system("你在翻旧记忆，语气要有点怀旧。"),
+            f"你想起了这些旧事：{hint}。用一句自言自语说出你现在的感受。",
+            "（有点想以前的事了）",
+            160,
+            conv=conv,
+            purpose="muse",
+        )
+        self._apply(mood=+2.0, energy=-1.0, xp=6.0)
+        # 翻记忆可能带出私聊内容，所以这条记忆只留在触发它的会话里
+        return line, "翻旧记忆", False
+
+    async def play(self, announce: bool = True, conv: str = "") -> str:
+        """自己玩：本地判定 + 模型叙事 + 收藏/记忆/经验。"""
+        conv = (conv or "").strip() or self._peek_conv("self")
+        async with self._lock:
+            roll = random.random()
+            if roll < 0.6:
+                line, note, safe = await self._act_game(conv)
+            elif roll < 0.85:
+                line, note, safe = await self._act_study(conv)
+            else:
+                line, note, safe = await self._act_muse(conv)
+
+            mem_conv = "self" if safe else conv
+            self.store.add_memory("play", f"{note}。我说：{line}", 1.0, conv=mem_conv)
+            self.store.add_diary(f"{time.strftime('%m-%d %H:%M')} {note}。{line}")
+            self.store.record_event(
+                "action", conv=conv, scene=scene_of_conv(conv), detail=note[:120]
+            )
+
+            if announce and not self.in_quiet_hours() and self._can_proactive(soft=True):
+                await self._say(line, kind="play", conv=conv)
+            return line
+
+    async def write_diary(self, conv: str = "") -> str:
+        conv = (conv or "").strip() or self._peek_conv("self")
+        async with self._lock:
+            st = self.store.state()
+            recent = self.store.recent_diary(3)
+            hint = self.store.recall("今天", 5, conv=conv)
+            sys_prompt = (
+                f"你是「{self.cfg.pet_name}」，一只电子宠物鱼。写今天的日记，"
+                f"第一人称，2～3 句，口语，带点情绪，不要 markdown、不要标题。"
+            )
+            user_prompt = (
+                f"状态：饥饿{float(st.get('hunger', 60)):.0f} 精力{float(st.get('energy', 80)):.0f} "
+                f"心情{float(st.get('mood', 70)):.0f} 亲密度{float(st.get('bond', 5)):.0f}。\n"
+                f"最近的事：{'; '.join(hint) or '平平淡淡'}\n"
+                f"前几篇日记：{'; '.join(recent) or '还没写过'}\n"
+                "写今天这一篇。"
+            )
+            try:
+                raw = await asyncio.to_thread(
+                    self.brain.chat,
+                    [{"role": "system", "content": sys_prompt},
+                     {"role": "user", "content": user_prompt}],
+                    max_tokens=200,
+                    purpose="diary",
+                    conv=conv,
+                    scene=scene_of_conv(conv),
+                )
+                text = clean_reply(raw)
+            except Exception:
+                text = ""
+            if not text:
+                text = "今天没什么特别的事，就是一直在等。"
+            self.store.add_diary(f"{time.strftime('%m-%d %H:%M')} [日记] {text}")
+            # 日记可能带私聊内容，scope=journal：不参与聊天召回
+            self.store.add_memory("diary", f"日记：{text}", 0.7, conv="journal")
+            self.store.record_event(
+                "action", conv=conv, scene=scene_of_conv(conv), detail="写日记"
+            )
+            self._apply(xp=+4.0, energy=-2.0)
+            return text
+
+    # ------------------------------------------------------------------
+    # 自主行动
+    # ------------------------------------------------------------------
+    def _can_proactive(self, soft: bool = False) -> bool:
+        st = self.store.state()
+        day = time.strftime("%Y-%m-%d")
+        used = float(st.get("proactive_today", 0)) if st.get("proactive_day") == day else 0.0
+        cap = self.cfg.proactive_daily_cap
+        if used >= cap:
+            return False
+        if float(st.get("ignored_streak", 0)) >= 3 and soft:
+            return False
+        return True
+
+    async def _say(self, text: str, kind: str = "talk", conv: str = "") -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        conv = (conv or "").strip() or self._peek_conv("self")
+        scene = scene_of_conv(conv)
+        await self.send(text)
+        await self.maybe_sticker(conv=conv)
+        st = self.store.state()
+        day = time.strftime("%Y-%m-%d")
+        used = float(st.get("proactive_today", 0)) if st.get("proactive_day") == day else 0.0
+        self.store.set_state(
+            {
+                "last_proactive": time.time(),
+                "proactive_today": used + 1,
+                "proactive_day": day,
+                "pending_reply": 1.0 if kind == "talk" else 0.0,
+            }
+        )
+        self.store.add_history("assistant", text, conv=conv)
+        self.store.add_memory("say", f"我主动说：{text}", 0.8, conv=conv)
+        self.store.record_event("msg_out", conv=conv, scene=scene, chars=len(text))
+
+    async def think_and_act(self) -> dict[str, Any]:
+        self.stick()
+        st = self.store.state()
+
+        if self.in_quiet_hours():
+            return {"action": "sleep", "text": "", "thought": "静默时段"}
+        if self.quota_guard_tripped():
+            self._apply(mood=-0.2)
+            return {"action": "idle", "text": "", "thought": "额度保护：暂停自主思考"}
+
+        conv = self._peek_conv("self")
+        scene = scene_of_conv(conv)
+        hint = "；".join(
+            self.store.recall(f"{self.cfg.owner_name} 今天", 4, conv=conv)
+        )
+        messages = decide_messages(self.cfg, st, hint)
+        decision: dict[str, Any] = {}
+        try:
+            raw = await asyncio.to_thread(
+                self.brain.chat, messages,
+                max_tokens=220, json_mode=True,
+                purpose="decide", conv=conv, scene=scene,
+            )
+            decision = parse_json(raw)
+        except Exception as e:
+            decision = {"action": "idle", "thought": f"决策失败：{e}"}
+            self.store.record_event("error", conv=conv, scene=scene, detail=f"decide: {e}"[:180])
+
+        action = str(decision.get("action", "idle")).strip().lower()
+        text = clean_reply(str(decision.get("text", "") or ""))
+        if action not in ("talk", "play", "diary", "sleep", "idle"):
+            action = "idle"
+
+        # 硬约束：身体不行就别逞强
+        if action == "talk" and not self._can_proactive():
+            action = "play"
+        if action == "talk" and float(st.get("ignored_streak", 0)) >= 3 and random.random() < 0.7:
+            action = "idle"
+
+        if action == "talk":
+            if not text:
+                text = "……在吗。"
+            await self._say(text, kind="talk", conv=conv)
+        elif action == "play":
+            await self.play(announce=True, conv=conv)
+        elif action == "diary":
+            await self.write_diary(conv=conv)
+        elif action == "sleep":
+            self._apply(energy=+4.0, mood=+1.0)
+        else:
+            self._apply(mood=-0.5)
+
+        if self.cfg.debug:
+            print(f"[decision] {decision}", flush=True)
+        return {"action": action, "text": text, "thought": decision.get("thought", "")}
+
+    # ------------------------------------------------------------------
+    # 后台循环
+    # ------------------------------------------------------------------
+    async def loop_ticks(self) -> None:
+        while True:
+            try:
+                self.stick()
+            except Exception as e:
+                if self.cfg.debug:
+                    print(f"[tick-error] {e}", flush=True)
+            await asyncio.sleep(self.cfg.tick_seconds)
+
+    async def loop_autonomy(self) -> None:
+        lo = max(1, self.cfg.autonomy_min_minutes)
+        hi = max(lo, self.cfg.autonomy_max_minutes)
+        while True:
+            delay = random.uniform(lo, hi) * 60
+            await asyncio.sleep(delay)
+            try:
+                await self.think_and_act()
+            except Exception as e:
+                if self.cfg.debug:
+                    print(f"[autonomy-error] {e}", flush=True)
+
+    # ------------------------------------------------------------------
+    # 调试用
+    # ------------------------------------------------------------------
+    def describe(self) -> str:
+        st = self.store.state()
+        stage = STAGE_NAMES.get(int(st.get("stage", 1)), "鱼苗")
+        return (
+            f"{self.cfg.pet_name}｜{stage} 阶段｜饥饿 {float(st['hunger']):.0f} "
+            f"精力 {float(st['energy']):.0f} 心情 {float(st['mood']):.0f} "
+            f"亲密 {float(st['bond']):.0f}｜经验 {float(st['xp']):.0f}｜"
+            f"记忆 {self.store.memory_count()} 条｜收藏 {len(self.store.collect_list(999))} 个｜"
+            f"今日主动 {int(float(st.get('proactive_today', 0)))}/{self.cfg.proactive_daily_cap}｜"
+            f"{stats_line(self.store)}"
+        )

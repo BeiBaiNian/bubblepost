@@ -1,0 +1,30 @@
+{flash}
+<section class="card" aria-labelledby="upload-title">
+  <h2 class="card-title" id="upload-title">添加表情包</h2>
+  <form id="stk-add" method="post" action="/sticker/add?{q}">
+    <div class="stk-upload">
+      <label>名称<input type="text" name="name" required maxlength="40" placeholder="如：开心的鱼"></label>
+      <label>描述（可选）<input type="text" name="desc" maxlength="60" placeholder="如：开心到冒泡"></label>
+      <label>图片（最多 5 MiB）<input type="file" id="stk-file" required accept="image/png,image/jpeg,image/gif,image/webp"></label>
+      <button type="submit">上传</button>
+    </div>
+    <input type="hidden" name="image_data" id="stk-data">
+    <p class="muted stk-hint">支持 PNG、JPEG、GIF 和 WebP。同名同格式的图片会被覆盖。模型会根据描述挑选表情包。</p>
+  </form>
+</section>
+<section class="card" aria-labelledby="library-title">
+  <h2 class="card-title" id="library-title">表情包库（{count} 张）</h2>
+  <div class="stk-grid">{cards}</div>
+</section>
+<dialog id="stk-editor" aria-labelledby="edit-title">
+  <h2 class="card-title" id="edit-title">编辑表情包</h2>
+  <form method="post" action="/sticker/save?{q}">
+    <input type="hidden" name="old">
+    <label>名称<input type="text" name="name" required autofocus></label>
+    <label>描述<textarea name="desc" maxlength="60" rows="3" placeholder="模型会按描述挑图"></textarea></label>
+    <div class="stk-dialog-actions">
+      <button type="button" class="btn-outline" id="stk-cancel">取消</button>
+      <button type="submit">保存</button>
+    </div>
+  </form>
+</dialog>
