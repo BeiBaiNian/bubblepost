@@ -1,0 +1,521 @@
+"""内容库持久化：原文分块、会话权限、任务通知与汇报去重。
+
+表结构由 :mod:`store` 统一创建。本模块只负责内容相关操作，避免继续扩大 Store。
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from .store import Store, _tokens
+
+
+class ContentStore:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.db = store.db
+        self._lock = store._lock
+
+    @staticmethod
+    def _row(row: Any) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    def recover(self) -> None:
+        """进程异常退出后，把认领中的工作恢复为可重试状态。"""
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE content_item SET status=CASE WHEN attempts>=3 THEN 'failed' "
+                "WHEN text<>'' THEN 'fetched' ELSE 'queued' END,generation=generation+1,next_retry_at=0,updated_at=? "
+                "WHERE status IN ('fetching','summarizing')",
+                (time.time(),),
+            )
+            self.db.execute(
+                "UPDATE content_binding SET notify_status='unknown',last_error='进程重启时投递结果未知，未自动重发' "
+                "WHERE notify_status='sending'"
+            )
+            self.db.execute(
+                "UPDATE content_report SET status='unknown',next_retry_at=0,"
+                "last_error='进程重启时投递结果未知，未自动重发' WHERE status='sending'"
+            )
+
+    def enqueue(self, canonical_url: str, conv: str, origin: str = "user",
+                platform: str = "web", request_text: str = "") -> tuple[dict[str, Any], bool]:
+        now = time.time()
+        origin = "auto" if origin == "auto" else "user"
+        conv = conv or ("self" if origin == "auto" else "private:default")
+        with self._lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO content_item(canonical_url,platform,created_at,updated_at) "
+                "VALUES(?,?,?,?)",
+                (canonical_url, platform or "web", now, now),
+            )
+            row = self.db.execute(
+                "SELECT * FROM content_item WHERE canonical_url=?", (canonical_url,)
+            ).fetchone()
+            assert row is not None
+            item_id = int(row["id"])
+            created = int(row["created_at"]) == int(now) and not row["fetched_at"]
+            if origin == "user":
+                self.db.execute("UPDATE content_binding SET is_current=0 WHERE conv=?", (conv,))
+                self.db.execute(
+                    "INSERT INTO content_binding(item_id,conv,origin,request_text,requested_at,last_referenced_at,"
+                    "notify_status,is_current) VALUES(?,?,?,?,?,?,'pending',1) "
+                    "ON CONFLICT(item_id,conv) DO UPDATE SET origin='user',request_text=excluded.request_text,"
+                    "requested_at=excluded.requested_at,last_referenced_at=excluded.last_referenced_at,"
+                    "request_generation=request_generation+1,notify_status='pending',notify_attempts=0,"
+                    "next_notify_at=0,last_error='',is_current=1",
+                    (item_id, conv, origin, request_text[:1000], now, now),
+                )
+                if row["status"] == "failed" and int(row["attempts"]) >= 3:
+                    self.db.execute(
+                        "UPDATE content_item SET status=CASE WHEN text<>'' THEN 'fetched' ELSE 'queued' END,"
+                "generation=generation+1,attempts=0,next_retry_at=0,last_error='',updated_at=? WHERE id=?",
+                        (now, item_id),
+                    )
+            else:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO content_binding(item_id,conv,origin,requested_at,"
+                    "last_referenced_at,notify_status,is_current) VALUES(?,'self','auto',?,?,'none',0)",
+                    (item_id, now, now),
+                )
+            fresh = self.db.execute("SELECT * FROM content_item WHERE id=?", (item_id,)).fetchone()
+        return dict(fresh), created
+
+    def enqueue_auto_new(self, canonical_url: str, platform: str = "web") -> dict[str, Any] | None:
+        """只在同一事务新建内容时绑定auto，绝不收养并发提交的用户内容。"""
+        now = time.time()
+        with self._lock, self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO content_item(canonical_url,platform,created_at,updated_at) VALUES(?,?,?,?)",
+                (canonical_url, platform or "web", now, now),
+            )
+            if cur.rowcount != 1:
+                return None
+            item_id = int(cur.lastrowid)
+            self.db.execute(
+                "INSERT INTO content_binding(item_id,conv,origin,requested_at,last_referenced_at,"
+                "notify_status,is_current) VALUES(?,'self','auto',?,?,'none',0)",
+                (item_id, now, now),
+            )
+            row = self.db.execute("SELECT * FROM content_item WHERE id=?", (item_id,)).fetchone()
+            return dict(row)
+
+    def get(self, item_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM content_item WHERE id=?", (item_id,)).fetchone()
+        return self._row(row)
+
+    def by_url(self, canonical_url: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM content_item WHERE canonical_url=?", (canonical_url,)
+            ).fetchone()
+        return self._row(row)
+
+    def list_items(self, limit: int = 100, status: str = "", query: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT i.*,(SELECT GROUP_CONCAT(DISTINCT b.origin) FROM content_binding b "
+        sql += "WHERE b.item_id=i.id) origins FROM content_item i WHERE 1=1"
+        params: list[Any] = []
+        if status:
+            sql += " AND i.status=?"
+            params.append(status)
+        if query:
+            sql += " AND (i.title LIKE ? OR i.canonical_url LIKE ? OR i.summary LIKE ?)"
+            needle = f"%{query}%"
+            params.extend([needle, needle, needle])
+        sql += " ORDER BY i.updated_at DESC,i.id DESC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete(self, item_id: int) -> bool:
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
+            self.db.execute("DELETE FROM content_binding WHERE item_id=?", (item_id,))
+            self.db.execute("DELETE FROM content_report WHERE kind='share' AND period=?", (f"item:{item_id}",))
+            cur = self.db.execute("DELETE FROM content_item WHERE id=?", (item_id,))
+            return cur.rowcount > 0
+
+    def retry(self, item_id: int) -> bool:
+        now = time.time()
+        with self._lock, self.db:
+            cur = self.db.execute(
+                        "UPDATE content_item SET status=CASE WHEN text<>'' THEN 'fetched' ELSE 'queued' END,"
+                        "generation=generation+1,attempts=0,next_retry_at=0,last_error='',updated_at=? WHERE id=?",
+                (now, item_id),
+            )
+            self.db.execute(
+                "UPDATE content_binding SET request_generation=request_generation+1,notify_status='pending',"
+                "notify_attempts=0,next_notify_at=0,last_error='' WHERE item_id=? AND origin='user'", (item_id,)
+            )
+            return cur.rowcount > 0
+
+    def claim_item(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM content_item WHERE next_retry_at<=? AND attempts<3 AND "
+                "(status='queued' OR status='fetched' OR status='failed') "
+                "ORDER BY id LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            status = "summarizing" if row["text"] or row["content_kind"] == "metadata" else "fetching"
+            self.db.execute(
+                "UPDATE content_item SET status=?,generation=generation+1,attempts=attempts+1,updated_at=? WHERE id=?",
+                (status, now, row["id"]),
+            )
+            fresh = self.db.execute("SELECT * FROM content_item WHERE id=?", (row["id"],)).fetchone()
+        return dict(fresh)
+
+    def save_fetched(self, item_id: int, *, platform: str, title: str, author: str,
+                     text: str, content_kind: str, content_hash: str,
+                     chunks: list[Any], expected_generation: int) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            cur = self.db.execute(
+                "UPDATE content_item SET platform=?,title=?,author=?,status='fetched',text=?,"
+                "content_kind=?,content_hash=?,fetched_at=?,updated_at=?,last_error='' "
+                "WHERE id=? AND generation=?",
+                (platform, title, author, text, content_kind, content_hash, now, now,
+                 item_id, expected_generation),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("内容任务已被新的重试替代，丢弃旧抓取结果")
+            self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
+            self.db.executemany(
+                "INSERT INTO content_chunk(item_id,seq,text,start_ms,end_ms) VALUES(?,?,?,?,?)",
+                [
+                    (item_id, int(c.seq), str(c.text), int(getattr(c, "start_ms", 0)),
+                     int(getattr(c, "end_ms", 0)))
+                    for c in chunks
+                ],
+            )
+
+    def mark_failed(self, item_id: int, error: str, expected_generation: int) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT attempts FROM content_item WHERE id=? AND generation=?",
+                (item_id, expected_generation),
+            ).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"])
+            delay = min(900, 30 * max(1, attempts))
+            self.db.execute(
+                "UPDATE content_item SET status='failed',last_error=?,next_retry_at=?,updated_at=? "
+                "WHERE id=? AND generation=?",
+                (error[:500], now + delay, now, item_id, expected_generation),
+            )
+
+    def mark_ready(self, item_id: int, summary: str, reflection: str,
+                   topics: list[str], expected_generation: int) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            cur = self.db.execute(
+                "UPDATE content_item SET status='ready',summary=?,reflection=?,topics_json=?,"
+                "summarized_at=?,updated_at=?,last_error='',next_retry_at=0 WHERE id=? AND generation=?",
+                (summary, reflection, json.dumps(topics, ensure_ascii=False), now, now,
+                 item_id, expected_generation),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("内容任务已被新的重试替代，丢弃旧总结结果")
+
+    def chunks(self, item_id: int, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM content_chunk WHERE item_id=? ORDER BY seq LIMIT ?",
+                (item_id, max(1, min(2000, limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_chunks(self, item_id: int, query: str, limit: int = 3) -> list[dict[str, Any]]:
+        q = set(_tokens(query))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for chunk in self.chunks(item_id):
+            tokens = set(_tokens(chunk["text"]))
+            overlap = len(q & tokens)
+            if overlap or not q:
+                scored.append((float(overlap), chunk))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        selected = scored[:max(1, limit)]
+        selected.sort(key=lambda pair: pair[1]["seq"])
+        return [row for _score, row in selected]
+
+    def current(self, conv: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT i.*,b.conv binding_conv,b.origin binding_origin FROM content_binding b "
+                "JOIN content_item i ON i.id=b.item_id WHERE b.conv=? AND b.is_current=1 "
+                "AND i.status='ready' ORDER BY b.last_referenced_at DESC LIMIT 1",
+                (conv,),
+            ).fetchone()
+        return self._row(row)
+
+    def touch(self, item_id: int, conv: str, make_current: bool = True) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            if make_current:
+                self.db.execute("UPDATE content_binding SET is_current=0 WHERE conv=?", (conv,))
+            self.db.execute(
+                "UPDATE content_binding SET last_referenced_at=?,is_current=? WHERE item_id=? AND conv=?",
+                (now, 1 if make_current else 0, item_id, conv),
+            )
+
+    def recent_for_conv(self, conv: str, limit: int = 10,
+                        auto_only: bool = False) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT i.*,b.conv binding_conv,b.origin binding_origin,b.requested_at binding_ts "
+            "FROM content_binding b JOIN content_item i ON i.id=b.item_id "
+            "WHERE i.status='ready' AND (b.conv=? OR b.conv='self')"
+        )
+        params: list[Any] = [conv]
+        if auto_only:
+            sql += " AND b.origin='auto'"
+        sql += " ORDER BY COALESCE(i.summarized_at,b.requested_at) DESC LIMIT ?"
+        params.append(max(1, min(50, limit)))
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_notification(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT i.*,b.conv binding_conv,b.notify_attempts,b.requested_at binding_ts,b.request_text,b.request_generation "
+                "FROM content_binding b JOIN content_item i ON i.id=b.item_id "
+                "WHERE b.origin='user' AND b.notify_status='pending' AND b.next_notify_at<=? "
+                "AND b.notify_attempts<3 AND (i.status='ready' OR (i.status='failed' AND i.attempts>=3)) "
+                "ORDER BY b.requested_at LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            self.db.execute(
+                "UPDATE content_binding SET notify_status='sending',notify_attempts=notify_attempts+1 "
+                "WHERE item_id=? AND conv=?",
+                (row["id"], row["binding_conv"]),
+            )
+        return dict(row)
+
+    def finish_notification(self, item_id: int, conv: str, ok: bool, error: str = "",
+                            expected_request_generation: int = 0) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT notify_attempts FROM content_binding WHERE item_id=? AND conv=? "
+                "AND notify_status='sending' AND request_generation=?",
+                (item_id, conv, expected_request_generation),
+            ).fetchone()
+            if row is None:
+                return  # 用户已提交新请求，旧发送结果不能关闭新通知。
+            attempts = int(row["notify_attempts"])
+            if ok:
+                self.db.execute(
+                    "UPDATE content_binding SET notify_status='sent',last_error='',last_referenced_at=? "
+                    "WHERE item_id=? AND conv=? AND notify_status='sending' AND request_generation=?",
+                    (now, item_id, conv, expected_request_generation),
+                )
+            else:
+                status = "failed" if attempts >= 3 else "pending"
+                self.db.execute(
+                    "UPDATE content_binding SET notify_status=?,last_error=?,next_notify_at=? "
+                    "WHERE item_id=? AND conv=? AND notify_status='sending' AND request_generation=?",
+                    (status, error[:500], now + min(300, 20 * max(1, attempts)),
+                     item_id, conv, expected_request_generation),
+                )
+
+    def finish_notification_unknown(self, item_id: int, conv: str, error: str,
+                                    expected_request_generation: int) -> None:
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE content_binding SET notify_status='unknown',last_error=? "
+                "WHERE item_id=? AND conv=? AND notify_status='sending' AND request_generation=?",
+                (error[:500], item_id, conv, expected_request_generation),
+            )
+
+    def auto_notes_pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT i.*,b.conv binding_conv FROM content_binding b JOIN content_item i ON i.id=b.item_id "
+                "WHERE b.origin='auto' AND b.conv='self' AND b.notes_saved=0 AND i.status='ready' "
+                "ORDER BY i.summarized_at LIMIT 5"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_auto_notes(self, item_id: int) -> None:
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE content_binding SET notes_saved=1 WHERE item_id=? AND conv='self' AND origin='auto'",
+                (item_id,),
+            )
+
+    def create_share_report(self, item_id: int, text: str) -> None:
+        with self._lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO content_report(kind,period,conv,item_ids_json,text,created_at) "
+                "VALUES('share',?,'self',?,?,?)",
+                (f"item:{item_id}", json.dumps([item_id]), text, time.time()),
+            )
+            self.db.execute(
+                "UPDATE content_binding SET last_reported_at=? WHERE item_id=? AND conv='self' AND origin='auto'",
+                (time.time(), item_id),
+            )
+
+    def create_daily_report(self, day: str, item_ids: list[int], text: str) -> None:
+        with self._lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO content_report(kind,period,conv,item_ids_json,text,created_at) "
+                "VALUES('daily',?,'self',?,?,?)",
+                (f"day:{day}", json.dumps(item_ids), text, time.time()),
+            )
+
+    def daily_exists(self, day: str) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM content_report WHERE kind='daily' AND period=? AND conv='self'",
+                (f"day:{day}",),
+            ).fetchone()
+            return row is not None
+
+    def list_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM content_report ORDER BY created_at DESC,id DESC LIMIT ?",
+                (max(1, min(100, int(limit))),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def retry_report(self, report_id: int) -> bool:
+        """仅人工确认后重试明确失败或结果未知的汇报，已发送记录不可重发。"""
+        with self._lock, self.db:
+            cur = self.db.execute(
+                "UPDATE content_report SET status='pending',attempts=0,next_retry_at=0,last_error='' "
+                "WHERE id=? AND status IN ('failed','unknown')", (report_id,)
+            )
+            return cur.rowcount == 1
+
+    def pending_reports(self, kind: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM content_report WHERE status='pending' AND attempts<5 AND next_retry_at<=?"
+        params: list[Any] = [time.time()]
+        if kind:
+            sql += " AND kind=?"
+            params.append(kind)
+        sql += " ORDER BY created_at LIMIT 5"
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_report(self, report_id: int) -> dict[str, Any] | None:
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM content_report WHERE id=? AND status='pending'", (report_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            self.db.execute(
+                "UPDATE content_report SET status='sending',attempts=attempts+1 WHERE id=?", (report_id,)
+            )
+        return dict(row)
+
+    def finish_report(self, report_id: int, ok: bool, error: str = "") -> None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT attempts FROM content_report WHERE id=? AND status='sending'", (report_id,)
+            ).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"])
+            status = "sent" if ok else ("failed" if attempts >= 5 else "pending")
+            self.db.execute(
+                "UPDATE content_report SET status=?,next_retry_at=?,sent_at=?,last_error=? "
+                "WHERE id=? AND status='sending'",
+                (status, 0 if ok else now + min(3600, 30 * (2 ** max(0, attempts - 1))),
+                 now if ok else 0, error[:500], report_id),
+            )
+
+    def finish_report_unknown(self, report_id: int, error: str) -> None:
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE content_report SET status='unknown',next_retry_at=0,last_error=? "
+                "WHERE id=? AND status='sending'",
+                (error[:500], report_id),
+            )
+
+    def primary_conv(self, item_id: int) -> str:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT conv FROM content_binding WHERE item_id=? ORDER BY CASE origin WHEN 'user' THEN 0 ELSE 1 END,"
+                "requested_at LIMIT 1", (item_id,)
+            ).fetchone()
+            return str(row["conv"]) if row else "self"
+
+    def is_auto(self, item_id: int) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM content_binding WHERE item_id=? AND origin='auto' AND conv='self' LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            return row is not None
+
+    def has_user_binding(self, item_id: int) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM content_binding WHERE item_id=? AND origin='user' LIMIT 1", (item_id,)
+            ).fetchone()
+            return row is not None
+
+    def has_user_work(self, conv: str) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM content_binding b JOIN content_item i ON i.id=b.item_id "
+                "WHERE b.conv=? AND b.origin='user' AND ("
+                "i.status IN ('queued','fetching','fetched','summarizing') OR "
+                "(b.notify_status IN ('pending','sending') AND i.status IN ('ready','failed'))) LIMIT 1",
+                (conv,),
+            ).fetchone()
+            return row is not None
+
+    def defer(self, item_id: int, delay: int = 300,
+              expected_generation: int | None = None) -> None:
+        """暂停刚认领但尚未执行的任务，不把主动暂停算成一次失败重试。"""
+        sql = (
+            "UPDATE content_item SET status=CASE WHEN text<>'' THEN 'fetched' ELSE 'queued' END,"
+            "attempts=MAX(0,attempts-1),next_retry_at=?,updated_at=? WHERE id=?"
+        )
+        params: list[Any] = [time.time() + max(1, delay), time.time(), item_id]
+        if expected_generation is not None:
+            sql += " AND generation=?"
+            params.append(expected_generation)
+        with self._lock, self.db:
+            self.db.execute(sql, params)
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self.db.execute("SELECT status,COUNT(*) n FROM content_item GROUP BY status").fetchall()
+            result = {str(r["status"]): int(r["n"]) for r in rows}
+            result["total"] = sum(result.values())
+            return result
+
+    def auto_count_since(self, day_start: float) -> int:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) n FROM content_binding WHERE origin='auto' AND conv='self' AND requested_at>=?",
+                (day_start,),
+            ).fetchone()
+            return int(row["n"])
+
+    def auto_items_for_day(self, day_start: float, day_end: float) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT i.* FROM content_binding b JOIN content_item i ON i.id=b.item_id "
+                "WHERE b.origin='auto' AND b.conv='self' AND i.status='ready' "
+                "AND b.requested_at>=? AND b.requested_at<? ORDER BY i.summarized_at",
+                (day_start, day_end),
+            ).fetchall()
+        return [dict(r) for r in rows]

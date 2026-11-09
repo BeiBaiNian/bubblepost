@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import PROJECT_NAME
+from . import PROJECT_NAME, __version__
 from .adapters import build_adapter
 from .brain import Brain, _format_ts, build_reply_messages, clean_reply
 from .config import Config
@@ -317,6 +317,50 @@ async def selftest() -> int:
     with _url.urlopen(f"http://127.0.0.1:{port}/?token=t123", timeout=5) as resp:
         body = resp.read().decode("utf-8")
     check("面板首页 200", "记忆分布" in body, f"{len(body)} 字节")
+    check("Android 面板应用标记", '<meta name="application-name" content="BubblePost">' in body)
+    with _url.urlopen(f"http://127.0.0.1:{port}/settings?token=t123", timeout=5) as resp:
+        settings_body = resp.read().decode("utf-8")
+    check("移动设置中心", 'id="android-connection-card"' in settings_body
+          and "管理功能" in settings_body and "/quota?" in settings_body and "/content?" in settings_body)
+    with _url.urlopen(f"http://127.0.0.1:{port}/content?token=t123", timeout=5) as resp:
+        content_body = resp.read().decode("utf-8")
+    check("内容管理页", "自主阅读设置" in content_body and "允许来源" in content_body
+          and "内容记录" in content_body and "汇报记录" in content_body)
+    req = _url.Request(f"http://127.0.0.1:{port}/content/source/add?token=t123",
+                       data=b"kind=domain&value=example.com", method="POST")
+    with _url.urlopen(req, timeout=5) as resp:
+        resp.read()
+    check("面板添加内容白名单", any(s.get("value") == "example.com" for s in pet.content.sources()))
+    req = _url.Request(
+        f"http://127.0.0.1:{port}/content/runtime?token=t123",
+        data=b"auto_enabled=1&interval=60&auto_cap=5&share_cap=3&report_time=21%3A30", method="POST",
+    )
+    with _url.urlopen(req, timeout=5) as resp:
+        resp.read()
+    runtime = pet.content.runtime()
+    check("面板保存自主阅读配置", runtime["auto_enabled"] and runtime["interval"] == 60
+          and runtime["auto_cap"] == 5 and runtime["share_cap"] == 3 and runtime["report_time"] == "21:30")
+    content_item, _ = pet.content.db.enqueue("https://example.com/a", "private:1")
+    req = _url.Request(f"http://127.0.0.1:{port}/content/item/retry?token=t123",
+                       data=f"id={content_item['id']}".encode(), method="POST")
+    with _url.urlopen(req, timeout=5) as resp:
+        resp.read()
+    check("面板重试内容任务", content_item["id"] > 0)
+    req = _url.Request(f"http://127.0.0.1:{port}/content/item/delete?token=t123",
+                       data=f"id={content_item['id']}".encode(), method="POST")
+    with _url.urlopen(req, timeout=5) as resp:
+        resp.read()
+    check("面板删除内容任务", pet.content.db.get(int(content_item["id"])) is None)
+    pet.content.save_runtime({"auto_enabled": False})
+    with _url.urlopen(f"http://127.0.0.1:{port}/memory?token=t123", timeout=5) as resp:
+        memory_body = resp.read().decode("utf-8")
+    check("移动记忆卡片", 'class="memory-table"' in memory_body
+          and "/memory/detail?id=" in memory_body and "查看详情" in memory_body)
+    memory_id = store.db.execute("SELECT id FROM memory ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    with _url.urlopen(f"http://127.0.0.1:{port}/memory/detail?id={memory_id}&token=t123", timeout=5) as resp:
+        detail_body = resp.read().decode("utf-8")
+    check("记忆详情页", f"记忆详情 #{memory_id}" in detail_body
+          and "memory-detail-text" in detail_body and "编辑记忆" in detail_body)
     check("面板展示内存占比", f"{PROJECT_NAME}进程" in body and "内存占比" in body
           and "MiB" in body)
     # 首页只能读本地数据，慢速远端查询属于独立的额度卡片请求。
@@ -467,7 +511,7 @@ async def main_async(args: argparse.Namespace) -> int:
     _seed_stickers(cfg.sticker_dir)
     if args.adapter:
         cfg.adapter = args.adapter
-    store, brain, pet, _ = _make(cfg)
+    store, brain, pet, outbox = _make(cfg)
 
     if args.state:
         print(pet.describe())
@@ -487,6 +531,16 @@ async def main_async(args: argparse.Namespace) -> int:
         return 0
     if args.ask:
         print(await pet.reply(args.ask, conv="private:cli"))
+        # 单次 CLI 没有常驻 worker，链接任务在这里同步驱动到完成并打印通知。
+        for _step in range(12):
+            if not pet.content.db.has_user_work("private:cli"):
+                break
+            before = len(outbox)
+            busy = await pet.content.run_once(pet)
+            for notice in outbox[before:]:
+                print(notice)
+            if not busy:
+                break
         return 0
     if args.play:
         print(await pet.play(announce=False, conv="private:cli"))
@@ -499,6 +553,8 @@ async def main_async(args: argparse.Namespace) -> int:
     adapter = build_adapter(cfg)
     pet.send = adapter.send
     pet.image_sender = getattr(adapter, "send_image", None)
+    pet.conv_sender = getattr(adapter, "send_to_conv", None)
+    pet.image_conv_sender = getattr(adapter, "send_image_to_conv", None)
     if hasattr(adapter, "peek_target_conv"):
         pet.conv_provider = adapter.peek_target_conv  # type: ignore[assignment]
 
@@ -511,6 +567,9 @@ async def main_async(args: argparse.Namespace) -> int:
         conv = ""
         if hasattr(adapter, "peek_target_conv"):
             conv = adapter.peek_target_conv()  # type: ignore[attr-defined]
+        if adapter.name in ("onebot", "qq") and not conv:
+            print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
+            return 1
         await pet._say(args.say, conv=conv or "private:cli")
         print("已以宠物身份发出")
         return 0
@@ -518,6 +577,9 @@ async def main_async(args: argparse.Namespace) -> int:
         conv = ""
         if hasattr(adapter, "peek_target_conv"):
             conv = adapter.peek_target_conv()  # type: ignore[attr-defined]
+        if adapter.name in ("onebot", "qq") and not conv:
+            print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
+            return 1
         ok = await pet.maybe_sticker(force=True, conv=conv or "private:cli")
         print("已发送表情包" if ok else "表情包目录里没有图（data/stickers/）")
         return 0
@@ -538,7 +600,7 @@ async def main_async(args: argparse.Namespace) -> int:
     persona_path = cfg.persona_file
     persona_name = os.path.basename(persona_path) if os.path.exists(persona_path) else "内置人设"
     print(
-        f"[bubblepost-pet] {cfg.pet_name} 启动｜人格={persona_name}｜"
+        f"[bubblepost-pet] {cfg.pet_name} 启动｜版本={__version__}｜人格={persona_name}｜"
         f"家人={'/'.join(cfg.family.values()) or '未配置'}｜"
         f"表情包={len(pet.sticker_catalog())} 张｜模型={cfg.model}",
         flush=True,
@@ -560,15 +622,20 @@ async def main_async(args: argparse.Namespace) -> int:
     tasks = [
         asyncio.create_task(pet.loop_ticks()),
         asyncio.create_task(pet.loop_autonomy()),
+        asyncio.create_task(pet.loop_content()),
         asyncio.create_task(adapter.run(pet)),
     ]
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     for t in pending:
         t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    failed = False
     for t in done:
         if t.exception():
+            failed = True
             print(f"[退出] {t.exception()}", flush=True)
-    return 0
+    return 1 if failed else 0
 
 
 def _persona(name: str) -> int:
@@ -609,6 +676,7 @@ def _persona(name: str) -> int:
 def main() -> int:
     _fix_console()
     p = argparse.ArgumentParser("python -m bubblepost_pet", description="电子宠物鱼")
+    p.add_argument("--version", action="version", version=__version__, help="显示当前版本")
     p.add_argument("--selftest", action="store_true", help="离线自检，不需要 API Key")
     p.add_argument("--adapter", choices=["console", "telegram", "onebot"], help="覆盖 ADAPTER")
     p.add_argument("--ask", type=str, help="对宠物说一句，打印回复")

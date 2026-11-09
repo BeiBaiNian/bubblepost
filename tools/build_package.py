@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import tarfile
 import tempfile
 from pathlib import Path
@@ -14,9 +15,45 @@ PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
     "tools/*.py", "docs/*.md", "deploy/*.sh",
 )
+VERSION_FILE = ROOT / "bubblepost_pet" / "__init__.py"
+_VERSION_RE = re.compile(r'^__version__ = "(\d+)\.(\d+)\.(\d+)"$', re.M)
 
 
-def build(out: Path) -> int:
+def current_version() -> str:
+    text = VERSION_FILE.read_text(encoding="utf-8")
+    match = _VERSION_RE.search(text)
+    if not match:
+        raise ValueError("bubblepost_pet/__init__.py 中找不到唯一的 X.Y.Z 版本")
+    return ".".join(match.groups())
+
+
+def bump_patch() -> str:
+    """成功后推进到下一开发修订号；原子替换，失败不留半份文件。"""
+    text = VERSION_FILE.read_text(encoding="utf-8")
+    match = _VERSION_RE.search(text)
+    if not match:
+        raise ValueError("版本格式无效，未递增")
+    major, minor, patch = (int(v) for v in match.groups())
+    next_version = f"{major}.{minor}.{patch + 1}"
+    updated, count = _VERSION_RE.subn(f'__version__ = "{next_version}"', text, count=1)
+    if count != 1:
+        raise ValueError("版本定义不唯一，未递增")
+    with tempfile.NamedTemporaryFile(
+        prefix=".bubblepost-version-", dir=VERSION_FILE.parent, mode="w",
+        encoding="utf-8", newline="\n", delete=False,
+    ) as tmp:
+        temp_path = Path(tmp.name)
+        tmp.write(updated)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    try:
+        os.replace(temp_path, VERSION_FILE)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return next_version
+
+
+def build(out: Path, bump: bool = True) -> int:
     files = {ROOT / filename for filename in ROOT_FILES}
     for pattern in PATTERNS:
         files.update(ROOT.glob(pattern))
@@ -36,6 +73,8 @@ def build(out: Path) -> int:
             if set(release.getnames()) != names:
                 raise ValueError("部署包文件清单校验失败")
         os.replace(archive, out)
+        if bump:
+            bump_patch()
     finally:
         archive.unlink(missing_ok=True)
     return len(names)
@@ -50,9 +89,14 @@ def release_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", nargs="?", type=Path, default=ROOT.parent / f"{ARCHIVE_ROOT}-deploy.tar.gz")
+    parser.add_argument("--no-bump", action="store_true", help="只验证打包，不递增下一开发版本")
     args = parser.parse_args()
-    count = build(args.out)
-    print(f"打包完成：{args.out}（{count} 个文件）")
+    package_version = current_version()
+    count = build(args.out, bump=not args.no_bump)
+    message = f"打包完成：{args.out}（{count} 个文件，包版本 {package_version}）"
+    if not args.no_bump:
+        message += f"；下一开发版本 {current_version()}"
+    print(message)
     return 0
 
 

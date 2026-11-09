@@ -1,0 +1,325 @@
+package com.bubblepost.pet
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JsResult
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
+import org.json.JSONObject
+
+class PanelController(
+    private val activity: MainActivity,
+    val connection: ConnectionConfig,
+    container: FrameLayout,
+    private val progressBar: ProgressBar,
+    private val errorLayout: View,
+    private val errorMessage: TextView,
+) {
+    private var lastSuccessfulUrl: String? = null
+    private var pageFailed = false
+    private var destroyed = false
+    private var loadGeneration = 0
+    private val targetCheckExecutor = Executors.newSingleThreadExecutor()
+
+    val webView: WebView = WebView(activity)
+
+    init {
+        configureWebView()
+        container.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        loadAfterTargetCheck(connection.overviewUrl)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(false)
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = false
+            saveFormData = false
+            loadsImagesAutomatically = true
+            allowFileAccess = false
+            allowContentAccess = false
+            setAllowFileAccessFromFileURLs(false)
+            setAllowUniversalAccessFromFileURLs(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            safeBrowsingEnabled = true
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            mediaPlaybackRequiresUserGesture = true
+            setGeolocationEnabled(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+        }
+        CookieManager.getInstance().setAcceptCookie(false)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        webView.webViewClient = PanelWebViewClient()
+        webView.webChromeClient = PanelWebChromeClient()
+        ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
+            override fun shouldInterceptRequest(request: WebResourceRequest?): WebResourceResponse? {
+                request ?: return null
+                return if (OriginPolicy.isSameOrigin(connection, request.url.toString())) {
+                    null
+                } else {
+                    blockedResponse()
+                }
+            }
+        })
+    }
+
+    private fun loadAfterTargetCheck(url: String) {
+        val generation = ++loadGeneration
+        errorLayout.visibility = View.GONE
+        progressBar.visibility = View.VISIBLE
+        if (connection.scheme != "http") {
+            webView.loadUrl(url)
+            return
+        }
+        if (HttpProxyGuard.hasExplicitProxy(activity, connection)) {
+            showError(activity.getString(R.string.http_proxy_blocked))
+            return
+        }
+        // 已保存或重试的 HTTP 地址也先复核；公网数字 IP 可直连，域名必须走 HTTPS。
+        targetCheckExecutor.execute {
+            val errorResource = try {
+                HttpTargetPolicy.requireDirectTarget(connection)
+                null
+            } catch (_: NonDirectHttpTargetException) {
+                R.string.http_target_unsupported
+            } catch (_: Exception) {
+                R.string.panel_network_error
+            }
+            activity.runOnUiThread {
+                if (destroyed || generation != loadGeneration) return@runOnUiThread
+                if (errorResource == null) {
+                    webView.loadUrl(url)
+                } else {
+                    showError(activity.getString(errorResource))
+                }
+            }
+        }
+    }
+
+    fun retry() {
+        if (destroyed) return
+        // 永远用 GET 重新读取最后一个成功页面，不自动重发 POST。
+        loadAfterTargetCheck(lastSuccessfulUrl ?: connection.overviewUrl)
+    }
+
+    fun closeOpenEditor(callback: (Boolean) -> Unit) {
+        if (destroyed) {
+            callback(false)
+            return
+        }
+        val script = """
+            (function() {
+              let closed = false;
+              document.querySelectorAll('dialog[open]').forEach(function(dialog) {
+                dialog.close(); closed = true;
+              });
+              document.querySelectorAll('.modal.show').forEach(function(modal) {
+                if (typeof closeModal === 'function') closeModal(modal.id);
+                else modal.classList.remove('show');
+                closed = true;
+              });
+              if (closed) document.body.style.overflow = '';
+              return closed;
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script) { result -> callback(result == "true") }
+    }
+
+    fun goBack() = webView.goBack()
+    fun canGoBack(): Boolean = webView.canGoBack()
+
+    fun destroy(clearWebData: Boolean) {
+        if (destroyed) return
+        destroyed = true
+        loadGeneration++
+        targetCheckExecutor.shutdownNow()
+        activity.cancelFileChooser()
+        webView.stopLoading()
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.clearHistory()
+        webView.clearFormData()
+        webView.clearCache(true)
+        if (clearWebData) {
+            WebStorage.getInstance().deleteAllData()
+            CookieManager.getInstance().removeAllCookies(null)
+        }
+        webView.destroy()
+    }
+
+    private fun decorateSettingsPage(url: String) {
+        if (Uri.parse(url).path != "/settings") return
+        val summary = activity.getString(
+            R.string.endpoint_format,
+            connection.scheme.uppercase(),
+            connection.displayHost,
+            connection.port,
+        )
+        val script = """
+            (function() {
+              const card = document.getElementById('android-connection-card');
+              const summary = document.getElementById('android-connection-summary');
+              if (card && summary) {
+                summary.textContent = ${JSONObject.quote(summary)};
+                card.hidden = false;
+              }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun showError(message: String) {
+        if (destroyed) return
+        pageFailed = true
+        progressBar.visibility = View.GONE
+        errorMessage.text = message
+        errorLayout.visibility = View.VISIBLE
+    }
+
+    private inner class PanelWebViewClient : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val rawUrl = request.url.toString()
+            if (OriginPolicy.isConnectionSettingsRequest(connection, rawUrl)) {
+                activity.openConnectionSettings()
+                return true
+            }
+            val allowed = OriginPolicy.isAllowedNavigation(connection, rawUrl)
+            if (!allowed) activity.showMessage(activity.getString(R.string.panel_external_blocked))
+            return !allowed
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            return if (OriginPolicy.isSameOrigin(connection, request.url.toString())) {
+                null
+            } else {
+                blockedResponse()
+            }
+        }
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            pageFailed = false
+            errorLayout.visibility = View.GONE
+            progressBar.progress = 0
+            progressBar.visibility = View.VISIBLE
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            progressBar.visibility = View.GONE
+            if (!pageFailed && url != null && OriginPolicy.isSameOrigin(connection, url)) {
+                lastSuccessfulUrl = url
+                decorateSettingsPage(url)
+            }
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            if (request.isForMainFrame) {
+                showError(activity.getString(R.string.panel_network_error))
+            }
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView,
+            request: WebResourceRequest,
+            errorResponse: WebResourceResponse,
+        ) {
+            if (!request.isForMainFrame) return
+            val message = if (errorResponse.statusCode == 403) {
+                activity.getString(R.string.panel_token_error)
+            } else {
+                activity.getString(R.string.panel_http_error, errorResponse.statusCode)
+            }
+            showError(message)
+        }
+
+        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+            handler.cancel()
+            showError(activity.getString(R.string.panel_certificate_error))
+        }
+
+        override fun onFormResubmission(view: WebView, dontResend: android.os.Message, resend: android.os.Message) {
+            dontResend.sendToTarget()
+            showError(activity.getString(R.string.panel_network_error))
+        }
+    }
+
+    private inner class PanelWebChromeClient : WebChromeClient() {
+        override fun onProgressChanged(view: WebView, newProgress: Int) {
+            progressBar.progress = newProgress
+            if (newProgress == 100 && !pageFailed) progressBar.visibility = View.GONE
+        }
+
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: android.webkit.ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams,
+        ): Boolean = activity.showPanelFileChooser(filePathCallback, fileChooserParams)
+
+        override fun onJsAlert(
+            view: WebView,
+            url: String,
+            message: String,
+            result: JsResult,
+        ): Boolean = activity.showPanelAlert(message, result)
+
+        override fun onJsConfirm(
+            view: WebView,
+            url: String,
+            message: String,
+            result: JsResult,
+        ): Boolean = activity.showPanelConfirmation(message, result)
+
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String,
+            callback: android.webkit.GeolocationPermissions.Callback,
+        ) {
+            callback.invoke(origin, false, false)
+        }
+
+        override fun onPermissionRequest(request: android.webkit.PermissionRequest) {
+            request.deny()
+        }
+    }
+
+    companion object {
+        private fun blockedResponse() = WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            204,
+            "No Content",
+            emptyMap(),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+}

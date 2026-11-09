@@ -1,0 +1,86 @@
+"""部署包版本递增的离线测试：在临时副本中构建，绝不修改真实版本。"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="bubblepost-build-test-"))
+    project = tmp / "project"
+    (project / "tools").mkdir(parents=True)
+    (project / "bubblepost_pet").mkdir()
+    (project / "docs").mkdir()
+    (project / "deploy").mkdir()
+    shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
+    for name in (".env.example", "README.md", "LICENSE"):
+        shutil.copy2(ROOT / name, project / name)
+    version_file = project / "bubblepost_pet" / "__init__.py"
+    version_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")
+    script = project / "tools" / "build_package.py"
+    checks: list[tuple[str, bool, str]] = []
+
+    def run(out: Path, no_bump: bool = False) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(script), str(out)]
+        if no_bump:
+            cmd.append("--no-bump")
+        return subprocess.run(
+            cmd, cwd=project, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
+        )
+
+    def packaged_version(archive: Path) -> str:
+        with tarfile.open(archive, "r:gz") as tar:
+            data = tar.extractfile("bubblepost-pet/bubblepost_pet/__init__.py")
+            return data.read().decode("utf-8").strip() if data else ""
+
+    first = project / "dist" / "first.tar.gz"
+    result = run(first)
+    checks.append(("首次正式打包成功", result.returncode == 0, result.stderr[-200:]))
+    checks.append(("首包使用0.1.0", packaged_version(first) == '__version__ = "0.1.0"'))
+    checks.append(("成功后源码进入0.1.1", '0.1.1' in version_file.read_text(encoding="utf-8")))
+
+    second = project / "dist" / "second.tar.gz"
+    result = run(second)
+    checks.append(("第二次正式打包成功", result.returncode == 0, result.stderr[-200:]))
+    checks.append(("第二包使用0.1.1", packaged_version(second) == '__version__ = "0.1.1"'))
+    checks.append(("第二次后进入0.1.2", '0.1.2' in version_file.read_text(encoding="utf-8")))
+
+    checked = project / "dist" / "checked.tar.gz"
+    result = run(checked, no_bump=True)
+    checks.append(("CI校验打包成功", result.returncode == 0, result.stderr[-200:]))
+    checks.append(("--no-bump不递增", '0.1.2' in version_file.read_text(encoding="utf-8")))
+    checks.append(("校验包使用0.1.2", packaged_version(checked) == '__version__ = "0.1.2"'))
+
+    blocked = project / "blocked-target"
+    blocked.mkdir()
+    result = run(blocked)
+    checks.append(("发布替换失败返回错误", result.returncode != 0))
+    checks.append(("失败打包不虚增版本", '0.1.2' in version_file.read_text(encoding="utf-8")))
+
+    version_file.write_text("not-a-version\n", encoding="utf-8")
+    invalid = project / "dist" / "invalid.tar.gz"
+    result = run(invalid)
+    checks.append(("非法版本拒绝打包", result.returncode != 0))
+    checks.append(("非法版本文件不被改写", version_file.read_text(encoding="utf-8") == "not-a-version\n"))
+
+    ok_all = True
+    for entry in checks:
+        name, ok = entry[0], entry[1]
+        note = entry[2] if len(entry) > 2 else ""
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}  {note}")
+        ok_all = ok_all and ok
+    print(f"\n{len(checks)} 项检查｜SMOKE: {'PASS' if ok_all else 'FAIL'}")
+    print(f"临时目录：{tmp}")
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

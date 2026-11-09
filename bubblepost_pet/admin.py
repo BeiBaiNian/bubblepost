@@ -29,6 +29,7 @@ from typing import Any
 
 from . import PROJECT_NAME, PROJECT_NAME_EN
 from .config import Config
+from .content_service import normalize_source
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
 from .store import Store
 
@@ -267,7 +268,7 @@ class AdminServer:
 
             def _page(self, title: str, body: str) -> str:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                active = {"编辑记忆": "记忆", "重启": ""}.get(title, title)
+                active = {"编辑记忆": "记忆", "记忆详情": "记忆", "重启": ""}.get(title, title)
                 icons = {
                     "概览": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>",
                     "记忆": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><ellipse cx='12' cy='5' rx='8' ry='3'/><path d='M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5'/><path d='M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6'/></svg>",
@@ -276,11 +277,26 @@ class AdminServer:
                     "调参": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><path d='M4 7h9M19 7h1M4 17h3M13 17h7'/><circle cx='16' cy='7' r='2.4'/><circle cx='10' cy='17' r='2.4'/></svg>",
                     "额度": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='2' y='9' width='20' height='6' rx='1.5'/><rect x='3.5' y='10.5' width='6.5' height='3' rx='1' fill='currentColor' stroke='none'/><path d='M22 11v2'/></svg>",
                     "表情包": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='18' height='18' rx='3'/><circle cx='8.5' cy='8.5' r='1.5'/><path d='m21 15-4.5-4.5L6 21'/></svg>",
+                    "设置": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15 1.7 1.7 0 0 0 3.08 14H3v-4h.08A1.7 1.7 0 0 0 4.6 8.96a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3.08V3h4v.08A1.7 1.7 0 0 0 15.04 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.15.6.66 1 1.28 1H21v4h-.08A1.7 1.7 0 0 0 19.4 15z'/></svg>",
                 }
-                items = [("概览", "/"), ("额度", "/quota"), ("记忆", "/memory"), ("指令", "/commands"), ("表情包", "/stickers"), ("人格", "/persona"), ("调参", "/tuning")]
+                icons["内容"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 19.5A2.5 2.5 0 0 1 6.5 17H20'/><path d='M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z'/></svg>"
+                items = [
+                    ("概览", "/", ""), ("额度", "/quota", "nav-secondary"),
+                    ("记忆", "/memory", ""), ("指令", "/commands", "nav-secondary"),
+                    ("表情包", "/stickers", ""), ("人格", "/persona", "nav-secondary"),
+                    ("调参", "/tuning", "nav-secondary"), ("内容", "/content", "nav-secondary"),
+                    ("设置", "/settings", "nav-settings"),
+                ]
+
+                def nav_class(label, extra):
+                    classes = [extra] if extra else []
+                    if label == active or (label == "设置" and active in {"额度", "指令", "人格", "调参", "内容"}):
+                        classes.append("active")
+                    return f" class='{' '.join(classes)}'" if classes else ""
+
                 nav = "".join(
-                    f"<a href='{path}?{q}'{' class=active' if label == active else ''}>{icons[label]}<span>{label}</span></a>"
-                    for label, path in items
+                    f"<a href='{path}?{q}'{nav_class(label, extra)}>{icons[label]}<span>{label}</span></a>"
+                    for label, path, extra in items
                 )
                 return _PAGE.format(
                     title=_esc(title), q=q, nav=nav, body=body,
@@ -311,8 +327,14 @@ class AdminServer:
                     self._quota(params)
                 elif u.path == "/memory":
                     self._memory(params)
+                elif u.path == "/memory/detail":
+                    self._memory_detail(params)
                 elif u.path == "/memory/edit":
                     self._memory_edit_form(params)
+                elif u.path == "/settings":
+                    self._settings()
+                elif u.path == "/content":
+                    self._content_get((params.get("flash") or [""])[0])
                 elif u.path == "/commands":
                     self._commands()
                 elif u.path == "/persona":
@@ -358,6 +380,20 @@ class AdminServer:
                     self._sticker_save(form, params)
                 elif u.path == "/sticker/delete":
                     self._sticker_delete(form, params)
+                elif u.path == "/content/source/add":
+                    self._content_source_add(form)
+                elif u.path == "/content/source/toggle":
+                    self._content_source_toggle(form)
+                elif u.path == "/content/source/delete":
+                    self._content_source_delete(form)
+                elif u.path == "/content/item/retry":
+                    self._content_item_retry(form)
+                elif u.path == "/content/item/delete":
+                    self._content_item_delete(form)
+                elif u.path == "/content/report/retry":
+                    self._content_report_retry(form)
+                elif u.path == "/content/runtime":
+                    self._content_runtime_save(form)
                 else:
                     self._send("404", status=404)
 
@@ -494,6 +530,39 @@ class AdminServer:
 「强制刷新」会绕过 300 秒缓存实时拉取；接口不可达时自动退回本地 allowance 累计。面板只展示官方提供的这三个窗口。</p></div>"""
                 self._send(self._page("额度", body))
 
+            def _settings(self):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                items = [
+                    ("额度", "/quota", "查看 5 小时、本周和本月额度，刷新官方数据"),
+                    ("指令", "/commands", "管理自定义指令，隐藏或恢复内置指令"),
+                    ("人格", "/persona", "编辑自定义人格，或恢复内置人格"),
+                    ("调参", "/tuning", "调整喂食、休息和数值消耗参数"),
+                    ("内容", "/content", "管理允许来源、自主阅读、内容记录和汇报"),
+                ]
+                cards = "".join(
+                    f"<a class='settings-item' href='{path}?{q}'>"
+                    f"<span class='settings-item-copy'><b>{title}</b>"
+                    f"<span class='settings-item-desc muted'>{desc}</span></span>"
+                    f"<span class='settings-arrow' aria-hidden='true'>›</span></a>"
+                    for title, path, desc in items
+                )
+                body = f"""
+<div class="card android-connection" id="android-connection-card" hidden>
+  <div class="card-title">当前连接</div>
+  <p class="muted" id="android-connection-summary"></p>
+  <p class="settings-connection-action"><a class="btn btn-outline" href="/settings?connection=1&amp;{q}">管理连接</a></p>
+</div>
+<div class="card">
+  <div class="card-title">管理功能</div>
+  <div class="settings-grid">{cards}</div>
+</div>
+<div class="card">
+  <div class="card-title">界面偏好</div>
+  <p class="muted settings-theme-desc">主题只保存在当前实例的浏览器或 App 中。</p>
+  <button type="button" class="btn-outline" onclick="toggleTheme()">切换浅色 / 深色</button>
+</div>"""
+                self._send(self._page("设置", body))
+
             def _memory(self, params):
                 fam = getattr(outer.cfg, "family", {}) or {}
                 conv = (params.get("conv") or [""])[0]
@@ -549,15 +618,15 @@ class AdminServer:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 trs = []
                 for r in rows:
-                    edit_link = f"/memory/edit?id={r['id']}&{q}"
+                    detail_link = f"/memory/detail?id={r['id']}&{q}"
                     trs.append(
                         f"<tr>"
-                        f"<td style='width:36px;text-align:center'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}'></td>"
-                        f"<td class='muted'>{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))}</td>"
-                        f"<td>{_esc(_conv_label(r['conv'], fam))}</td>"
-                        f"<td><span class='chip chip-cyan'>{_esc(r['kind'])}</span></td>"
-                        f"<td>{_esc(r['text'][:100])}{'...' if len(r['text']) > 100 else ''}</td>"
-                        f"<td class='col-action' style='width:76px'><a href='{edit_link}' class='btn btn-outline btn-sm'>编辑</a></td></tr>"
+                        f"<td class='mem-select'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}' aria-label='选择记忆 {r['id']}'></td>"
+                        f"<td class='mem-time muted'>{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))}</td>"
+                        f"<td class='mem-conv'>{_esc(_conv_label(r['conv'], fam))}</td>"
+                        f"<td class='mem-kind'><span class='chip chip-cyan'>{_esc(r['kind'])}</span></td>"
+                        f"<td class='mem-text'>{_esc(r['text'][:100])}{'...' if len(r['text']) > 100 else ''}</td>"
+                        f"<td class='col-action'><a href='{detail_link}' class='btn btn-outline btn-sm memory-detail-link'>查看详情</a></td></tr>"
                     )
                 title = _conv_label(conv, fam) if conv else ("域 " + scope if scope else "全部记忆")
                 filter_qs = urllib.parse.urlencode({k: v for k, v in [("conv", conv), ("scope", scope), ("type", conv_type), ("q", search), ("from", date_from), ("to", date_to)] if v})
@@ -572,7 +641,8 @@ class AdminServer:
 
                 body = f"""
 <div class="card"><div class="card-title">记忆管理</div>
-<form method="get" action="/memory" class="filter-bar">
+<button type="button" class="btn-outline filter-toggle" aria-expanded="false" aria-controls="memory-filters" onclick="const f=document.getElementById('memory-filters');f.classList.toggle('show');this.setAttribute('aria-expanded',f.classList.contains('show'))">筛选与搜索</button>
+<form method="get" action="/memory" class="filter-bar" id="memory-filters">
 <input type="hidden" name="token" value="{_esc(outer.cfg.admin_token)}">
 <div class="field"><label>会话</label><select name="conv">{conv_opts}</select></div>
 <div class="field"><label>类型</label><select name="type">{type_opts}</select></div>
@@ -595,7 +665,7 @@ class AdminServer:
 <input type="hidden" name="q" value="{urllib.parse.quote(search)}">
 <input type="hidden" name="from" value="{_esc(date_from)}">
 <input type="hidden" name="to" value="{_esc(date_to)}">
-<table><tr><th style="width:36px;text-align:center"><input type="checkbox" onclick="toggleAll(this)" title="全选"></th><th>时间</th><th>会话</th><th>类型</th><th>内容</th><th style="width:76px;text-align:center">操作</th></tr>{''.join(trs) or '<tr><td colspan=6 class=muted>暂无记录</td></tr>'}</table>
+<table class="memory-table"><thead><tr><th class="mem-select"><input type="checkbox" onclick="toggleAll(this)" title="全选" aria-label="全选记忆"></th><th>时间</th><th>会话</th><th>类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
 <div class="toolbar" style="margin-top:14px;margin-bottom:0">
 <button class="btn-danger btn-sm" type="submit">删除选中</button>
 <span class="spacer"></span>
@@ -614,6 +684,34 @@ class AdminServer:
 <div class="actions"><button type="button" class="btn-outline" onclick="closeModal('addModal')">取消</button><button type="submit">添加</button></div>
 </form></div></div>"""
                 self._send(self._page("记忆", body))
+
+            def _memory_detail(self, params):
+                mid = int((params.get("id") or ["0"])[0] or 0)
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+                if not row:
+                    body = f"<div class='card'><div class='card-title'>记忆详情</div><p class='muted'>记忆不存在或已删除。</p><p><a href='/memory?{q}' class='btn btn-outline'>返回记忆列表</a></p></div>"
+                    self._send(self._page("记忆详情", body))
+                    return
+                fam = getattr(outer.cfg, "family", {}) or {}
+                when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
+                edit_link = f"/memory/edit?id={mid}&{q}"
+                body = f"""
+<div class="card">
+  <div class="card-title">记忆详情 #{mid}</div>
+  <div class="memory-meta">
+    <div><span class="memory-meta-label muted">日期</span><b>{when}</b></div>
+    <div><span class="memory-meta-label muted">会话</span><b>{_esc(_conv_label(row['conv'], fam))}</b></div>
+    <div><span class="memory-meta-label muted">类型</span><b>{_esc(row['kind'])}</b></div>
+    <div><span class="memory-meta-label muted">权重</span><b>{float(row['weight']):g}</b></div>
+  </div>
+  <pre class="memory-detail-text">{_esc(row['text'])}</pre>
+  <div class="memory-detail-actions">
+    <a href="{edit_link}" class="btn">编辑记忆</a>
+    <a href="/memory?{q}" class="btn btn-outline">返回列表</a>
+  </div>
+</div>"""
+                self._send(self._page("记忆详情", body))
 
             def _memory_edit_form(self, params):
                 mid = int((params.get("id") or ["0"])[0] or 0)
@@ -978,6 +1076,149 @@ class AdminServer:
                     msg = "已清空自定义人格，回退到内置人格"
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 self._send(self._page("人格", f"<div class='card'><div class='card-title'>操作成功</div><p>{_esc(msg)}</p><p style='margin-top:14px'><a href='/persona?{q}' class='btn btn-outline'>返回继续编辑</a></p></div>"))
+
+            def _content_get(self, flash: str = ""):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                service = outer.pet.content
+                runtime = service.runtime()
+                counts = service.db.counts()
+                source_rows = []
+                kind_names = {"url": "精确链接", "prefix": "链接前缀", "domain": "网站域名"}
+                for source in service.sources():
+                    kind = str(source.get("kind") or "")
+                    value = str(source.get("value") or "")
+                    enabled = bool(source.get("enabled", True))
+                    fields = f"<input type='hidden' name='kind' value='{_esc(kind)}'><input type='hidden' name='value' value='{_esc(value)}'>"
+                    source_rows.append(f"""<div class="content-source-row">
+<div><b>{_esc(kind_names.get(kind, kind))}</b><p class="muted content-break">{_esc(value)}</p></div>
+<div class="content-actions"><span class="chip {'chip-green' if enabled else 'chip-red'}">{'允许' if enabled else '停用'}</span>
+<form method="post" action="/content/source/toggle?{q}">{fields}<input type="hidden" name="enabled" value="{0 if enabled else 1}"><button class="btn-outline btn-sm">{'停用' if enabled else '启用'}</button></form>
+<form method="post" action="/content/source/delete?{q}" onsubmit="return confirm('删除这个允许来源？')">{fields}<button class="btn-outline btn-sm">删除</button></form></div></div>""")
+                items = []
+                for item in service.db.list_items(80):
+                    title = item.get("title") or "（尚未取得标题）"
+                    status = str(item.get("status") or "")
+                    summary = str(item.get("summary") or item.get("last_error") or "等待处理")
+                    items.append(f"""<div class="content-item">
+<div class="content-item-head"><div><b>{_esc(title)}</b><p class="muted">{_esc(item.get('platform') or 'web')} · {_esc(status)} · {time.strftime('%m-%d %H:%M', time.localtime(float(item.get('updated_at') or 0)))}</p></div>
+<span class="chip {'chip-green' if status == 'ready' else ('chip-red' if status == 'failed' else 'chip-violet')}">{_esc(status)}</span></div>
+<p class="muted content-break"><a href="{_esc(item.get('canonical_url'))}" target="_blank" rel="noreferrer">{_esc(item.get('canonical_url'))}</a></p>
+<details class="content-detail"><summary>查看摘要 / 错误</summary><p>{_esc(summary)}</p></details>
+<div class="content-actions"><form method="post" action="/content/item/retry?{q}"><input type="hidden" name="id" value="{int(item['id'])}"><button class="btn-outline btn-sm">重新处理</button></form>
+<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除内容、分块和会话绑定？')"><input type="hidden" name="id" value="{int(item['id'])}"><button class="btn-outline btn-sm">删除</button></form></div></div>""")
+                report_rows = []
+                for report in service.db.list_reports(12):
+                    status = str(report.get("status") or "")
+                    retry = ""
+                    if status in ("failed", "unknown"):
+                        retry = f"<form method='post' action='/content/report/retry?{q}' onsubmit=\"return confirm('仅在确认对方未收到时重试，是否继续？')\"><input type='hidden' name='id' value='{int(report['id'])}'><button class='btn-outline btn-sm'>人工确认后重试</button></form>"
+                    report_rows.append(f"""<div class="content-item"><div class="content-item-head"><div><b>{_esc(report.get('kind'))} · {_esc(report.get('period'))}</b><p class="muted">{_esc(report.get('last_error') or '已记录投递状态')}</p></div><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status)}</span></div><div class="content-actions">{retry}</div></div>""")
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                owner_warning = "" if outer.pet.owner_conv() else "<p class='chip chip-red'>尚未发现主人私聊目标：请先配置 OWNER_IDS 或让主人私聊它一句，否则只保存笔记，不发送汇报。</p>"
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">自主阅读设置</div>
+{owner_warning}
+<p class="muted">手动发链接不要求白名单；自主发现只访问这里允许的公网链接。域名前加英文句点（如 .example.com）才包含子域名。</p>
+<form method="post" action="/content/runtime?{q}" class="content-runtime">
+<label class="content-check"><input type="checkbox" name="auto_enabled" value="1" {'checked' if runtime['auto_enabled'] else ''}> 允许自主访问与汇报</label>
+<label>发现间隔（分钟）<input type="number" name="interval" min="1" max="1440" value="{int(runtime['interval'])}"></label>
+<label>每日内容上限<input type="number" name="auto_cap" min="0" max="100" value="{int(runtime['auto_cap'])}"></label>
+<label>每日主动分享上限<input type="number" name="share_cap" min="0" max="20" value="{int(runtime['share_cap'])}"></label>
+<label>日报时间（留空关闭）<input type="text" name="report_time" placeholder="21:30" value="{_esc(runtime['report_time'])}"></label>
+<p><button type="submit">保存设置</button></p></form>
+<p class="muted">当前共 {counts.get('total', 0)} 条，读完 {counts.get('ready', 0)} 条，失败 {counts.get('failed', 0)} 条。用户请求的完成通知不受自主开关影响。</p></div>
+<div class="card"><div class="card-title">允许来源</div>
+<form method="post" action="/content/source/add?{q}" class="content-add">
+<select name="kind"><option value="url">精确链接</option><option value="prefix">链接前缀</option><option value="domain">网站域名</option></select>
+<input type="text" name="value" required placeholder="https://example.com/article 或 example.com"><button type="submit">添加来源</button></form>
+{''.join(source_rows) if source_rows else '<p class="muted">还没有允许来源，自主访问不会抓取任何网站。</p>'}</div>
+<div class="card"><div class="card-title">内容记录</div>
+{''.join(items) if items else '<p class="muted">还没有内容任务。可以直接在 QQ 里给它发一个公开链接。</p>'}</div>
+<div class="card"><div class="card-title">汇报记录</div>
+<p class="muted">unknown 表示投递结果无法确认，系统不会自动重发；请先确认对方是否收到，再决定是否人工重试。</p>
+{''.join(report_rows) if report_rows else '<p class="muted">还没有自主分享或日报记录。</p>'}</div>"""
+                self._send(self._page("内容", body))
+
+            def _content_source_add(self, form):
+                kind = (form.get("kind") or [""])[0]
+                value = (form.get("value") or [""])[0]
+                try:
+                    source = normalize_source(kind, value)
+                except Exception as exc:
+                    self._content_get(f"添加失败：{exc}")
+                    return
+                sources = outer.pet.content.sources()
+                if any(s.get("kind") == source["kind"] and s.get("value") == source["value"] for s in sources):
+                    self._content_get("这个来源已经存在。")
+                    return
+                sources.append(source)
+                outer.pet.content.save_sources(sources)
+                outer.pet.content._next_auto_at = 0
+                self._content_get("已添加允许来源。")
+
+            def _content_source_toggle(self, form):
+                kind = (form.get("kind") or [""])[0]
+                value = (form.get("value") or [""])[0]
+                enabled = (form.get("enabled") or ["0"])[0] == "1"
+                sources = outer.pet.content.sources()
+                for source in sources:
+                    if source.get("kind") == kind and source.get("value") == value:
+                        source["enabled"] = enabled
+                outer.pet.content.save_sources(sources)
+                outer.pet.content._next_auto_at = 0
+                self._content_get("来源状态已更新。")
+
+            def _content_source_delete(self, form):
+                kind = (form.get("kind") or [""])[0]
+                value = (form.get("value") or [""])[0]
+                sources = [s for s in outer.pet.content.sources() if not (s.get("kind") == kind and s.get("value") == value)]
+                outer.pet.content.save_sources(sources)
+                self._content_get("已删除来源；已有内容笔记保留。")
+
+            def _content_item_retry(self, form):
+                try:
+                    item_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    item_id = 0
+                ok = outer.pet.content.db.retry(item_id) if item_id > 0 else False
+                self._content_get("已重新加入处理队列。" if ok else "内容不存在。")
+
+            def _content_item_delete(self, form):
+                try:
+                    item_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    item_id = 0
+                ok = outer.pet.content.db.delete(item_id) if item_id > 0 else False
+                self._content_get("内容已删除。" if ok else "内容不存在。")
+
+            def _content_report_retry(self, form):
+                try:
+                    report_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    report_id = 0
+                ok = outer.pet.content.db.retry_report(report_id) if report_id > 0 else False
+                self._content_get("已重新加入汇报队列。" if ok else "只有失败或结果未知的汇报可以重试。")
+
+            def _content_runtime_save(self, form):
+                def number(name: str, default: int, lo: int, hi: int) -> int:
+                    try:
+                        return max(lo, min(hi, int((form.get(name) or [default])[0])))
+                    except (TypeError, ValueError):
+                        return default
+                current = outer.pet.content.runtime()
+                report_time = (form.get("report_time") or [""])[0].strip()
+                if report_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", report_time):
+                    self._content_get("日报时间必须是 HH:MM，例如 21:30。")
+                    return
+                outer.pet.content.save_runtime({
+                    "auto_enabled": bool(form.get("auto_enabled")),
+                    "interval": number("interval", current["interval"], 1, 1440),
+                    "auto_cap": number("auto_cap", current["auto_cap"], 0, 100),
+                    "share_cap": number("share_cap", current["share_cap"], 0, 20),
+                    "report_time": report_time,
+                })
+                outer.pet.content._next_auto_at = 0
+                self._content_get("自主阅读设置已保存，后台会使用新值。")
 
             def _tuning_get(self, flash: str = ""):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})

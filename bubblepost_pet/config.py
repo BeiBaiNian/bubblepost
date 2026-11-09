@@ -129,8 +129,25 @@ class Config:
     rest_big: float = 70.0                 # 睡一大觉 → 精力（封顶 100）
     vision_enabled: bool = True            # 收到图片时是否尝试 vision 识别（模型不支持可关）
     sticker_collect_chance: float = 0.3    # 别人发纯图表情包时，收藏进自己库里的概率
-    web_fetch_enabled: bool = True         # 消息里带链接时抓网页内容给模型读
-    web_fetch_max_chars: int = 3000        # 正文摘要最多喂多少字
+    web_fetch_enabled: bool = True         # 旧开关：兼容链接阅读
+    web_fetch_max_chars: int = 3000        # 旧配置：普通对话网页摘要长度
+    content_enabled: bool = True           # 用户指定链接的持久阅读与追问
+    content_auto_enabled: bool = False     # 白名单自主访问，默认关闭
+    content_allowed_sources: str = ""      # 逗号分隔：URL、prefix:URL、domain:域名
+    content_auto_interval_minutes: int = 45
+    content_auto_daily_cap: int = 4
+    content_share_daily_cap: int = 2
+    content_daily_report_time: str = ""    # HH:MM；留空不自动发日报
+    content_max_text_chars: int = 120000
+    content_fetch_timeout: int = 15
+    content_fetch_max_bytes: int = 2 * 1024 * 1024
+    content_worker_seconds: int = 2
+    content_asr_enabled: bool = False
+    content_ffmpeg_bin: str = "ffmpeg"
+    content_asr_model: str = "small"
+    content_asr_cache_dir: str = "data/asr-models"
+    content_media_max_seconds: int = 1800
+    content_media_max_bytes: int = 40 * 1024 * 1024
 
     # ---- 管理面板 ----
     admin_enabled: bool = False            # 对外开放的管理页（记忆浏览/人格编辑/重启）
@@ -184,6 +201,7 @@ class Config:
     def from_env(cls) -> "Config":
         load_dotenv()
         qh_text = os.environ.get("QUIET_HOURS", "23:30-07:30")
+        web_enabled = _bool("WEB_FETCH_ENABLED", True)
         return cls(
             api_key=(os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY", "")).strip(),
             base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
@@ -219,8 +237,25 @@ class Config:
             rest_big=min(100.0, max(0.0, _float("REST_BIG", 70.0))),
             vision_enabled=_bool("VISION_ENABLED", True),
             sticker_collect_chance=min(1.0, max(0.0, _float("STICKER_COLLECT_CHANCE", 0.3))),
-            web_fetch_enabled=_bool("WEB_FETCH_ENABLED", True),
+            web_fetch_enabled=web_enabled,
             web_fetch_max_chars=max(500, _int("WEB_FETCH_MAX_CHARS", 3000)),
+            content_enabled=_bool("CONTENT_ENABLED", web_enabled),
+            content_auto_enabled=_bool("CONTENT_AUTO_ENABLED", False),
+            content_allowed_sources=os.environ.get("CONTENT_ALLOWED_SOURCES", "").strip(),
+            content_auto_interval_minutes=max(1, _int("CONTENT_AUTO_INTERVAL_MINUTES", 45)),
+            content_auto_daily_cap=max(0, _int("CONTENT_AUTO_DAILY_CAP", 4)),
+            content_share_daily_cap=max(0, _int("CONTENT_SHARE_DAILY_CAP", 2)),
+            content_daily_report_time=os.environ.get("CONTENT_DAILY_REPORT_TIME", "").strip(),
+            content_max_text_chars=max(5000, _int("CONTENT_MAX_TEXT_CHARS", 120000)),
+            content_fetch_timeout=max(3, _int("CONTENT_FETCH_TIMEOUT", 15)),
+            content_fetch_max_bytes=max(65536, _int("CONTENT_FETCH_MAX_BYTES", 2 * 1024 * 1024)),
+            content_worker_seconds=max(1, _int("CONTENT_WORKER_SECONDS", 2)),
+            content_asr_enabled=_bool("CONTENT_ASR_ENABLED", False),
+            content_ffmpeg_bin=os.environ.get("CONTENT_FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg",
+            content_asr_model=os.environ.get("CONTENT_ASR_MODEL", "small").strip() or "small",
+            content_asr_cache_dir=os.environ.get("CONTENT_ASR_CACHE_DIR", "data/asr-models").strip(),
+            content_media_max_seconds=max(30, _int("CONTENT_MEDIA_MAX_SECONDS", 1800)),
+            content_media_max_bytes=max(1024 * 1024, _int("CONTENT_MEDIA_MAX_BYTES", 40 * 1024 * 1024)),
             admin_enabled=_bool("ADMIN_ENABLED", False),
             admin_host=os.environ.get("ADMIN_HOST", "0.0.0.0").strip() or "0.0.0.0",
             admin_port=max(1, _int("ADMIN_PORT", 5800)),

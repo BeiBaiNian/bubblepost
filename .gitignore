@@ -38,7 +38,20 @@ Thumbs.db
 *.p12
 *.pfx
 
+# Android builds, local SDK paths and signing keys
+/android/local.properties
+/android/.gradle/
+/android/.kotlin/
+/android/.gradle-dist/
+/android/gradle-8.9-bin.zip
+/android/gradle-8.9-bin.zip.sha256
+*.apk
+*.aab
+*.jks
+*.keystore
+
 # Additional local analysis caches
+.playwright-mcp/
 .mypy_cache/
 .pyright/
 .coverage

@@ -16,6 +16,7 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
+from . import __version__
 from .config import Config
 from .store import STAGE_NAMES
 
@@ -138,7 +139,7 @@ class Brain:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.cfg.api_key}",
             # 网关要求客户端自报身份，别用默认的 Python-urllib
-            "User-Agent": "bubblepost-pet/0.1.0",
+            "User-Agent": f"bubblepost-pet/{__version__}",
         }
         if getattr(self.cfg, "session_id", ""):
             # OpenCode Go 要求每次请求带稳定的会话标识，用于路由和缓存

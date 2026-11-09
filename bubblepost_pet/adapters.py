@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .config import Config
+from .delivery import DeliveryUnknown
 from .life import Pet
 
 FACE_RE = re.compile(r"\[face:(\d+)\]")
@@ -32,6 +33,17 @@ FACE_RE = re.compile(r"\[face:(\d+)\]")
 
 def strip_faces(text: str) -> str:
     return FACE_RE.sub("", text).strip()
+
+
+def _onebot_send_ok(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    try:
+        if int(result.get("retcode") or 0) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return str(result.get("status") or "ok").lower() not in ("failed", "failure", "error")
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None,
@@ -159,6 +171,9 @@ class TelegramAdapter:
 
     async def run(self, pet: Pet) -> None:
         self.pet = pet
+        pet.owner_provider = lambda: (
+            f"private:tg{self.chat_id}" if self.chat_id and not str(self.chat_id).startswith("-") else ""
+        )
         offset = 0
         print(f"[telegram] 上线，chat_id={self.chat_id or '未设置（首次对话自动记住）'}", flush=True)
         while True:
@@ -327,24 +342,47 @@ class OneBotAdapter:
             return f"private:{target['user_id']}"
         return ""
 
-    async def _post(self, target: dict[str, Any], message: Any) -> None:
+    async def _post(self, target: dict[str, Any], message: Any) -> bool:
         try:
             if target.get("type") == "group":
                 if not self.cfg.onebot_group_reply:
                     # 群回复关掉时宁可丢，也不要把群内容转到私聊
                     print("[onebot] ONEBOT_GROUP_REPLY=false，群消息已丢弃", flush=True)
-                    return
-                await asyncio.to_thread(
+                    return False
+                result = await asyncio.to_thread(
                     self._api, "send_group_msg",
                     {"group_id": target["group_id"], "message": message},
                 )
-            elif target.get("type") == "private" and target.get("user_id"):
-                await asyncio.to_thread(
+                return _onebot_send_ok(result)
+            if target.get("type") == "private" and target.get("user_id"):
+                result = await asyncio.to_thread(
                     self._api, "send_private_msg",
                     {"user_id": target["user_id"], "message": message},
                 )
+                return _onebot_send_ok(result)
         except Exception as e:
             print(f"[onebot send error] {e}", flush=True)
+            raise DeliveryUnknown(f"OneBot投递结果未知：{type(e).__name__}") from e
+
+    @staticmethod
+    def _target_from_conv(conv: str) -> dict[str, Any] | None:
+        kind, sep, ident = (conv or "").partition(":")
+        if not sep or not ident or not ident.isdigit():
+            return None
+        value: Any = int(ident)
+        if kind == "private":
+            return {"type": "private", "user_id": value}
+        if kind == "group":
+            return {"type": "group", "group_id": value}
+        return None
+
+    async def send_to_conv(self, text: str, conv: str) -> bool:
+        """后台任务专用显式路由；无效目标宁可失败，也不回退到最近群聊。"""
+        target = self._target_from_conv(conv)
+        if target is None:
+            print(f"[onebot] 无法识别定向会话，消息未发送：{conv[:40]}", flush=True)
+            return False
+        return await self._post(target, self._msg(text))
 
     async def send(self, text: str) -> None:
         if not self.private_target and not self.group_targets:
@@ -367,6 +405,17 @@ class OneBotAdapter:
             msg.append({"type": "text", "data": {"text": caption}})
         msg.append({"type": "image", "data": {"file": b64}})
         await self._post(target, msg)
+
+    async def send_image_to_conv(self, data: bytes, caption: str = "", conv: str = "") -> bool:
+        target = self._target_from_conv(conv)
+        if target is None:
+            return False
+        b64 = "base64://" + base64.b64encode(data).decode()
+        msg: list[dict[str, Any]] = []
+        if caption:
+            msg.append({"type": "text", "data": {"text": caption}})
+        msg.append({"type": "image", "data": {"file": b64}})
+        return await self._post(target, msg)
 
     def _msg(self, text: str) -> Any:
         """把 [face:14] 和 @爸爸/@妈妈 转成 QQ 原生段。"""
@@ -549,6 +598,11 @@ class OneBotAdapter:
         self.pet = pet
         self.loop = asyncio.get_running_loop()
         pet.conv_provider = self.peek_target_conv
+        pet.conv_sender = self.send_to_conv
+        pet.image_conv_sender = self.send_image_to_conv
+        pet.owner_provider = lambda: (
+            f"private:{self.private_target['user_id']}" if self.private_target.get("user_id") else ""
+        )
         self._load_target()
         self._fetch_self()
         self._serve()
@@ -644,32 +698,32 @@ class OneBotAdapter:
 
             cmd = _command(text)
             if cmd == "/state":
-                await self.send(pet.describe())
+                await self.send_to_conv(pet.describe(), conv)
                 continue
             if cmd == "/stats":
-                await self.send(await asyncio.to_thread(pet.stats_text))
+                await self.send_to_conv(await asyncio.to_thread(pet.stats_text), conv)
                 continue
             if cmd == "/quota":
                 # 额度是主人自己的账，群里只让主人查
                 if scene == "private" or str(user_id) in self.cfg.owner_ids:
-                    await self.send(await asyncio.to_thread(pet.quota_text, True))
+                    await self.send_to_conv(await asyncio.to_thread(pet.quota_text, True), conv)
                 continue
             if cmd == "/memory":
                 if scene == "private" or str(user_id) in self.cfg.owner_ids:
                     from .report import memory_text
 
-                    await self.send(memory_text(pet.store, limit=6))
+                    await self.send_to_conv(memory_text(pet.store, limit=6), conv)
                 continue
             quick = pet.try_quick_command(
                 text, conv=conv, who=self.cfg.family.get(str(user_id), "")
             )
             if quick is not None:
-                await self.send(quick)
+                await self.send_to_conv(quick, conv)
                 continue
             reply = await pet.reply(text, scene=scene, conv=conv,
                                     speaker=self.cfg.family.get(str(user_id), ""),
                                     image_urls=images, message_ts=message_ts)
-            await self.send(reply)
+            await self.send_to_conv(reply, conv)
             await pet.maybe_sticker(conv=conv)
 
 

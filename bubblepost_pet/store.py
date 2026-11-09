@@ -84,6 +84,74 @@ CREATE TABLE IF NOT EXISTS quota_cache (
     value TEXT NOT NULL,
     ts    REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS content_item (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_url TEXT NOT NULL UNIQUE,
+    platform      TEXT NOT NULL DEFAULT 'web',
+    title         TEXT NOT NULL DEFAULT '',
+    author        TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'queued',
+    content_kind  TEXT NOT NULL DEFAULT '',
+    text          TEXT NOT NULL DEFAULT '',
+    summary       TEXT NOT NULL DEFAULT '',
+    reflection    TEXT NOT NULL DEFAULT '',
+    topics_json   TEXT NOT NULL DEFAULT '[]',
+    content_hash  TEXT NOT NULL DEFAULT '',
+    generation    INTEGER NOT NULL DEFAULT 0,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    fetched_at    REAL NOT NULL DEFAULT 0,
+    summarized_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS content_chunk (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id  INTEGER NOT NULL,
+    seq      INTEGER NOT NULL,
+    text     TEXT NOT NULL,
+    start_ms INTEGER NOT NULL DEFAULT 0,
+    end_ms   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(item_id, seq)
+);
+CREATE TABLE IF NOT EXISTS content_binding (
+    item_id            INTEGER NOT NULL,
+    conv               TEXT NOT NULL,
+    origin             TEXT NOT NULL DEFAULT 'user',
+    request_text       TEXT NOT NULL DEFAULT '',
+    request_generation INTEGER NOT NULL DEFAULT 0,
+    requested_at       REAL NOT NULL,
+    last_referenced_at REAL NOT NULL DEFAULT 0,
+    notify_status      TEXT NOT NULL DEFAULT 'none',
+    notify_attempts    INTEGER NOT NULL DEFAULT 0,
+    next_notify_at     REAL NOT NULL DEFAULT 0,
+    last_error         TEXT NOT NULL DEFAULT '',
+    is_current         INTEGER NOT NULL DEFAULT 1,
+    last_reported_at   REAL NOT NULL DEFAULT 0,
+    notes_saved        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(item_id, conv)
+);
+CREATE TABLE IF NOT EXISTS content_report (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT NOT NULL,
+    period        TEXT NOT NULL,
+    conv          TEXT NOT NULL DEFAULT 'self',
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    text          TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    created_at    REAL NOT NULL,
+    sent_at       REAL NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    UNIQUE(kind, period, conv)
+);
+CREATE INDEX IF NOT EXISTS idx_content_item_status ON content_item(status, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_content_chunk_item ON content_chunk(item_id, seq);
+CREATE INDEX IF NOT EXISTS idx_content_binding_conv ON content_binding(conv, is_current, last_referenced_at);
+CREATE INDEX IF NOT EXISTS idx_content_binding_notify ON content_binding(notify_status, next_notify_at);
+CREATE INDEX IF NOT EXISTS idx_content_report_status ON content_report(kind, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_memory_ts ON memory(ts);
 CREATE INDEX IF NOT EXISTS idx_history_ts ON history(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
@@ -187,6 +255,19 @@ class Store:
         his_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(history)")}
         if "conv" not in his_cols:
             self.db.execute("ALTER TABLE history ADD COLUMN conv TEXT NOT NULL DEFAULT ''")
+        binding_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_binding)")}
+        if binding_cols and "request_text" not in binding_cols:
+            self.db.execute("ALTER TABLE content_binding ADD COLUMN request_text TEXT NOT NULL DEFAULT ''")
+        if binding_cols and "request_generation" not in binding_cols:
+            self.db.execute("ALTER TABLE content_binding ADD COLUMN request_generation INTEGER NOT NULL DEFAULT 0")
+        item_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_item)")}
+        if item_cols and "generation" not in item_cols:
+            self.db.execute("ALTER TABLE content_item ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        report_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_report)")}
+        if report_cols and "attempts" not in report_cols:
+            self.db.execute("ALTER TABLE content_report ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if report_cols and "next_retry_at" not in report_cols:
+            self.db.execute("ALTER TABLE content_report ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0")
 
         # 自己的生活类记忆是安全的，可以在任何场合提
         self.db.execute(
