@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "bubblepost-pet"
-ROOT_FILES = (".env.example", "README.md", "LICENSE")
+ROOT_FILES = (".env.example", "README.md", "LICENSE", "requirements-auth.txt")
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
     "tools/*.py", "docs/*.md", "deploy/*.sh",

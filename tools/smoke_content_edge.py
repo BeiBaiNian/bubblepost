@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 import socket
 import sys
 import tempfile
 import time
+import zlib
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,7 +18,8 @@ from bubblepost_pet.adapters import OneBotAdapter, _onebot_send_ok  # noqa: E402
 from bubblepost_pet.brain import Brain  # noqa: E402
 from bubblepost_pet.config import Config  # noqa: E402
 from bubblepost_pet.content import (  # noqa: E402
-    ContentChunk, ContentError, SafeFetcher, canonicalize_url, chunk_text, is_allowed_url,
+    ContentChunk, ContentError, ExtractedContent, FetchResult, SafeFetcher, canonicalize_url, chunk_text,
+    extract_content, is_allowed_url,
 )
 from bubblepost_pet.delivery import DeliveryUnknown  # noqa: E402
 from bubblepost_pet.life import Pet  # noqa: E402
@@ -141,6 +144,237 @@ async def main() -> int:
     check("实际连接固定公网IP", connections == [public_ip] and dns.call_count == 1)
     check("固定IP连接仍读取原站内容", "safe" in fetched_page.text)
 
+    # B站等服务器可能主动返回压缩HTML，必须按Content-Encoding解码而不是当UTF-8乱码。
+    def fetch_encoded(encoding: str, status: int = 200):
+        plain = b"<title>compressed</title><p>decoded body</p><p>login to continue</p>"
+        if encoding == "gzip":
+            payload = gzip.compress(plain)
+        elif encoding == "deflate":
+            payload = zlib.compress(plain)
+        else:
+            payload = b"unsupported-binary"
+
+        class EncodedResponse:
+            def __init__(self):
+                self.status = status
+                self.payload = payload
+                self.offset = 0
+            def getheader(self, name, default=""):
+                lowered = name.lower()
+                if lowered == "content-type":
+                    return "text/html; charset=utf-8"
+                if lowered == "content-encoding":
+                    return encoding
+                return default
+            def read(self, limit=-1):
+                if self.offset >= len(self.payload):
+                    return b""
+                end = len(self.payload) if limit is None or limit < 0 else min(len(self.payload), self.offset + limit)
+                chunk = self.payload[self.offset:end]
+                self.offset = end
+                return chunk
+
+        captured: dict[str, str] = {}
+
+        class EncodedConnection(FakeConnection):
+            def request(self, method, path, headers=None):
+                captured.update(headers or {})
+            def getresponse(self):
+                return EncodedResponse()
+
+        with patch("bubblepost_pet.content.socket.getaddrinfo", return_value=dns_result), \
+             patch("bubblepost_pet.content._PinnedHTTPConnection", EncodedConnection):
+            return SafeFetcher().fetch("http://rebind.test/compressed"), captured
+
+    for content_encoding in ("gzip", "deflate"):
+        encoded_page, request_headers = fetch_encoded(content_encoding)
+        check(f"{content_encoding}网页正确解码", "compressed" in encoded_page.text and "decoded body" in encoded_page.text)
+        check("请求只声明可解码的gzip", request_headers.get("Accept-Encoding") == "gzip")
+    unsupported_found = False
+    try:
+        fetch_encoded("br")
+    except ContentError as exc:
+        unsupported_found = exc.code == "unsupported_encoding"
+    check("未支持压缩编码明确报错", unsupported_found)
+    compressed_auth = False
+    try:
+        fetch_encoded("gzip", status=403)
+    except ContentError as exc:
+        compressed_auth = exc.code == "auth_required"
+    check("压缩错误页仍识别登录授权", compressed_auth)
+
+    # 平台业务码与动态壳都通过Fake fetcher覆盖，不访问网络。
+    class StaticFetcher:
+        def __init__(self, final_url: str, body: bytes, content_type: str = "text/html; charset=utf-8") -> None:
+            self.final_url = final_url
+            self.body = body
+            self.content_type = content_type
+
+        def fetch(self, url, headers=None, max_bytes=None, allow_media=False):
+            return FetchResult(self.final_url, self.final_url, self.content_type, self.body)
+
+    def bilibili_business_result(code) -> str:
+        url = "https://api.bilibili.com/x/player/v2?bvid=BV1EDGE&cid=123"
+        payload = json.dumps({"code": code, "message": "fake business response", "data": None}).encode()
+        try:
+            extract_content(url, fetcher=StaticFetcher(url, payload, "application/json; charset=utf-8"))
+        except ContentError as exc:
+            return exc.code
+        return "no_error"
+
+    check("B站HTTP200业务码-101识别授权", bilibili_business_result(-101) == "auth_required",
+          bilibili_business_result(-101))
+    other_business_results = {
+        code: bilibili_business_result(code) for code in (-404, -400, 62002, 0)
+    }
+    check("B站其他业务码不误判授权", all(code == "empty_content" for code in other_business_results.values()),
+          str(other_business_results))
+
+    def bilibili_http_business_error(auth_enabled):
+        payload = json.dumps({"code": -101, "message": "offline"}).encode()
+
+        class BilibiliErrorResponse:
+            status = 403
+
+            def getheader(self, name, default=""):
+                if name.lower() == "content-type":
+                    return "application/json; charset=utf-8"
+                return default
+
+            def read(self, limit=-1):
+                if limit is None or limit < 0:
+                    return payload
+                return payload[:limit]
+
+        class BilibiliErrorConnection(FakeConnection):
+            def getresponse(self):
+                return BilibiliErrorResponse()
+
+        try:
+            with patch("bubblepost_pet.content.socket.getaddrinfo", return_value=dns_result), patch(
+                "bubblepost_pet.content._PinnedHTTPSConnection", BilibiliErrorConnection,
+            ):
+                SafeFetcher(auth_business_errors=auth_enabled).fetch("https://api.bilibili.com/x/player/v2")
+        except ContentError as exc:
+            return exc.code
+        return "no_error"
+
+    check("HTTP错误页B站业务码在启用时识别授权", bilibili_http_business_error(True) == "auth_required")
+    check("关闭授权时HTTP错误页业务码不阻断公开降级", bilibili_http_business_error(False) == "fetch_failed")
+
+    class BilibiliFetcher:
+        def __init__(self, auth_enabled=True, subtitle_mode="business") -> None:
+            self.auth_business_errors = auth_enabled
+            self.subtitle_mode = subtitle_mode
+            initial = {"videoData": {"bvid": "BV1OFF", "cid": 123, "title": "公开标题",
+                                     "desc": "公开简介", "owner": {"name": "作者"}}}
+            subtitles = [{"subtitle_url": "https://api.bilibili.com/subtitle.test"}] if subtitle_mode else []
+            playinfo = {"code": 0, "data": {"subtitle": {"subtitles": subtitles}}}
+            self.page = (
+                "<html><head><title>公开标题</title></head><body><script>"
+                f"window.__INITIAL_STATE__={json.dumps(initial)};"
+                f"window.__playinfo__={json.dumps(playinfo)};"
+                "</script></body></html>"
+            )
+
+        def fetch(self, url, headers=None, max_bytes=None, allow_media=False):
+            if "subtitle.test" in url:
+                if self.subtitle_mode == "http_error":
+                    raise ContentError("网站需要本人登录授权", "auth_required")
+                if self.subtitle_mode == "rate_limit":
+                    raise ContentError("网站请求过于频繁", "rate_limited")
+                payload = {"code": -101}
+            elif "x/player/v2" in url:
+                payload = {"code": -101}
+            else:
+                return FetchResult(url, url, "text/html; charset=utf-8", self.page.encode())
+            return FetchResult(url, url, "application/json; charset=utf-8", json.dumps(payload).encode())
+
+    def bilibili_with_business_error(auth_enabled):
+        return extract_content(
+            "https://www.bilibili.com/video/BV1OFF",
+            fetcher=BilibiliFetcher(auth_enabled=auth_enabled, subtitle_mode=""),
+        )
+
+    business_auth = ""
+    try:
+        bilibili_with_business_error(True)
+    except ContentError as exc:
+        business_auth = exc.code
+    check("启用授权时B站业务码不被metadata吞掉", business_auth == "auth_required", business_auth)
+    try:
+        fallback = bilibili_with_business_error(False)
+        fallback_kind = fallback.content_kind
+    except ContentError as exc:
+        fallback_kind = exc.code
+    check("关闭授权时B站业务码保留metadata降级", fallback_kind == "metadata", fallback_kind)
+
+    subtitle_auth = ""
+    try:
+        extract_content("https://www.bilibili.com/video/BV1OFF",
+                        fetcher=BilibiliFetcher(subtitle_mode="http_error"))
+    except ContentError as exc:
+        subtitle_auth = exc.code
+    check("字幕请求授权错误不被降级吞掉", subtitle_auth == "auth_required", subtitle_auth)
+    subtitle_rate = ""
+    try:
+        extract_content("https://www.bilibili.com/video/BV1OFF",
+                        fetcher=BilibiliFetcher(subtitle_mode="rate_limit"))
+    except ContentError as exc:
+        subtitle_rate = exc.code
+    check("字幕请求限流不被降级吞掉", subtitle_rate == "rate_limited", subtitle_rate)
+    try:
+        subtitle_fallback = extract_content(
+            "https://www.bilibili.com/video/BV1OFF",
+            fetcher=BilibiliFetcher(auth_enabled=False, subtitle_mode="business"),
+        )
+        subtitle_fallback_kind = subtitle_fallback.content_kind
+    except ContentError as exc:
+        subtitle_fallback_kind = exc.code
+    check("关闭授权时字幕业务码仍可metadata降级", subtitle_fallback_kind == "metadata", subtitle_fallback_kind)
+
+    class MediaRateFetcher:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def fetch(self, *args, **kwargs):
+            raise ContentError("媒体请求受到限流", "rate_limited")
+
+    original_asr = cfg.content_asr_enabled
+    cfg.content_asr_enabled = True
+    media_error = ""
+    metadata_with_media = ExtractedContent(
+        user_url, "web", "媒体标题", "", "标题与简介", "metadata", [], "https://example.com/audio",
+    )
+    try:
+        with patch("bubblepost_pet.content_service.SafeFetcher", MediaRateFetcher), patch(
+            "bubblepost_pet.content_service.extract_content", return_value=metadata_with_media,
+        ):
+            service._fetch_extracted({"id": int(user_item["id"]), "canonical_url": user_url})
+    except ContentError as exc:
+        media_error = exc.code
+    finally:
+        cfg.content_asr_enabled = original_asr
+    check("媒体请求结构化错误不被ASR降级吞掉", media_error == "rate_limited", media_error)
+
+    def html_extract_error(page: str) -> str:
+        url = "https://example.com/empty-or-dynamic"
+        try:
+            extract_content(url, fetcher=StaticFetcher(url, page.encode()))
+        except ContentError as exc:
+            return exc.code
+        return "no_error"
+
+    dynamic_shell = (
+        "<html><head><title>动态空壳</title></head><body>"
+        "<div id=\"app\"></div><script src=\"/assets/app.js\"></script></body></html>"
+    )
+    check("明确动态空壳识别浏览器渲染", html_extract_error(dynamic_shell) == "browser_required",
+          html_extract_error(dynamic_shell))
+    plain_empty = "<html><head><title>普通空页面</title></head><body></body></html>"
+    check("普通空HTML仍为空内容", html_extract_error(plain_empty) == "empty_content",
+          html_extract_error(plain_empty))
+
     # 管理重试与旧worker代际。
     generation_item, _ = db.enqueue("https://example.com/generation", "private:A")
     old_claim = db.claim_item()
@@ -222,6 +456,163 @@ async def main() -> int:
     store.db.execute("UPDATE content_report SET status='sent' WHERE id=?", (sent_report_row["id"],))
     store.db.commit()
     check("已发送汇报禁止人工重发", not db.retry_report(int(sent_report_row["id"])))
+
+    # 以下状态机用例使用独立临时库，避免其他待办任务影响认领断言。
+    def isolated_content(name: str):
+        local_cfg = Config()
+        local_cfg.db_path = os.path.join(os.path.dirname(cfg.db_path), f"{name}.db")
+        local_cfg.api_key = ""
+        local_cfg.owner_ids = ("10001",)
+        local_cfg.quiet_hours = (3.0, 4.0)
+        local_store = Store(local_cfg.db_path)
+        local_pet = Pet(local_cfg, local_store, EdgeBrain(local_cfg), send)
+        local_pet.conv_sender = send_conv
+        local_service = local_pet.content
+        local_service.save_runtime({"auto_enabled": False})
+        return local_pet, local_service, local_store, local_service.db
+
+    # HTTP 429进入限流状态，前两次只退避，到期再认领，第三次才通知人工处理。
+    rate_pet, rate_service, rate_store, rate_db = isolated_content("rate-limited")
+    rate_item, _ = rate_db.enqueue(
+        "https://example.com/rate-limited", "private:rate", "user", "web", "看看限流内容",
+    )
+    rate_claim = rate_db.claim_item()
+    rate_states: list[tuple[str, int, bool]] = []
+    rate_backoff_blocked = True
+    rate_due_claimed = True
+    rate_notice_early = True
+    with patch.object(
+        rate_service, "_fetch_extracted",
+        side_effect=ContentError("网站请求过于频繁，已暂停自动重试", "rate_limited"),
+    ):
+        for expected_attempt in range(1, 4):
+            if rate_claim is None:
+                rate_due_claimed = False
+                break
+            rate_service._process_claimed(rate_claim, rate_pet)
+            rate_row = rate_db.get(int(rate_item["id"]))
+            rate_states.append((
+                str(rate_row["status"]), int(rate_row["attempts"]),
+                float(rate_row["next_retry_at"]) > time.time(),
+            ))
+            if expected_attempt < 3:
+                rate_backoff_blocked = rate_backoff_blocked and rate_db.claim_item() is None
+                rate_notice_early = rate_notice_early and rate_db.claim_notification() is None
+                rate_store.db.execute(
+                    "UPDATE content_item SET next_retry_at=? WHERE id=?",
+                    (time.time() - 1, rate_item["id"]),
+                )
+                rate_store.db.commit()
+                rate_claim = rate_db.claim_item()
+                rate_due_claimed = rate_due_claimed and bool(
+                    rate_claim is not None
+                    and int(rate_claim["id"]) == int(rate_item["id"])
+                    and int(rate_claim["attempts"]) == expected_attempt + 1
+                )
+    check("内容任务429入库为限流并退避", len(rate_states) == 3
+          and [row[:2] for row in rate_states] == [("rate_limited", 1), ("rate_limited", 2), ("rate_limited", 3)]
+          and all(row[2] for row in rate_states), str(rate_states))
+    check("限流退避期间不认领", rate_backoff_blocked)
+    check("限流退避到期可认领", rate_due_claimed and len(rate_states) == 3)
+    check("限流未达次数不提前通知", rate_notice_early)
+    check("限流达到次数停止自动认领", rate_db.claim_item() is None)
+    rate_notice = rate_db.claim_notification()
+    rate_notice_text = rate_service.render_notification(rate_notice) if rate_notice is not None else ""
+    check("限流达到次数后有明确通知", rate_notice is not None
+          and rate_notice["status"] == "rate_limited" and int(rate_notice["attempts"]) == 3
+          and "限流" in rate_notice_text and "人工重试" in rate_notice_text, rate_notice_text)
+
+    # 动态浏览器阻塞不是授权问题，不能消耗次数或被worker自动重试。
+    browser_pet, browser_service, _browser_store, browser_db = isolated_content("browser-required")
+    browser_item, _ = browser_db.enqueue(
+        "https://example.com/browser-required", "private:browser", "user", "web", "看看动态页",
+    )
+    browser_claim = browser_db.claim_item()
+    with patch.object(
+        browser_service, "_fetch_extracted",
+        side_effect=ContentError("页面需要动态浏览器渲染", "browser_required"),
+    ):
+        browser_service._process_claimed(browser_claim, browser_pet)
+    browser_row = browser_db.get(int(browser_item["id"]))
+    check("浏览器阻塞任务不自动认领", browser_row["status"] == "browser_required"
+          and int(browser_row["attempts"]) == 0 and browser_db.claim_item() is None)
+    browser_notice = browser_db.claim_notification()
+    browser_text = browser_service.render_notification(browser_notice) if browser_notice is not None else ""
+    check("浏览器阻塞通知不误称授权问题", browser_notice is not None
+          and browser_notice["status"] == "browser_required" and "动态页面" in browser_text
+          and "这不是登录授权问题" in browser_text and "需要本人登录授权" not in browser_text
+          and "完成授权" not in browser_text, browser_text)
+
+    # 通知投递抛异常只进入unknown；并发新请求的代际不能被旧异常覆盖。
+    notify_pet, notify_service, _notify_store, notify_db = isolated_content("notification-unknown")
+    notify_url = "https://example.com/notification-unknown"
+    notify_conv = "private:notify"
+    notify_item, _ = notify_db.enqueue(notify_url, notify_conv, "user", "web")
+    notify_claim = notify_db.claim_item()
+    notify_db.save_fetched(
+        int(notify_item["id"]), platform="web", title="投递未知", author="", text="用于测试通知投递的正文",
+        content_kind="webpage", content_hash="notification-hash",
+        chunks=[ContentChunk(0, "用于测试通知投递的正文")],
+        expected_generation=int(notify_claim["generation"]),
+    )
+    notify_fetched = notify_db.get(int(notify_item["id"]))
+    notify_db.mark_ready(
+        int(notify_item["id"]), "通知摘要", "通知感想", [], int(notify_fetched["generation"]),
+    )
+
+    def notification_binding():
+        return _notify_store.db.execute(
+            "SELECT notify_status,notify_attempts,request_generation,request_text "
+            "FROM content_binding WHERE item_id=? AND conv=?",
+            (notify_item["id"], notify_conv),
+        ).fetchone()
+
+    initial_request_generation = int(notification_binding()["request_generation"])
+    notify_calls: list[tuple[str, str]] = []
+
+    async def raise_delivery(text: str, conv: str) -> bool:
+        notify_calls.append((conv, text))
+        raise RuntimeError("投递回包丢失，结果未知")
+
+    notify_pet.deliver_content_result = raise_delivery  # type: ignore[method-assign]
+    await notify_service.run_once(notify_pet)
+    unknown_binding = notification_binding()
+    check("内容通知异常进入未知终态", unknown_binding["notify_status"] == "unknown"
+          and int(unknown_binding["notify_attempts"]) == 1
+          and int(unknown_binding["request_generation"]) == initial_request_generation)
+    await notify_service.run_once(notify_pet)
+    unknown_after = notification_binding()
+    check("内容通知未知不自动重发", len(notify_calls) == 1
+          and unknown_after["notify_status"] == "unknown")
+
+    notify_db.enqueue(notify_url, notify_conv, "user", "web", "第二次请求")
+    second_request_generation = int(notification_binding()["request_generation"])
+
+    async def new_request_then_raise(text: str, conv: str) -> bool:
+        notify_calls.append((conv, text))
+        notify_db.enqueue(notify_url, notify_conv, "user", "web", "投递期间提交的新请求")
+        raise RuntimeError("旧请求投递结果未知")
+
+    notify_pet.deliver_content_result = new_request_then_raise  # type: ignore[method-assign]
+    await notify_service.run_once(notify_pet)
+    raced_binding = notification_binding()
+    expected_raced_generation = second_request_generation + 1
+    check("旧未知结果不覆盖新request_generation", raced_binding["notify_status"] == "pending"
+          and int(raced_binding["request_generation"]) == expected_raced_generation
+          and raced_binding["request_text"] == "投递期间提交的新请求"
+          and int(raced_binding["notify_attempts"]) == 0)
+
+    async def succeed_delivery(text: str, conv: str) -> bool:
+        notify_calls.append((conv, text))
+        return True
+
+    notify_pet.deliver_content_result = succeed_delivery  # type: ignore[method-assign]
+    new_notice_delivered = await notify_service.run_once(notify_pet)
+    final_binding = notification_binding()
+    check("新request_generation通知仍可完成", new_notice_delivered
+          and final_binding["notify_status"] == "sent"
+          and int(final_binding["request_generation"]) == expected_raced_generation
+          and final_binding["request_text"] == "投递期间提交的新请求")
 
     ok_all = True
     for name, ok, note in CHECKS:

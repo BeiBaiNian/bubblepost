@@ -86,3 +86,107 @@ if (editor) {
     reader.readAsDataURL(file);
   });
 }
+
+// 站点授权：官方登录页只以截图呈现在同源面板，点击和键盘输入经管理员鉴权后转发。
+const authView = document.querySelector("[data-auth-view]");
+if (authView) {
+  const screen = document.getElementById("auth-screen");
+  const statusLabel = authView.querySelector("[data-auth-status]");
+  const errorLabel = authView.querySelector("[data-auth-error]");
+  const remainingLabel = authView.querySelector("[data-auth-remaining]");
+  const statusNames = {
+    pending: "正在启动官方登录页",
+    waiting_for_scan: "请扫码或按页面提示登录",
+    waiting_for_user: "等待本人操作",
+    manual_verification_required: "请本人完成安全验证",
+    authorized: "授权成功",
+    expired: "授权已超时",
+    cancelled: "已取消",
+    failed: "授权失败",
+  };
+  let actionPending = false;
+
+  async function authAction(action, values = {}) {
+    if (actionPending) {
+      errorLabel.textContent = "上一个授权操作尚未完成，请稍候再试；本次输入未被发送";
+      return false;
+    }
+    actionPending = true;
+    try {
+      const body = new URLSearchParams({ session: new URL(authView.dataset.statusUrl, window.location.href).searchParams.get("id"), action });
+      for (const [key, value] of Object.entries(values)) body.set(key, String(value));
+      const response = await fetch(authView.dataset.actionUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body,
+        credentials: "same-origin",
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) {
+        errorLabel.textContent = result.error || "操作未执行，请刷新授权状态";
+        return false;
+      }
+      errorLabel.textContent = "";
+      return true;
+    } catch {
+      errorLabel.textContent = "面板连接失败，请先确认服务器状态，不要重复输入敏感信息";
+      return false;
+    } finally {
+      actionPending = false;
+    }
+  }
+
+  screen.addEventListener("click", event => {
+    if (!screen.naturalWidth || !screen.naturalHeight) return;
+    const rect = screen.getBoundingClientRect();
+    const x = (event.clientX - rect.left) * screen.naturalWidth / rect.width;
+    const y = (event.clientY - rect.top) * screen.naturalHeight / rect.height;
+    authAction("click", { x: Math.round(x), y: Math.round(y) });
+  });
+  for (const button of authView.querySelectorAll("[data-auth-key]")) {
+    button.addEventListener("click", () => authAction("key", { key: button.dataset.authKey }));
+  }
+  for (const button of authView.querySelectorAll("[data-auth-scroll]")) {
+    button.addEventListener("click", () => authAction("scroll", { dx: 0, dy: button.dataset.authScroll === "up" ? -600 : 600 }));
+  }
+  const textForm = authView.querySelector("[data-auth-text]");
+  textForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = textForm.elements.text;
+    const text = input.value;
+    if (!text) return;
+    const accepted = await authAction("text", { text });
+    if (accepted && input.value === text) input.value = "";
+  });
+
+  function renderRemaining(seconds) {
+    if (!remainingLabel) return;
+    const value = Number(seconds);
+    if (!Number.isFinite(value)) return;
+    const total = Math.max(0, Math.floor(value));
+    const minutes = String(Math.floor(total / 60)).padStart(2, "0");
+    const remainingSeconds = String(total % 60).padStart(2, "0");
+    remainingLabel.textContent = `${minutes}:${remainingSeconds}`;
+  }
+
+  async function refreshAuth() {
+    if (document.hidden) return;
+    try {
+      const response = await fetch(authView.dataset.statusUrl, { credentials: "same-origin", cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok || !result.ok) return;
+      statusLabel.textContent = statusNames[result.status] || result.status;
+      errorLabel.textContent = result.error || "";
+      // 倒计时仅展示服务端结果；过期与页面跳转仍由后端状态和 terminal 决定。
+      renderRemaining(result.remaining_seconds);
+      if (result.terminal) {
+        window.location.href = authView.dataset.completeUrl;
+        return;
+      }
+      screen.src = authView.dataset.screenUrl + "&_=" + Date.now();
+    } catch {
+      // 临时网络错误保留当前画面，避免自动重发任何表单或输入。
+    }
+  }
+  window.setInterval(refreshAuth, 1600);
+}

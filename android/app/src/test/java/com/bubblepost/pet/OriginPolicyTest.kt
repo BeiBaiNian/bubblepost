@@ -29,6 +29,37 @@ class OriginPolicyTest {
     }
 
     @Test
+    fun `allows valid external HTTP navigations to use the system browser`() {
+        val oauthUrl = "https://login.example/oauth/authorize?client_id=bubblepost&state=opaque"
+        assertTrue(OriginPolicy.shouldOpenExternally(config, oauthUrl))
+        assertTrue(OriginPolicy.shouldOpenExternally(config, "http://login.example:8080/login"))
+        assertFalse(OriginPolicy.isAllowedNavigation(config, oauthUrl))
+        assertFalse(OriginPolicy.shouldOpenExternally(config, "https://user@login.example/"))
+        assertFalse(OriginPolicy.shouldOpenExternally(config, "https://login.example:99999/"))
+    }
+
+    @Test
+    fun `keeps dangerous schemes out of external browser navigation`() {
+        listOf(
+            "file:///sdcard/x",
+            "content://downloads/x",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "intent://scan/#Intent;scheme=https;end",
+            "ftp://login.example/file",
+        ).forEach {
+            assertFalse(OriginPolicy.shouldOpenExternally(config, it))
+        }
+    }
+
+    @Test
+    fun `does not externally open same origin or about blank`() {
+        assertFalse(OriginPolicy.shouldOpenExternally(config, config.overviewUrl))
+        assertFalse(OriginPolicy.shouldOpenExternally(config, "https://panel.example/settings?token=secret"))
+        assertFalse(OriginPolicy.shouldOpenExternally(config, "about:blank"))
+    }
+
+    @Test
     fun `recognizes only same origin native connection settings links`() {
         assertTrue(OriginPolicy.isConnectionSettingsRequest(config, "https://panel.example/settings?connection=1&token=secret"))
         assertTrue(OriginPolicy.isConnectionSettingsRequest(config, "https://panel.example/settings?token=secret&connection=1"))

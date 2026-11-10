@@ -148,6 +148,10 @@ class Config:
     content_asr_cache_dir: str = "data/asr-models"
     content_media_max_seconds: int = 1800
     content_media_max_bytes: int = 40 * 1024 * 1024
+    content_auth_enabled: bool = False      # 本人站点授权；依赖浏览器与加密可选组件
+    content_auth_session_seconds: int = 600
+    content_auth_key_file: str = ""         # 默认与数据库同目录：content-auth-master.key
+    content_auth_headless: bool = True
 
     # ---- 管理面板 ----
     admin_enabled: bool = False            # 对外开放的管理页（记忆浏览/人格编辑/重启）
@@ -256,6 +260,10 @@ class Config:
             content_asr_cache_dir=os.environ.get("CONTENT_ASR_CACHE_DIR", "data/asr-models").strip(),
             content_media_max_seconds=max(30, _int("CONTENT_MEDIA_MAX_SECONDS", 1800)),
             content_media_max_bytes=max(1024 * 1024, _int("CONTENT_MEDIA_MAX_BYTES", 40 * 1024 * 1024)),
+            content_auth_enabled=_bool("CONTENT_AUTH_ENABLED", False),
+            content_auth_session_seconds=max(60, _int("CONTENT_AUTH_SESSION_SECONDS", 600)),
+            content_auth_key_file=os.environ.get("CONTENT_AUTH_KEY_FILE", "").strip(),
+            content_auth_headless=_bool("CONTENT_AUTH_HEADLESS", True),
             admin_enabled=_bool("ADMIN_ENABLED", False),
             admin_host=os.environ.get("ADMIN_HOST", "0.0.0.0").strip() or "0.0.0.0",
             admin_port=max(1, _int("ADMIN_PORT", 5800)),

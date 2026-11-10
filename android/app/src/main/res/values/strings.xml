@@ -20,7 +20,7 @@
     <string name="enter_panel">进入面板</string>
     <string name="return_panel">返回面板</string>
     <string name="forget_connection">忘记连接</string>
-    <string name="connection_security_note">凭据只发送到所填协议、地址和端口。跨地址跳转会被拦截，忘记连接会删除本机密文与密钥。</string>
+    <string name="connection_security_note">凭据只发送到所填协议、地址和端口。合法 HTTP/HTTPS 站外链接交由系统浏览器打开，管理 token 不会附加到站外地址；危险协议仍拦截。忘记连接会删除本机密文与密钥。</string>
     <string name="testing_connection">正在连接并检查面板版本…</string>
     <string name="connection_succeeded">连接成功，可以进入面板。</string>
     <string name="host_required">请输入服务器地址。</string>
@@ -47,7 +47,8 @@
     <string name="panel_certificate_error">HTTPS 证书校验失败，已停止加载。请在连接设置中检查服务器证书和地址。</string>
     <string name="panel_token_error">服务器拒绝了当前 token（HTTP 403）。请返回连接设置重新填写。</string>
     <string name="panel_http_error">面板返回 HTTP %1$d。请重新读取状态或检查服务是否已重启。</string>
-    <string name="panel_external_blocked">已拦截离开当前实例的地址，token 不会发送到其他服务器。</string>
+    <string name="panel_external_blocked">已拦截不安全的站外地址，token 不会发送到其他服务器。</string>
+    <string name="panel_external_browser_unavailable">无法打开系统浏览器，已阻止此次站外访问。请安装或启用浏览器后重试；管理 token 不会附加到站外地址。</string>
     <string name="file_chooser">选择图片</string>
     <string name="file_chooser_unavailable">没有可用的文件选择器。</string>
     <string name="file_type_error">请选择 PNG、JPEG、GIF 或 WebP 图片。</string>

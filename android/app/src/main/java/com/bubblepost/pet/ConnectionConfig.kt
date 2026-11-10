@@ -138,6 +138,20 @@ object OriginPolicy {
     fun isAllowedNavigation(config: ConnectionConfig, rawUrl: String): Boolean =
         rawUrl == "about:blank" || isSameOrigin(config, rawUrl)
 
+    /** 只有合法且非同源的绝对 HTTP(S) 地址才能交给系统浏览器。 */
+    fun shouldOpenExternally(config: ConnectionConfig, rawUrl: String): Boolean {
+        if (isSameOrigin(config, rawUrl)) return false
+        val uri = try {
+            URI(rawUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme !in setOf("http", "https") || uri.isOpaque || uri.host == null) return false
+        if (uri.userInfo != null || ConnectionConfig.normalizeHost(uri.host) == null) return false
+        return uri.port == -1 || uri.port in 1..65535
+    }
+
     fun isConnectionSettingsRequest(config: ConnectionConfig, rawUrl: String): Boolean {
         if (!isSameOrigin(config, rawUrl)) return false
         val uri = try {

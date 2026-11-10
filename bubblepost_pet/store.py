@@ -147,6 +147,34 @@ CREATE TABLE IF NOT EXISTS content_report (
     last_error    TEXT NOT NULL DEFAULT '',
     UNIQUE(kind, period, conv)
 );
+CREATE TABLE IF NOT EXISTS content_auth_account (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider           TEXT NOT NULL UNIQUE,
+    platform           TEXT NOT NULL DEFAULT 'web',
+    domain_scope       TEXT NOT NULL,
+    auth_method        TEXT NOT NULL DEFAULT 'browser',
+    status             TEXT NOT NULL DEFAULT 'unauthorized',
+    credential_id      TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL,
+    updated_at         REAL NOT NULL,
+    last_authorized_at REAL NOT NULL DEFAULT 0,
+    last_verified_at   REAL NOT NULL DEFAULT 0,
+    expires_at         REAL NOT NULL DEFAULT 0,
+    last_error         TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS content_auth_session (
+    id         TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL,
+    provider   TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    auth_url   TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_content_auth_session_account ON content_auth_session(account_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_content_auth_session_status ON content_auth_session(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_content_item_status ON content_item(status, next_retry_at, id);
 CREATE INDEX IF NOT EXISTS idx_content_chunk_item ON content_chunk(item_id, seq);
 CREATE INDEX IF NOT EXISTS idx_content_binding_conv ON content_binding(conv, is_current, last_referenced_at);
@@ -268,6 +296,17 @@ class Store:
             self.db.execute("ALTER TABLE content_report ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         if report_cols and "next_retry_at" not in report_cols:
             self.db.execute("ALTER TABLE content_report ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0")
+        auth_account_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_auth_account)")}
+        for name, definition in (
+            ("platform", "TEXT NOT NULL DEFAULT 'web'"),
+            ("last_authorized_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_verified_at", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if auth_account_cols and name not in auth_account_cols:
+                self.db.execute(f"ALTER TABLE content_auth_account ADD COLUMN {name} {definition}")
+        auth_session_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_auth_session)")}
+        if auth_session_cols and "auth_url" not in auth_session_cols:
+            self.db.execute("ALTER TABLE content_auth_session ADD COLUMN auth_url TEXT NOT NULL DEFAULT ''")
 
         # 自己的生活类记忆是安全的，可以在任何场合提
         self.db.execute(

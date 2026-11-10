@@ -1,6 +1,8 @@
 package com.bubblepost.pet
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
@@ -204,6 +206,20 @@ class PanelController(
         errorLayout.visibility = View.VISIBLE
     }
 
+    private fun openExternal(rawUrl: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        try {
+            // 只传递页面原有的站外地址，不读取或附加 connection.token。
+            activity.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            activity.showMessage(activity.getString(R.string.panel_external_browser_unavailable))
+        } catch (_: SecurityException) {
+            activity.showMessage(activity.getString(R.string.panel_external_browser_unavailable))
+        }
+    }
+
     private inner class PanelWebViewClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val rawUrl = request.url.toString()
@@ -211,9 +227,13 @@ class PanelController(
                 activity.openConnectionSettings()
                 return true
             }
-            val allowed = OriginPolicy.isAllowedNavigation(connection, rawUrl)
-            if (!allowed) activity.showMessage(activity.getString(R.string.panel_external_blocked))
-            return !allowed
+            if (OriginPolicy.isAllowedNavigation(connection, rawUrl)) return false
+            if (request.isForMainFrame && OriginPolicy.shouldOpenExternally(connection, rawUrl)) {
+                openExternal(rawUrl)
+            } else {
+                activity.showMessage(activity.getString(R.string.panel_external_blocked))
+            }
+            return true
         }
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {

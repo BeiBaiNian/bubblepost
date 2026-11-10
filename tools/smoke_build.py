@@ -20,7 +20,7 @@ def main() -> int:
     (project / "docs").mkdir()
     (project / "deploy").mkdir()
     shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
-    for name in (".env.example", "README.md", "LICENSE"):
+    for name in (".env.example", "README.md", "LICENSE", "requirements-auth.txt"):
         shutil.copy2(ROOT / name, project / name)
     version_file = project / "bubblepost_pet" / "__init__.py"
     version_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")

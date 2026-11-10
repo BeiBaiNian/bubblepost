@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from typing import Any
@@ -67,7 +68,7 @@ class ContentStore:
                     "next_notify_at=0,last_error='',is_current=1",
                     (item_id, conv, origin, request_text[:1000], now, now),
                 )
-                if row["status"] == "failed" and int(row["attempts"]) >= 3:
+                if row["status"] in ("failed", "rate_limited") and int(row["attempts"]) >= 3:
                     self.db.execute(
                         "UPDATE content_item SET status=CASE WHEN text<>'' THEN 'fetched' ELSE 'queued' END,"
                 "generation=generation+1,attempts=0,next_retry_at=0,last_error='',updated_at=? WHERE id=?",
@@ -130,6 +131,46 @@ class ContentStore:
             rows = self.db.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def update_item(self, item_id: int, *, title: str, author: str, summary: str,
+                    reflection: str, topics: list[str], text: str,
+                    chunks: list[Any] | None = None) -> bool:
+        """人工修正已完成内容；正文变化时由调用方同时提供重新生成的分块。"""
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT status,text FROM content_item WHERE id=?", (item_id,)
+            ).fetchone()
+            if row is None or row["status"] != "ready":
+                raise ValueError("只有已读完且未被删除的内容可以编辑")
+            text = text.strip()
+            if not text:
+                raise ValueError("正文不能为空")
+            text_changed = text != str(row["text"] or "")
+            if text_changed and not chunks:
+                raise ValueError("正文变化后必须重新生成有效分块")
+            content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest() if text_changed else None
+            assignments = "title=?,author=?,summary=?,reflection=?,topics_json=?,text=?,updated_at=?"
+            params: list[Any] = [
+                title.strip(), author.strip(), summary.strip(), reflection.strip(),
+                json.dumps(topics[:6], ensure_ascii=False), text, time.time(),
+            ]
+            if content_hash is not None:
+                assignments += ",content_hash=?"
+                params.append(content_hash)
+            params.append(item_id)
+            self.db.execute(
+                f"UPDATE content_item SET {assignments} WHERE id=? AND status='ready'", params
+            )
+            if text_changed:
+                self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
+                self.db.executemany(
+                    "INSERT INTO content_chunk(item_id,seq,text,start_ms,end_ms) VALUES(?,?,?,?,?)",
+                    [
+                        (item_id, int(c.seq), c.text, int(c.start_ms), int(c.end_ms))
+                        for c in (chunks or [])
+                    ],
+                )
+            return True
+
     def delete(self, item_id: int) -> bool:
         with self._lock, self.db:
             self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
@@ -157,7 +198,7 @@ class ContentStore:
         with self._lock, self.db:
             row = self.db.execute(
                 "SELECT * FROM content_item WHERE next_retry_at<=? AND attempts<3 AND "
-                "(status='queued' OR status='fetched' OR status='failed') "
+                "(status IN ('queued','fetched','failed','rate_limited')) "
                 "ORDER BY id LIMIT 1",
                 (now,),
             ).fetchone()
@@ -193,6 +234,60 @@ class ContentStore:
                      int(getattr(c, "end_ms", 0)))
                     for c in chunks
                 ],
+            )
+
+    def mark_blocked(self, item_id: int, status: str, error: str, expected_generation: int) -> None:
+        """需要本人操作或动态浏览器时不消耗失败次数，也不被 worker 自动认领。"""
+        if status not in ("auth_required", "manual_verification_required", "browser_required"):
+            raise ValueError("无效的内容阻塞状态")
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE content_item SET status=?,attempts=MAX(0,attempts-1),next_retry_at=0,"
+                "last_error=?,updated_at=? WHERE id=? AND generation=?",
+                (status, error[:500], time.time(), item_id, expected_generation),
+            )
+
+    def resume_auth_blocked(self, platform: str) -> list[int]:
+        """授权成功后恢复该平台所有等待任务，并为用户请求重新排队完成通知。"""
+        resumed: list[int] = []
+        now = time.time()
+        with self._lock, self.db:
+            rows = self.db.execute(
+                "SELECT id FROM content_item WHERE platform=? AND status IN "
+                "('auth_required','manual_verification_required')",
+                (platform,),
+            ).fetchall()
+            for row in rows:
+                item_id = int(row["id"])
+                self.db.execute(
+                    "UPDATE content_item SET status=CASE WHEN text<>'' AND content_kind<>'metadata' "
+                    "THEN 'fetched' ELSE 'queued' END,generation=generation+1,attempts=0,"
+                    "next_retry_at=0,last_error='',updated_at=? WHERE id=?",
+                    (now, item_id),
+                )
+                self.db.execute(
+                    "UPDATE content_binding SET request_generation=request_generation+1,"
+                    "notify_status='pending',notify_attempts=0,next_notify_at=0,last_error='' "
+                    "WHERE item_id=? AND origin='user'",
+                    (item_id,),
+                )
+                resumed.append(item_id)
+        return resumed
+
+    def mark_rate_limited(self, item_id: int, error: str, expected_generation: int) -> None:
+        now = time.time()
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT attempts FROM content_item WHERE id=? AND generation=?",
+                (item_id, expected_generation),
+            ).fetchone()
+            if row is None:
+                return
+            delay = min(21600, 900 * max(1, int(row["attempts"])))
+            self.db.execute(
+                "UPDATE content_item SET status='rate_limited',last_error=?,next_retry_at=?,updated_at=? "
+                "WHERE id=? AND generation=?",
+                (error[:500], now + delay, now, item_id, expected_generation),
             )
 
     def mark_failed(self, item_id: int, error: str, expected_generation: int) -> None:
@@ -289,7 +384,9 @@ class ContentStore:
                 "SELECT i.*,b.conv binding_conv,b.notify_attempts,b.requested_at binding_ts,b.request_text,b.request_generation "
                 "FROM content_binding b JOIN content_item i ON i.id=b.item_id "
                 "WHERE b.origin='user' AND b.notify_status='pending' AND b.next_notify_at<=? "
-                "AND b.notify_attempts<3 AND (i.status='ready' OR (i.status='failed' AND i.attempts>=3)) "
+                "AND b.notify_attempts<3 AND (i.status IN "
+                "('ready','auth_required','manual_verification_required','browser_required') "
+                "OR (i.status IN ('failed','rate_limited') AND i.attempts>=3)) "
                 "ORDER BY b.requested_at LIMIT 1",
                 (now,),
             ).fetchone()
@@ -390,6 +487,45 @@ class ContentStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_report(self, report_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM content_report WHERE id=?", (report_id,)
+            ).fetchone()
+        return self._row(row)
+
+    def update_report(self, report_id: int, text: str) -> bool:
+        text = text.strip()
+        if not text:
+            raise ValueError("汇报文案不能为空")
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT status FROM content_report WHERE id=?", (report_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if row["status"] == "sending":
+                raise ValueError("汇报正在投递，不能同时编辑")
+            cur = self.db.execute(
+                "UPDATE content_report SET text=? WHERE id=? AND status<>'sending'",
+                (text, report_id),
+            )
+            return cur.rowcount == 1
+
+    def delete_report(self, report_id: int) -> bool:
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT status FROM content_report WHERE id=?", (report_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if row["status"] == "sending":
+                raise ValueError("汇报正在投递，不能删除；请先等待状态明确")
+            cur = self.db.execute(
+                "DELETE FROM content_report WHERE id=? AND status<>'sending'", (report_id,)
+            )
+            return cur.rowcount == 1
+
     def retry_report(self, report_id: int) -> bool:
         """仅人工确认后重试明确失败或结果未知的汇报，已发送记录不可重发。"""
         with self._lock, self.db:
@@ -475,8 +611,9 @@ class ContentStore:
             row = self.db.execute(
                 "SELECT 1 FROM content_binding b JOIN content_item i ON i.id=b.item_id "
                 "WHERE b.conv=? AND b.origin='user' AND ("
-                "i.status IN ('queued','fetching','fetched','summarizing') OR "
-                "(b.notify_status IN ('pending','sending') AND i.status IN ('ready','failed'))) LIMIT 1",
+                "i.status IN ('queued','fetching','fetched','summarizing','rate_limited') OR "
+                "(b.notify_status IN ('pending','sending') AND i.status IN "
+                "('ready','failed','auth_required','manual_verification_required','browser_required'))) LIMIT 1",
                 (conv,),
             ).fetchone()
             return row is not None

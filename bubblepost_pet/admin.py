@@ -29,6 +29,8 @@ from typing import Any
 
 from . import PROJECT_NAME, PROJECT_NAME_EN
 from .config import Config
+from .content import chunk_text
+from .content_auth import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES, AuthError
 from .content_service import normalize_source
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
 from .store import Store
@@ -253,14 +255,18 @@ class AdminServer:
             def log_message(self, *a):
                 pass
 
-            def _send(self, body: str, status: int = 200, ctype: str = "text/html; charset=utf-8") -> None:
-                data = body.encode("utf-8")
+            def _send_bytes(self, data: bytes, status: int = 200,
+                            ctype: str = "application/octet-stream") -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def _send(self, body: str, status: int = 200, ctype: str = "text/html; charset=utf-8") -> None:
+                self._send_bytes(body.encode("utf-8"), status, ctype)
 
             def _auth(self, params: dict[str, list[str]]) -> bool:
                 token = (params.get("token") or [""])[0]
@@ -268,7 +274,10 @@ class AdminServer:
 
             def _page(self, title: str, body: str) -> str:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                active = {"编辑记忆": "记忆", "记忆详情": "记忆", "重启": ""}.get(title, title)
+                active = {
+                    "编辑记忆": "记忆", "记忆详情": "记忆", "站点授权": "内容",
+                    "内容详情": "内容", "编辑内容": "内容", "汇报详情": "内容", "编辑汇报": "内容", "重启": "",
+                }.get(title, title)
                 icons = {
                     "概览": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>",
                     "记忆": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><ellipse cx='12' cy='5' rx='8' ry='3'/><path d='M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5'/><path d='M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6'/></svg>",
@@ -335,6 +344,20 @@ class AdminServer:
                     self._settings()
                 elif u.path == "/content":
                     self._content_get((params.get("flash") or [""])[0])
+                elif u.path == "/content/item/view":
+                    self._content_item_view(params)
+                elif u.path == "/content/item/edit":
+                    self._content_item_edit(params, (params.get("flash") or [""])[0])
+                elif u.path == "/content/report/view":
+                    self._content_report_view(params)
+                elif u.path == "/content/report/edit":
+                    self._content_report_edit(params, (params.get("flash") or [""])[0])
+                elif u.path == "/content/auth":
+                    self._content_auth_get(params)
+                elif u.path == "/content/auth/status":
+                    self._content_auth_status(params)
+                elif u.path == "/content/auth/screen":
+                    self._content_auth_screen(params)
                 elif u.path == "/commands":
                     self._commands()
                 elif u.path == "/persona":
@@ -390,10 +413,24 @@ class AdminServer:
                     self._content_item_retry(form)
                 elif u.path == "/content/item/delete":
                     self._content_item_delete(form)
+                elif u.path == "/content/item/save":
+                    self._content_item_save(form)
                 elif u.path == "/content/report/retry":
                     self._content_report_retry(form)
+                elif u.path == "/content/report/save":
+                    self._content_report_save(form)
+                elif u.path == "/content/report/delete":
+                    self._content_report_delete(form)
                 elif u.path == "/content/runtime":
                     self._content_runtime_save(form)
+                elif u.path == "/content/auth/start":
+                    self._content_auth_start(form)
+                elif u.path == "/content/auth/cancel":
+                    self._content_auth_cancel(form)
+                elif u.path == "/content/auth/revoke":
+                    self._content_auth_revoke(form)
+                elif u.path == "/content/auth/action":
+                    self._content_auth_action(form)
                 else:
                     self._send("404", status=404)
 
@@ -538,6 +575,7 @@ class AdminServer:
                     ("人格", "/persona", "编辑自定义人格，或恢复内置人格"),
                     ("调参", "/tuning", "调整喂食、休息和数值消耗参数"),
                     ("内容", "/content", "管理允许来源、自主阅读、内容记录和汇报"),
+                    ("站点授权", "/content/auth", "本人扫码或人工验证，管理授权状态与过期会话"),
                 ]
                 cards = "".join(
                     f"<a class='settings-item' href='{path}?{q}'>"
@@ -828,7 +866,7 @@ class AdminServer:
                 if hidden:
                     restore_html = (
                         f"<form method='post' action='/command/restore?{q}' style='margin-top:18px'>"
-                        f"<button class='btn-outline btn-sm' type='submit'>恢复已隐藏的内置指令（{len(hidden)}）</button></form>"
+                        f"<button class='btn btn-outline btn-sm' type='submit'>恢复已隐藏的内置指令（{len(hidden)}）</button></form>"
                     )
                 cat_options = "".join(
                     f"<option value='{c}'{' selected' if c == '互动' else ''}>{c}</option>"
@@ -932,7 +970,7 @@ class AdminServer:
   <h3 class="stk-name">{_esc(name)}</h3>
   <p class="stk-desc muted">{_esc(desc)}</p>
   <div class="stk-ops">
-    <button type="button" class="btn-outline btn-sm" data-edit data-file="{_esc(name)}"
+    <button type="button" class="btn btn-outline btn-sm" data-edit data-file="{_esc(name)}"
             data-name="{_esc(base)}" data-desc="{_esc(desc)}">编辑</button>
     <form method="post" action="/sticker/delete?{q}" onsubmit="return confirm('确认删除该表情包？文件会被移除')">
       <input type="hidden" name="name" value="{_esc(name)}">
@@ -1077,6 +1115,188 @@ class AdminServer:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 self._send(self._page("人格", f"<div class='card'><div class='card-title'>操作成功</div><p>{_esc(msg)}</p><p style='margin-top:14px'><a href='/persona?{q}' class='btn btn-outline'>返回继续编辑</a></p></div>"))
 
+            def _content_item_view(self, params):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                try:
+                    item_id = int((params.get("id") or ["0"])[0])
+                except ValueError:
+                    item_id = 0
+                item = outer.pet.content.db.get(item_id) if item_id > 0 else None
+                if item is None:
+                    self._send(self._page("内容详情", f"<div class='card'><p>内容不存在或已删除。</p><a class='btn btn-outline' href='/content?{q}'>返回内容管理</a></div>"), status=404)
+                    return
+                status_names = {
+                    "ready": "已读完", "failed": "失败", "queued": "等待处理", "fetching": "读取中",
+                    "fetched": "等待总结", "summarizing": "总结中", "auth_required": "等待本人授权",
+                    "manual_verification_required": "等待人工验证", "rate_limited": "访问限流退避",
+                    "browser_required": "需要动态浏览器",
+                }
+                kind_names = {"webpage": "网页正文", "subtitle": "平台字幕", "transcript": "音频转写", "metadata": "标题与简介"}
+                try:
+                    topics = json.loads(item.get("topics_json") or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    topics = []
+                topic_html = "".join(f"<span class='chip chip-cyan'>{_esc(str(topic))}</span>" for topic in topics)
+                text = str(item.get("text") or "")
+                summary = str(item.get("summary") or "")
+                reflection = str(item.get("reflection") or "")
+                status = str(item.get("status") or "")
+                chunks = outer.pet.content.db.chunks(item_id)
+
+                def media_time(ms: int) -> str:
+                    seconds = max(0, int(ms)) // 1000
+                    return f"{seconds // 60}:{seconds % 60:02d}"
+
+                chunk_rows = []
+                for chunk in chunks:
+                    timing = ""
+                    if int(chunk.get("start_ms") or 0) or int(chunk.get("end_ms") or 0):
+                        timing = f" · {media_time(int(chunk['start_ms']))}–{media_time(int(chunk['end_ms']))}"
+                    chunk_rows.append(
+                        f"<details class='content-chunk'><summary>分块 {int(chunk['seq']) + 1}{timing} · {len(str(chunk['text'] or ''))} 字</summary>"
+                        f"<pre class='content-fulltext'>{_esc(str(chunk['text'] or ''))}</pre></details>"
+                    )
+                edit_link = f"<a class='btn btn-sm' href='/content/item/edit?id={item_id}&{q}'>编辑内容</a>" if status == "ready" else ""
+                auth_provider = outer.pet.content.auth.provider_for_url(str(item.get("canonical_url") or "")) if status in ("auth_required", "manual_verification_required") else None
+                auth_link = f"<a class='btn btn-sm' href='/content/auth?{q}'>去授权</a>" if auth_provider else ""
+                flash = (params.get("flash") or [""])[0]
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                error_html = f"<p class='chip chip-red'>{_esc(str(item['last_error']))}</p>" if item.get("last_error") else ""
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">{_esc(str(item.get('title') or '（尚未取得标题）'))}</div>
+<p class="muted">任务 #{item_id} · {_esc(item.get('platform') or 'web')} · {_esc(kind_names.get(item.get('content_kind'), item.get('content_kind') or '尚未读取'))} · {_esc(status_names.get(status, status))}</p>
+<p class="content-break"><a href="{_esc(item.get('canonical_url'))}" target="_blank" rel="noreferrer">{_esc(item.get('canonical_url'))}</a></p>
+<div class="content-detail-toolbar"><div class="content-toolbar-group"><a class="btn btn-outline btn-sm" href="/content?{q}">← 返回内容管理</a></div>
+<div class="content-toolbar-group content-toolbar-main">{edit_link}{auth_link}
+<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除这条内容的原文、分块、会话绑定和单项分享记录？已生成的记忆、日记和已发送消息不会撤回。')"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-danger-ghost btn-sm">删除内容</button></form></div></div></div>
+<div class="card"><div class="card-title">内容信息</div><div class="content-kv">
+<div><span>作者</span><b>{_esc(str(item.get('author') or '未知'))}</b></div>
+<div><span>保存文本</span><b>{len(text)} 字 / {len(chunks)} 个分块</b></div>
+<div><span>创建时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(item.get('created_at') or 0)))}</b></div>
+<div><span>最近更新</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(item.get('updated_at') or 0)))}</b></div></div>
+{f'<div class="content-topics">{topic_html}</div>' if topic_html else ''}{error_html}</div>
+<div class="card"><div class="card-title">摘要</div><p class="content-pre">{_esc(summary or '暂无摘要')}</p></div>
+<div class="card"><div class="card-title">感想</div><p class="content-pre">{_esc(reflection or '暂无感想')}</p></div>
+<div class="card"><div class="card-title">完整保存原文</div><p class="muted">这是后续按会话权限追问时使用的阅读资料，不包含汇报投递文案。</p>
+{f'<pre class="content-fulltext content-original">{_esc(text)}</pre>' if text else '<p class="muted">尚未保存正文。</p>'}</div>
+<div class="card"><div class="card-title">原文分块（{len(chunks)}）</div>
+<p class="muted">字幕和转写分块保留原时间范围；如果人工修改正文，新分块会按字符重新生成。</p>
+{''.join(chunk_rows) if chunk_rows else '<p class="muted">暂无分块。</p>'}</div>"""
+                self._send(self._page("内容详情", body))
+
+            def _content_item_edit(self, params, flash: str = ""):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                try:
+                    item_id = int((params.get("id") or ["0"])[0])
+                except ValueError:
+                    item_id = 0
+                item = outer.pet.content.db.get(item_id) if item_id > 0 else None
+                if item is None:
+                    self._send(self._page("编辑内容", "<div class='card'><p>内容不存在或已删除。</p></div>"), status=404)
+                    return
+                if item.get("status") != "ready":
+                    body = f"<div class='card'><div class='card-title'>当前不能编辑</div><p>只有已读完的内容可以编辑，避免被后台抓取或总结覆盖。</p><p><a class='btn btn-outline' href='/content/item/view?id={item_id}&{q}'>返回内容详情</a></p></div>"
+                    self._send(self._page("编辑内容", body))
+                    return
+                try:
+                    topics = json.loads(item.get("topics_json") or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    topics = []
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">编辑内容 #{item_id}</div>
+<p class="muted">标题、摘要、感想和主题可独立修改。正文变化后会重新计算指纹并重新分块，后续追问使用修正后的正文；原字幕/转写时间戳会归零。已发送消息、已生成的记忆和日记不会自动修改。</p>
+<form method="post" action="/content/item/save?{q}" class="content-form">
+<input type="hidden" name="id" value="{item_id}">
+<div class="content-form-grid"><label>标题<input type="text" name="title" required maxlength="300" value="{_esc(str(item.get('title') or ''))}"></label>
+<label>作者<input type="text" name="author" maxlength="200" value="{_esc(str(item.get('author') or ''))}"></label></div>
+<label>主题标签（用逗号分隔，最多 6 个）<input type="text" name="topics" maxlength="240" value="{_esc(', '.join(str(x) for x in topics))}"></label>
+<label>摘要<textarea name="summary" class="content-summary-edit" maxlength="20000">{_esc(str(item.get('summary') or ''))}</textarea></label>
+<label>感想<textarea name="reflection" class="content-reflection-edit" maxlength="5000">{_esc(str(item.get('reflection') or ''))}</textarea></label>
+<label>完整正文<textarea name="text" class="content-original-edit" required maxlength="{int(outer.cfg.content_max_text_chars)}">{_esc(str(item.get('text') or ''))}</textarea></label>
+<div class="content-form-actions"><button type="submit">保存内容</button><a class="btn btn-outline" href="/content/item/view?id={item_id}&{q}">取消</a></div></form></div>"""
+                self._send(self._page("编辑内容", body))
+
+            def _content_report_view(self, params):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                try:
+                    report_id = int((params.get("id") or ["0"])[0])
+                except ValueError:
+                    report_id = 0
+                report = outer.pet.content.db.get_report(report_id) if report_id > 0 else None
+                if report is None:
+                    self._send(self._page("汇报详情", f"<div class='card'><p>汇报不存在或已删除。</p><a class='btn btn-outline' href='/content?{q}'>返回内容管理</a></div>"), status=404)
+                    return
+                try:
+                    item_ids = json.loads(report.get("item_ids_json") or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    item_ids = []
+                related = []
+                for raw_id in item_ids:
+                    try:
+                        item_id = int(raw_id)
+                    except (TypeError, ValueError):
+                        continue
+                    item = outer.pet.content.db.get(item_id)
+                    if item:
+                        related.append(f"<li><a href='/content/item/view?id={item_id}&{q}'>#{item_id} {_esc(str(item.get('title') or '未命名内容'))}</a></li>")
+                    else:
+                        related.append(f"<li>#{item_id}（内容已删除）</li>")
+                status = str(report.get("status") or "")
+                status_names = {"pending": "等待投递", "sending": "投递中", "sent": "已发送", "failed": "明确失败", "unknown": "结果未知"}
+                actions = [f"<a class='btn btn-outline btn-sm' href='/content?{q}'>← 返回内容管理</a>"]
+                if status != "sending":
+                    actions.append(f"<a class='btn btn-sm' href='/content/report/edit?id={report_id}&{q}'>编辑文案</a>")
+                    actions.append(f"<form method='post' action='/content/report/delete?{q}' onsubmit=\"return confirm('只删除这条投递记录，不删除原内容，也不会撤回已经发送的消息。是否继续？')\"><input type='hidden' name='id' value='{report_id}'><button class='btn btn-danger-ghost btn-sm'>删除记录</button></form>")
+                if status in ("failed", "unknown"):
+                    actions.append(f"<form method='post' action='/content/report/retry?{q}' onsubmit=\"return confirm('仅在确认对方未收到时重试，是否继续？')\"><input type='hidden' name='id' value='{report_id}'><button class='btn btn-outline btn-sm'>人工确认后重试</button></form>")
+                flash = (params.get("flash") or [""])[0]
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">{_esc(report.get('kind'))} · {_esc(report.get('period'))}</div>
+<p><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status_names.get(status, status))}</span></p>
+<p class="muted">这是投递副本，不是 Agent 的阅读资料。编辑文案不会修改原内容，也不会让汇报进入后续追问。</p>
+<div class="content-detail-toolbar"><div class="content-toolbar-group">{actions[0]}</div><div class="content-toolbar-group content-toolbar-main">{''.join(actions[1:])}</div></div></div>
+<div class="card"><div class="card-title">投递信息</div><div class="content-kv">
+<div><span>记录 ID</span><b>#{report_id}</b></div><div><span>目标会话</span><b>{_esc(report.get('conv'))}</b></div>
+<div><span>尝试次数</span><b>{int(report.get('attempts') or 0)}</b></div><div><span>创建时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report.get('created_at') or 0)))}</b></div>
+<div><span>发送时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['sent_at']))) if float(report.get('sent_at') or 0) else '尚未确认发送'}</b></div>
+<div><span>下次重试</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['next_retry_at']))) if status == 'pending' and float(report.get('next_retry_at') or 0) else '无计划'}</b></div></div>
+{f'<p class="chip chip-red">{_esc(str(report["last_error"]))}</p>' if report.get('last_error') else ''}</div>
+<div class="card"><div class="card-title">关联内容</div><ul>{''.join(related) if related else '<li>没有关联内容</li>'}</ul></div>
+<div class="card"><div class="card-title">完整汇报文案</div><pre class="content-fulltext content-original">{_esc(str(report.get('text') or ''))}</pre></div>"""
+                self._send(self._page("汇报详情", body))
+
+            def _content_report_edit(self, params, flash: str = ""):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                try:
+                    report_id = int((params.get("id") or ["0"])[0])
+                except ValueError:
+                    report_id = 0
+                report = outer.pet.content.db.get_report(report_id) if report_id > 0 else None
+                if report is None:
+                    self._send(self._page("编辑汇报", "<div class='card'><p>汇报不存在或已删除。</p></div>"), status=404)
+                    return
+                if report.get("status") == "sending":
+                    self._send(self._page("编辑汇报", f"<div class='card'><p>汇报正在投递，不能同时编辑。</p><a class='btn btn-outline' href='/content/report/view?id={report_id}&{q}'>返回汇报详情</a></div>"))
+                    return
+                status = str(report.get("status") or "")
+                hints = {
+                    "pending": "这条记录仍在等待投递，后台将发送修改后的文案。",
+                    "failed": "保存不会自动重试；确认对方未收到后，仍需手动点击重试。",
+                    "unknown": "保存不会自动重发；先确认对方是否收到，再决定是否人工重试。",
+                    "sent": "这条记录已发送，编辑只修正历史展示，不会再次发送或撤回消息。",
+                }
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">编辑汇报文案 #{report_id}</div>
+<p class="muted">{_esc(hints.get(status, '保存只修改投递副本，不改变投递状态。'))}</p>
+<p class="muted">汇报不会成为 Agent 的阅读材料，原内容也不会同步变化。</p>
+<form method="post" action="/content/report/save?{q}" class="content-form">
+<input type="hidden" name="id" value="{report_id}"><label>汇报文案<textarea name="text" required maxlength="60000" class="content-original-edit">{_esc(str(report.get('text') or ''))}</textarea></label>
+<div class="content-form-actions"><button type="submit">保存文案</button><a class="btn btn-outline" href="/content/report/view?id={report_id}&{q}">取消</a></div></form></div>"""
+                self._send(self._page("编辑汇报", body))
+
             def _content_get(self, flash: str = ""):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 service = outer.pet.content
@@ -1092,27 +1312,50 @@ class AdminServer:
                     source_rows.append(f"""<div class="content-source-row">
 <div><b>{_esc(kind_names.get(kind, kind))}</b><p class="muted content-break">{_esc(value)}</p></div>
 <div class="content-actions"><span class="chip {'chip-green' if enabled else 'chip-red'}">{'允许' if enabled else '停用'}</span>
-<form method="post" action="/content/source/toggle?{q}">{fields}<input type="hidden" name="enabled" value="{0 if enabled else 1}"><button class="btn-outline btn-sm">{'停用' if enabled else '启用'}</button></form>
-<form method="post" action="/content/source/delete?{q}" onsubmit="return confirm('删除这个允许来源？')">{fields}<button class="btn-outline btn-sm">删除</button></form></div></div>""")
+<form method="post" action="/content/source/toggle?{q}">{fields}<input type="hidden" name="enabled" value="{0 if enabled else 1}"><button class="btn btn-outline btn-sm">{'停用' if enabled else '启用'}</button></form>
+<form method="post" action="/content/source/delete?{q}" onsubmit="return confirm('删除这个允许来源？')">{fields}<button class="btn btn-danger-ghost btn-sm">删除</button></form></div></div>""")
                 items = []
+                status_names = {
+                    "ready": "已读完", "failed": "失败", "queued": "等待处理",
+                    "fetching": "读取中", "fetched": "等待总结", "summarizing": "总结中",
+                    "auth_required": "等待本人授权", "manual_verification_required": "等待人工验证",
+                    "rate_limited": "访问限流退避", "browser_required": "需要动态浏览器",
+                }
+                kind_names = {"webpage": "网页正文", "subtitle": "平台字幕", "transcript": "音频转写", "metadata": "标题与简介"}
                 for item in service.db.list_items(80):
-                    title = item.get("title") or "（尚未取得标题）"
+                    title = str(item.get("title") or "（尚未取得标题）")
                     status = str(item.get("status") or "")
+                    status_label = status_names.get(status, status)
+                    kind_label = kind_names.get(item.get("content_kind"), str(item.get("content_kind") or "尚未读取"))
                     summary = str(item.get("summary") or item.get("last_error") or "等待处理")
+                    item_id = int(item["id"])
+                    edit_link = f"<a class='btn btn-outline btn-sm' href='/content/item/edit?id={item_id}&{q}'>编辑</a>" if status == "ready" else ""
+                    auth_provider = service.auth.provider_for_url(str(item.get("canonical_url") or "")) if status in ("auth_required", "manual_verification_required") else None
+                    auth_link = f"<a class='btn btn-sm' href='/content/auth?{q}'>去授权</a>" if auth_provider else ""
+                    status_class = "chip-green" if status == "ready" else ("chip-red" if status == "failed" else ("chip-cyan" if status == "browser_required" else "chip-violet"))
                     items.append(f"""<div class="content-item">
-<div class="content-item-head"><div><b>{_esc(title)}</b><p class="muted">{_esc(item.get('platform') or 'web')} · {_esc(status)} · {time.strftime('%m-%d %H:%M', time.localtime(float(item.get('updated_at') or 0)))}</p></div>
-<span class="chip {'chip-green' if status == 'ready' else ('chip-red' if status == 'failed' else 'chip-violet')}">{_esc(status)}</span></div>
+<div class="content-item-head"><div><b>{_esc(title)}</b><p class="muted">{_esc(item.get('platform') or 'web')} · {_esc(kind_label)} · {time.strftime('%m-%d %H:%M', time.localtime(float(item.get('updated_at') or 0)))}</p></div>
+<span class="chip {status_class}">{_esc(status_label)}</span></div>
 <p class="muted content-break"><a href="{_esc(item.get('canonical_url'))}" target="_blank" rel="noreferrer">{_esc(item.get('canonical_url'))}</a></p>
-<details class="content-detail"><summary>查看摘要 / 错误</summary><p>{_esc(summary)}</p></details>
-<div class="content-actions"><form method="post" action="/content/item/retry?{q}"><input type="hidden" name="id" value="{int(item['id'])}"><button class="btn-outline btn-sm">重新处理</button></form>
-<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除内容、分块和会话绑定？')"><input type="hidden" name="id" value="{int(item['id'])}"><button class="btn-outline btn-sm">删除</button></form></div></div>""")
+<details class="content-detail"><summary>摘要 / 错误预览</summary><p>{_esc(summary)}</p></details>
+<div class="content-actions content-item-actions"><a class="btn btn-sm" href="/content/item/view?id={item_id}&{q}">查看</a>{edit_link}{auth_link}
+<form method="post" action="/content/item/retry?{q}"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-outline btn-sm">重新处理</button></form>
+<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除内容、分块、会话绑定和单项分享记录？已生成的记忆、日记和已发送消息不会撤回。')"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-danger-ghost btn-sm">删除</button></form></div></div>""")
                 report_rows = []
+                report_status_names = {"pending": "等待投递", "sending": "投递中", "sent": "已发送", "failed": "明确失败", "unknown": "结果未知"}
+                report_kind_names = {"share": "单项分享", "daily": "每日汇报"}
                 for report in service.db.list_reports(12):
                     status = str(report.get("status") or "")
-                    retry = ""
+                    report_id = int(report["id"])
+                    actions = [f"<a class='btn btn-sm' href='/content/report/view?id={report_id}&{q}'>查看</a>"]
+                    if status != "sending":
+                        actions.append(f"<a class='btn btn-outline btn-sm' href='/content/report/edit?id={report_id}&{q}'>编辑</a>")
+                        actions.append(f"<form method='post' action='/content/report/delete?{q}' onsubmit=\"return confirm('只删除这条投递记录，不删除原内容，也不会撤回已经发送的消息。是否继续？')\"><input type='hidden' name='id' value='{report_id}'><button class='btn btn-danger-ghost btn-sm'>删除</button></form>")
                     if status in ("failed", "unknown"):
-                        retry = f"<form method='post' action='/content/report/retry?{q}' onsubmit=\"return confirm('仅在确认对方未收到时重试，是否继续？')\"><input type='hidden' name='id' value='{int(report['id'])}'><button class='btn-outline btn-sm'>人工确认后重试</button></form>"
-                    report_rows.append(f"""<div class="content-item"><div class="content-item-head"><div><b>{_esc(report.get('kind'))} · {_esc(report.get('period'))}</b><p class="muted">{_esc(report.get('last_error') or '已记录投递状态')}</p></div><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status)}</span></div><div class="content-actions">{retry}</div></div>""")
+                        actions.append(f"<form method='post' action='/content/report/retry?{q}' onsubmit=\"return confirm('仅在确认对方未收到时重试，是否继续？')\"><input type='hidden' name='id' value='{report_id}'><button class='btn btn-outline btn-sm'>人工确认后重试</button></form>")
+                    status_label = report_status_names.get(status, status)
+                    kind_label = report_kind_names.get(str(report.get("kind")), str(report.get("kind") or "汇报"))
+                    report_rows.append(f"""<div class="content-item"><div class="content-item-head"><div><b>{_esc(kind_label)} · {_esc(report.get('period'))}</b><p class="muted">{_esc(report.get('last_error') or '已记录投递状态')}</p></div><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status_label)}</span></div><div class="content-actions content-item-actions">{''.join(actions)}</div></div>""")
                 flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
                 owner_warning = "" if outer.pet.owner_conv() else "<p class='chip chip-red'>尚未发现主人私聊目标：请先配置 OWNER_IDS 或让主人私聊它一句，否则只保存笔记，不发送汇报。</p>"
                 body = f"""{flash_html}
@@ -1126,7 +1369,10 @@ class AdminServer:
 <label>每日主动分享上限<input type="number" name="share_cap" min="0" max="20" value="{int(runtime['share_cap'])}"></label>
 <label>日报时间（留空关闭）<input type="text" name="report_time" placeholder="21:30" value="{_esc(runtime['report_time'])}"></label>
 <p><button type="submit">保存设置</button></p></form>
-<p class="muted">当前共 {counts.get('total', 0)} 条，读完 {counts.get('ready', 0)} 条，失败 {counts.get('failed', 0)} 条。用户请求的完成通知不受自主开关影响。</p></div>
+<p class="muted">当前共 {counts.get('total', 0)} 条，读完 {counts.get('ready', 0)} 条，失败 {counts.get('failed', 0)} 条，限流退避 {counts.get('rate_limited', 0)} 条，动态页面 {counts.get('browser_required', 0)} 条。用户请求的完成通知不受自主开关影响。</p></div>
+<div class="card"><div class="card-title">站点授权</div>
+<p class="muted">需要登录或人工验证时，任务会暂停并提示。由本人在官方登录页完成操作，凭据加密保存，不会进入聊天或模型。</p>
+<p><a class="btn btn-outline" href="/content/auth?{q}">管理站点授权 →</a></p></div>
 <div class="card"><div class="card-title">允许来源</div>
 <form method="post" action="/content/source/add?{q}" class="content-add">
 <select name="kind"><option value="url">精确链接</option><option value="prefix">链接前缀</option><option value="domain">网站域名</option></select>
@@ -1135,9 +1381,158 @@ class AdminServer:
 <div class="card"><div class="card-title">内容记录</div>
 {''.join(items) if items else '<p class="muted">还没有内容任务。可以直接在 QQ 里给它发一个公开链接。</p>'}</div>
 <div class="card"><div class="card-title">汇报记录</div>
-<p class="muted">unknown 表示投递结果无法确认，系统不会自动重发；请先确认对方是否收到，再决定是否人工重试。</p>
+<p class="muted">这里是投递副本，不是 Agent 的阅读资料。unknown 表示结果无法确认，系统不会自动重发；请先确认对方是否收到，再决定是否人工重试。</p>
 {''.join(report_rows) if report_rows else '<p class="muted">还没有自主分享或日报记录。</p>'}</div>"""
                 self._send(self._page("内容", body))
+
+            def _content_auth_get(self, params):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                flash = (params.get("flash") or [""])[0]
+                auth = outer.pet.content.auth
+                available, reason = auth.availability()
+                account_status = {
+                    "unauthorized": "未授权", "pending": "等待授权", "authorized": "已授权",
+                    "expired": "已过期", "auth_required": "需要授权",
+                    "manual_verification_required": "需要人工验证", "revoked": "已撤销", "failed": "授权失败",
+                }
+                session_status = {
+                    "pending": "正在启动官方登录页", "waiting_for_scan": "请扫码或按页面提示登录",
+                    "waiting_for_user": "等待本人操作", "manual_verification_required": "请本人完成安全验证",
+                    "authorized": "授权成功", "expired": "授权已超时", "cancelled": "已取消", "failed": "授权失败",
+                }
+                rows = []
+                for account in auth.accounts():
+                    latest = account.get("latest_session") or {}
+                    active = latest.get("status") in ACTIVE_SESSION_STATUSES
+                    status = str(account.get("status") or "unauthorized")
+                    expires = float(account.get("expires_at") or 0)
+                    expiry_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(expires)) if expires else "由网站会话决定"
+                    actions = []
+                    if active:
+                        actions.append(
+                            f"<a class='btn btn-sm' href='/content/auth?session={urllib.parse.quote(str(latest['id']))}&{q}'>继续授权</a>"
+                        )
+                    else:
+                        disabled = "" if available else " disabled title='站点授权不可用'"
+                        start_label = "开始授权" if status in ("unauthorized", "pending", "revoked") else "重新授权"
+                        actions.append(f"""<form method="post" action="/content/auth/start?{q}">
+<input type="hidden" name="provider" value="{_esc(account['provider'])}"><button class="btn-sm"{disabled}>{start_label}</button></form>""")
+                    if account.get("credential_id"):
+                        actions.append(f"""<form method="post" action="/content/auth/revoke?{q}" onsubmit="return confirm('撤销此站点授权并删除加密凭据？等待授权的内容不会自动恢复公开抓取。')">
+<input type="hidden" name="provider" value="{_esc(account['provider'])}"><button class="btn btn-outline btn-sm">撤销授权</button></form>""")
+                    error = str(account.get("last_error") or "")
+                    domain_scope = str(account.get("domain_scope") or "尚未保存")
+                    rows.append(f"""<div class="auth-account">
+<div><b>{_esc(account['label'])}</b><p class="muted">范围：{_esc(domain_scope)} · 凭据有效期：{_esc(expiry_text)}</p>
+{f'<p class="muted auth-error">{_esc(error)}</p>' if error else ''}</div>
+<div class="auth-account-actions"><span class="chip {'chip-green' if status == 'authorized' else ('chip-red' if status in ('failed','expired') else 'chip-violet')}">{_esc(account_status.get(status, status))}</span>{''.join(actions)}</div></div>""")
+
+                session_html = ""
+                session_id = (params.get("session") or [""])[0]
+                if session_id:
+                    session = auth.session(session_id)
+                    if session is None:
+                        flash = "授权会话不存在或已被清理。"
+                    else:
+                        status = str(session["status"])
+                        sq = urllib.parse.urlencode({"token": outer.cfg.admin_token, "id": session_id})
+                        error = str(session.get("last_error") or "")
+                        if status in ACTIVE_SESSION_STATUSES:
+                            session_expires_at = float(session.get("expires_at") or 0)
+                            session_expiry_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(session_expires_at)) if session_expires_at else "未记录"
+                            session_remaining = max(0, int(session_expires_at - time.time()))
+                            session_remaining_text = f"{session_remaining // 60:02d}:{session_remaining % 60:02d}"
+                            session_html = f"""<div class="card auth-session" data-auth-view
+ data-status-url="/content/auth/status?{sq}" data-action-url="/content/auth/action?{q}"
+ data-screen-url="/content/auth/screen?{sq}" data-complete-url="/content/auth?{q}">
+<div class="card-title">本人授权</div>
+<p class="muted">这是平台官方登录页的实时画面。可扫码、点击或输入；验证码和设备验证只能由本人完成。不要在不信任的设备上操作。</p>
+<p class="muted">本次授权有效期：<span data-auth-expires>{_esc(session_expiry_text)}</span> · 剩余时间：<span data-auth-remaining>{session_remaining_text}</span></p>
+<p><span class="chip chip-violet" data-auth-status>{_esc(session_status.get(status, status))}</span>
+<span class="muted" data-auth-error>{_esc(error)}</span></p>
+<div class="auth-screen-wrap"><img id="auth-screen" class="auth-screen" src="/content/auth/screen?{sq}" alt="平台官方登录页实时画面" draggable="false"></div>
+<div class="auth-controls">
+<button type="button" class="btn btn-outline btn-sm" data-auth-key="Enter">回车</button>
+<button type="button" class="btn btn-outline btn-sm" data-auth-key="Backspace">退格</button>
+<button type="button" class="btn btn-outline btn-sm" data-auth-key="Tab">切换输入框</button>
+<button type="button" class="btn btn-outline btn-sm" data-auth-scroll="up">向上滚动</button>
+<button type="button" class="btn btn-outline btn-sm" data-auth-scroll="down">向下滚动</button></div>
+<form class="auth-text-form" data-auth-text><input type="password" name="text" maxlength="500" autocomplete="off" placeholder="输入到官方登录页；内容不会保存或记录"><button class="btn-sm" type="submit">发送键盘输入</button></form>
+<div class="content-actions"><form method="post" action="/content/auth/cancel?{q}"><input type="hidden" name="session" value="{_esc(session_id)}"><button class="btn btn-outline btn-sm">取消并关闭授权浏览器</button></form>
+<a class="btn btn-outline btn-sm" href="/content/auth?session={_esc(session_id)}&{q}">刷新状态</a></div>
+<noscript><p class="muted">实时点击和状态更新需要 JavaScript；也可每 3 秒手动刷新本页。</p></noscript></div>"""
+                        else:
+                            session_html = f"""<div class="card"><div class="card-title">授权结果</div>
+<p><span class="chip {'chip-green' if status == 'authorized' else 'chip-red'}">{_esc(session_status.get(status, status))}</span></p>
+{f'<p class="muted">{_esc(error)}</p>' if error else ''}</div>"""
+                flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
+                unavailable = "" if available else f"<p class='chip chip-red'>{_esc(reason)}</p>"
+                body = f"""{flash_html}
+<div class="card"><div class="card-title">站点授权</div>
+<p class="muted">只支持列表中的平台。授权浏览器使用全新隐身上下文，成功后将站点 Cookie 用 AES-GCM 加密保存；主密钥与密文分离，均不会进入模型、日志或 QQ 消息。</p>
+<p class="muted">授权仅用于本人账号和平台允许的访问范围，不绕过验证码、付费或平台风控。关闭本页不会立即取消授权浏览器，请使用“取消”按钮。</p>{unavailable}
+<p><a class="btn btn-outline btn-sm" href="/content?{q}">← 返回内容管理</a></p></div>
+{session_html}
+<div class="card"><div class="card-title">授权账户</div>{''.join(rows) if rows else '<p class="muted">暂无可用授权平台。</p>'}</div>"""
+                self._send(self._page("站点授权", body))
+
+            def _content_auth_status(self, params):
+                session_id = (params.get("id") or [""])[0]
+                session = outer.pet.content.auth.session(session_id)
+                if session is None:
+                    self._send(json.dumps({"ok": False, "error": "授权会话不存在"}), status=404,
+                               ctype="application/json; charset=utf-8")
+                    return
+                expires_at = float(session.get("expires_at") or 0)
+                payload = {
+                    "ok": True, "status": session["status"], "error": session.get("last_error") or "",
+                    "active": session["status"] in ACTIVE_SESSION_STATUSES,
+                    "terminal": session["status"] in TERMINAL_SESSION_STATUSES,
+                    "expires_at": expires_at, "remaining_seconds": max(0, int(expires_at - time.time())),
+                }
+                self._send(json.dumps(payload, ensure_ascii=False), ctype="application/json; charset=utf-8")
+
+            def _content_auth_screen(self, params):
+                data = outer.pet.content.auth.screenshot((params.get("id") or [""])[0])
+                if not data:
+                    self._send("授权画面尚未就绪", status=404, ctype="text/plain; charset=utf-8")
+                    return
+                self._send_bytes(data, ctype="image/jpeg")
+
+            def _content_auth_start(self, form):
+                provider = (form.get("provider") or [""])[0]
+                try:
+                    session = outer.pet.content.auth.start(provider)
+                except AuthError as exc:
+                    self._content_auth_get({"flash": [str(exc)]})
+                    return
+                self._content_auth_get({"session": [session["id"]]})
+
+            def _content_auth_cancel(self, form):
+                session_id = (form.get("session") or [""])[0]
+                outer.pet.content.auth.cancel(session_id)
+                self._content_auth_get({"flash": ["授权浏览器已关闭，本次授权已取消。"]})
+
+            def _content_auth_revoke(self, form):
+                provider = (form.get("provider") or [""])[0]
+                try:
+                    outer.pet.content.auth.revoke(provider)
+                except AuthError as exc:
+                    self._content_auth_get({"flash": [str(exc)]})
+                    return
+                self._content_auth_get({"flash": ["站点授权已撤销，加密凭据已删除。"]})
+
+            def _content_auth_action(self, form):
+                session_id = (form.get("session") or [""])[0]
+                action = (form.get("action") or [""])[0]
+                values = {key: (form.get(key) or [""])[0] for key in ("x", "y", "dx", "dy", "key", "text")}
+                try:
+                    outer.pet.content.auth.action(session_id, action, values)
+                except AuthError as exc:
+                    self._send(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
+                               status=409, ctype="application/json; charset=utf-8")
+                    return
+                self._send('{"ok":true}', ctype="application/json; charset=utf-8")
 
             def _content_source_add(self, form):
                 kind = (form.get("kind") or [""])[0]
@@ -1190,6 +1585,73 @@ class AdminServer:
                     item_id = 0
                 ok = outer.pet.content.db.delete(item_id) if item_id > 0 else False
                 self._content_get("内容已删除。" if ok else "内容不存在。")
+
+            def _content_item_save(self, form):
+                try:
+                    item_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    item_id = 0
+                db = outer.pet.content.db
+                old = db.get(item_id) if item_id > 0 else None
+                if old is None:
+                    self._content_get("内容不存在或已删除，未保存修改。")
+                    return
+                try:
+                    values = {}
+                    limits = {"title": 300, "author": 200, "summary": 20000, "reflection": 5000}
+                    for name, limit in limits.items():
+                        value = (form.get(name) or [""])[0].strip()
+                        if len(value) > limit:
+                            raise ValueError(f"{name} 超过 {limit} 字限制")
+                        values[name] = value
+                    if not values["title"]:
+                        raise ValueError("标题不能为空")
+                    text = (form.get("text") or [""])[0].strip()
+                    if not text:
+                        raise ValueError("正文不能为空")
+                    if len(text) > int(outer.cfg.content_max_text_chars):
+                        raise ValueError(f"正文不能超过 {int(outer.cfg.content_max_text_chars)} 字")
+                    raw_topics = (form.get("topics") or [""])[0]
+                    topics = [x.strip()[:30] for x in re.split(r"[,，、\n]+", raw_topics) if x.strip()][:6]
+                    chunks = chunk_text(text) if text != str(old.get("text") or "") else None
+                    db.update_item(
+                        item_id, title=values["title"], author=values["author"],
+                        summary=values["summary"], reflection=values["reflection"],
+                        topics=topics, text=text, chunks=chunks,
+                    )
+                except ValueError as exc:
+                    self._content_item_edit({"id": [str(item_id)]}, f"保存失败：{exc}")
+                    return
+                self._content_item_view({"id": [str(item_id)], "flash": ["内容已保存，后续追问将使用修正后的正文。"]})
+
+            def _content_report_save(self, form):
+                try:
+                    report_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    report_id = 0
+                text = (form.get("text") or [""])[0].strip()
+                try:
+                    if len(text) > 60000:
+                        raise ValueError("汇报文案不能超过 60000 字")
+                    ok = outer.pet.content.db.update_report(report_id, text) if report_id > 0 else False
+                    if not ok:
+                        raise ValueError("汇报不存在或已删除")
+                except ValueError as exc:
+                    self._content_report_edit({"id": [str(report_id)]}, f"保存失败：{exc}")
+                    return
+                self._content_report_view({"id": [str(report_id)], "flash": ["汇报文案已保存，投递状态未改变。"]})
+
+            def _content_report_delete(self, form):
+                try:
+                    report_id = int((form.get("id") or ["0"])[0])
+                except ValueError:
+                    report_id = 0
+                try:
+                    ok = outer.pet.content.db.delete_report(report_id) if report_id > 0 else False
+                    message = "投递记录已删除，原内容未改变。" if ok else "汇报不存在或已删除。"
+                except ValueError as exc:
+                    message = str(exc)
+                self._content_get(message)
 
             def _content_report_retry(self, form):
                 try:

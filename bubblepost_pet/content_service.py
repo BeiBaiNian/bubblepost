@@ -15,6 +15,7 @@ from .content import (
     ContentError, ExtractedContent, SafeFetcher, canonicalize_url, chunk_text,
     discover_links, extract_content, extract_urls, is_allowed_url,
 )
+from .content_auth import BLOCKED_CONTENT_STATUSES, ContentAuthService
 from .content_store import ContentStore
 from .store import Store, _tokens, day_start
 
@@ -75,6 +76,7 @@ class ContentService:
         self.store = store
         self.brain = brain
         self.db = ContentStore(store)
+        self.auth = ContentAuthService(cfg, store, self.db)
         self._next_auto_at = 0.0
         self._source_cursor = 0
         self._last_daily_minute = ""
@@ -218,8 +220,11 @@ class ContentService:
         runtime = self.runtime()
         lines = [
             f"内容状态：共 {counts.get('total', 0)} 条，读完 {counts.get('ready', 0)} 条，"
-            f"等待/处理中 {counts.get('queued', 0) + counts.get('fetching', 0) + counts.get('fetched', 0) + counts.get('summarizing', 0)} 条，"
+            f"等待/处理中 {counts.get('queued', 0) + counts.get('fetching', 0) + counts.get('fetched', 0) + counts.get('summarizing', 0) + counts.get('rate_limited', 0)} 条，"
             f"失败 {counts.get('failed', 0)} 条。",
+            f"等待授权 {counts.get('auth_required', 0)} 条｜等待人工验证 "
+            f"{counts.get('manual_verification_required', 0)} 条｜限流退避 {counts.get('rate_limited', 0)} 条｜"
+            f"动态页面 {counts.get('browser_required', 0)} 条。",
             f"自主阅读：{'开' if runtime['auto_enabled'] else '关'}｜允许来源 {len(self.sources())} 个。",
         ]
         if recent:
@@ -230,6 +235,7 @@ class ContentService:
 
     # ---------------- 抓取与摘要 ----------------
     def _fetch_extracted(self, item: dict[str, Any]) -> ExtractedContent:
+        self.auth.begin_request()
         # 只要存在自主绑定，所有抓取与重定向都必须继续满足白名单；
         # 后续用户提交同一URL不能把自动任务升级成无限制抓取。
         automatic = self.db.is_auto(int(item["id"]))
@@ -238,6 +244,8 @@ class ContentService:
             max_bytes=self.cfg.content_fetch_max_bytes,
             timeout=self.cfg.content_fetch_timeout,
             allowed=allowed,
+            auth_headers=self.auth.headers_for,
+            auth_business_errors=self.cfg.content_auth_enabled,
         )
         extracted = extract_content(
             item["canonical_url"], self.cfg.content_max_text_chars,
@@ -255,6 +263,11 @@ class ContentService:
                 extracted.text = text[:self.cfg.content_max_text_chars]
                 extracted.chunks = chunks
                 extracted.content_kind = "transcript"
+            except ContentError as exc:
+                if exc.code in BLOCKED_CONTENT_STATUSES or exc.code in ("rate_limited", "browser_required"):
+                    raise
+                extracted.text += f"\n\n音频转写未完成：{str(exc)[:160]}"
+                extracted.chunks = chunk_text(extracted.text)
             except Exception as exc:
                 extracted.text += f"\n\n音频转写未完成：{str(exc)[:160]}"
                 extracted.chunks = chunk_text(extracted.text)
@@ -371,6 +384,17 @@ class ContentService:
             self._event("content_ready", int(item["id"]), current.get("title") or "内容已读完")
         except ContentPaused:
             self.db.defer(int(current["id"]), expected_generation=int(current["generation"]))
+        except ContentError as exc:
+            message = str(exc)[:450] or exc.code
+            if exc.code in BLOCKED_CONTENT_STATUSES or exc.code == "browser_required":
+                self.db.mark_blocked(int(item["id"]), exc.code, message, int(current["generation"]))
+                if exc.code in BLOCKED_CONTENT_STATUSES:
+                    self.auth.note_access_error(str(item.get("canonical_url") or ""), exc.code, message)
+            elif exc.code == "rate_limited":
+                self.db.mark_rate_limited(int(item["id"]), message, int(current["generation"]))
+            else:
+                self.db.mark_failed(int(item["id"]), message, int(current["generation"]))
+            self._event("content_error", int(item["id"]), message)
         except Exception as exc:
             message = str(exc)[:450] or type(exc).__name__
             self.db.mark_failed(int(item["id"]), message, int(current["generation"]))
@@ -403,6 +427,49 @@ class ContentService:
 
     def render_notification(self, notice: dict[str, Any]) -> str:
         title = notice.get("title") or "这条链接"
+        url = str(notice.get("canonical_url") or "")
+        provider = self.auth.provider_for_url(url)
+        can_authorize = provider is not None and self.auth.availability()[0]
+        conv = str(notice.get("binding_conv") or "")
+        private_site = ""
+        if not conv.startswith("group:"):
+            if provider is not None:
+                private_site = f"站点：{provider.label}（{', '.join(provider.domains)}）。"
+            else:
+                host = urllib.parse.urlsplit(url).hostname or "当前网站"
+                private_site = f"站点：{host}。"
+        if notice.get("status") == "auth_required":
+            if provider is None:
+                return (
+                    f"《{title}》需要登录，我已经暂停自动访问。{private_site}这个站点目前还没有适配在线授权，"
+                    "你可以把允许我阅读的正文或字幕直接发给我，不要发送账号密码或 Cookie。"
+                )
+            if not can_authorize:
+                return (
+                    f"《{title}》需要登录，我已经暂停自动访问。{private_site}站点授权当前未启用或缺少运行组件，"
+                    "请管理员在管理面板检查配置；你也可以提供允许我阅读的正文或字幕，不要发送账号密码或 Cookie。"
+                )
+            return (
+                f"《{title}》需要本人登录授权。{private_site}我已经暂停这条任务，不会继续反复访问。"
+                "请在管理面板「设置 → 内容 → 站点授权」完成授权；成功后我会接着阅读并回到这里告诉你。"
+            )
+        if notice.get("status") == "manual_verification_required":
+            action = (
+                "请在管理面板「设置 → 内容 → 站点授权」里人工处理；完成后我会继续阅读。"
+                if can_authorize else
+                "请你在正常浏览器中确认网站规则；当前站点未适配或尚未启用在线授权，可以改为提供允许我阅读的正文或字幕。"
+            )
+            return f"《{title}》需要本人完成安全验证。{private_site}我已经暂停自动访问。{action}"
+        if notice.get("status") == "browser_required":
+            return (
+                f"《{title}》是动态页面，当前没有读取到正文。{private_site}我已经停止自动重试；"
+                "这不是登录授权问题，可以在普通浏览器打开后提供允许我阅读的正文。"
+            )
+        if notice.get("status") == "rate_limited":
+            return (
+                f"《{title}》访问受到网站限流，我已按退避策略暂停，不会继续反复请求。"
+                "请稍后在内容记录中人工重试。"
+            )
         if notice.get("status") == "failed":
             return f"我刚才没能把《{title}》读下来：{notice.get('last_error') or '内容获取失败'}。我没有假装看完，你可以之后再让我重试。"
         request = str(notice.get("request_text") or "")
@@ -449,7 +516,10 @@ class ContentService:
                 else:
                     entry = canonicalize_url(value) if kind == "prefix" else "https://" + value.lstrip(".") + "/"
                     allowed = lambda url: is_allowed_url(url, self.sources())
-                    fetcher = SafeFetcher(self.cfg.content_fetch_max_bytes, self.cfg.content_fetch_timeout, allowed)
+                    fetcher = SafeFetcher(
+                        self.cfg.content_fetch_max_bytes, self.cfg.content_fetch_timeout,
+                        allowed, auth_headers=self.auth.headers_for,
+                    )
                     page = fetcher.fetch(entry)
                     candidates = discover_links(page.text, page.final_url, self.sources())
                 for candidate in candidates:

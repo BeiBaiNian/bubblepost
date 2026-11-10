@@ -13,6 +13,7 @@ import re
 import socket
 import ssl
 import urllib.parse
+import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Callable
@@ -164,16 +165,50 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 class SafeFetcher:
     def __init__(self, max_bytes: int = 2 * 1024 * 1024, timeout: int = 15,
-                 allowed: Callable[[str], bool] | None = None) -> None:
+                 allowed: Callable[[str], bool] | None = None,
+                 auth_headers: Callable[[str], dict[str, str]] | None = None,
+                 auth_business_errors: bool = True) -> None:
         self.max_bytes = max(1024, int(max_bytes))
         self.timeout = max(1, int(timeout))
         self.allowed = allowed
+        self.auth_headers = auth_headers
+        self.auth_business_errors = bool(auth_business_errors)
 
     def _check(self, url: str) -> str:
         canonical = canonicalize_url(url)
         if self.allowed is not None and not self.allowed(canonical):
             raise ContentError("链接不在自主访问白名单内", "not_allowed")
         return canonical
+
+    @staticmethod
+    def _read_body(resp: Any, content_encoding: str, limit: int) -> bytes:
+        """按解压后的内容执行大小限制，不把压缩字节当成 UTF-8 文本。"""
+        encoding = (content_encoding or "identity").strip().lower()
+        if encoding in ("", "identity"):
+            return resp.read(limit + 1)
+        if encoding not in ("gzip", "deflate"):
+            raise ContentError(f"网站返回暂不支持的压缩编码：{encoding}", "unsupported_encoding")
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
+        parts: list[bytes] = []
+        size = 0
+        try:
+            while not decoder.eof:
+                raw = resp.read(16384)
+                if not raw:
+                    break
+                pending = raw
+                while pending and not decoder.eof:
+                    out = decoder.decompress(pending, max(1, limit + 1 - size))
+                    parts.append(out)
+                    size += len(out)
+                    if size > limit:
+                        raise ContentError("内容超过下载大小限制", "too_large")
+                    pending = decoder.unconsumed_tail
+            if not decoder.eof:
+                raise ContentError("压缩响应不完整或无法解码", "decode_failed")
+        except zlib.error as exc:
+            raise ContentError("压缩响应无法解码", "decode_failed") from exc
+        return b"".join(parts)
 
     def fetch(self, url: str, headers: dict[str, str] | None = None,
               max_bytes: int | None = None, allow_media: bool = False) -> FetchResult:
@@ -194,8 +229,12 @@ class SafeFetcher:
                     "Host": parsed.netloc,
                     "User-Agent": f"BubblePost/{__version__} (+content-reader)",
                     "Accept": "text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.2",
+                    "Accept-Encoding": "gzip",
                     "Connection": "close",
                 }
+                if self.auth_headers is not None:
+                    # 每次请求和重定向都按当前域名重新计算，绝不跨站转发 Cookie。
+                    req_headers.update(self.auth_headers(current))
                 if headers:
                     req_headers.update(headers)
                 path = parsed.path or "/"
@@ -209,7 +248,19 @@ class SafeFetcher:
                         raise ContentError("网站重定向次数过多", "fetch_failed")
                     current = self._check(urllib.parse.urljoin(current, location))
                     continue
+                content_encoding = resp.getheader("Content-Encoding", "identity")
                 if resp.status >= 400:
+                    # 少量读取错误页用于区分登录墙、人工验证和限流，不继续抓取挑战接口。
+                    try:
+                        error_body = self._read_body(resp, content_encoding, 65536).decode("utf-8", "replace")
+                    except ContentError:
+                        error_body = ""
+                    challenge = detect_access_challenge(
+                        current, error_body, resp.status,
+                        bilibili_auth_business=self.auth_business_errors,
+                    )
+                    if challenge is not None:
+                        raise challenge
                     raise ContentError(f"网站返回 HTTP {resp.status}", "fetch_failed")
                 ctype = resp.getheader("Content-Type", "")
                 mime = ctype.split(";", 1)[0].strip().lower()
@@ -230,7 +281,7 @@ class SafeFetcher:
                             raise ContentError("内容超过下载大小限制", "too_large")
                     except ValueError:
                         pass
-                data = resp.read(limit + 1)
+                data = self._read_body(resp, content_encoding, limit)
                 if len(data) > limit:
                     raise ContentError("内容超过下载大小限制", "too_large")
                 match = re.search(r"charset=([\w.-]+)", ctype, re.I)
@@ -303,6 +354,66 @@ class _PageParser(HTMLParser):
             if line:
                 lines.append(line)
         return "\n".join(lines)
+
+
+def detect_bilibili_api_challenge(payload: Any) -> ContentError | None:
+    """只映射平台明确的未登录业务码，其他业务错误仍走公开内容降级。"""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        code = int(payload.get("code", 0))
+    except (TypeError, ValueError):
+        return None
+    if code == -101:
+        return ContentError("哔哩哔哩接口明确返回账号未登录", "auth_required")
+    return None
+
+
+def detect_access_challenge(url: str, page_text: str, http_status: int = 200,
+                            bilibili_auth_business: bool = True) -> ContentError | None:
+    """保守识别登录墙和人工挑战；普通页面里的登录链接不算登录墙。"""
+    if http_status == 401:
+        return ContentError("网站需要本人登录授权", "auth_required")
+    if http_status == 429:
+        return ContentError("网站请求过于频繁，已暂停自动重试", "rate_limited")
+    parsed = urllib.parse.urlsplit(url)
+    path = (parsed.path or "/").lower()
+    host = (parsed.hostname or "").lower()
+    if bilibili_auth_business and (host == "bilibili.com" or host.endswith(".bilibili.com")):
+        try:
+            payload = json.loads(page_text or "")
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        challenge = detect_bilibili_api_challenge(payload)
+        if challenge is not None:
+            return challenge
+    parser = _PageParser()
+    try:
+        parser.feed(page_text or "")
+    except Exception:
+        pass
+    body = parser.text[:5000]
+    title = parser.title[:300]
+    visible = (title + "\n" + body).strip()
+    lowered = visible.lower()
+    verification = (
+        "请完成安全验证", "滑动完成验证", "验证您的身份", "确认您是真人",
+        "verify you are human", "unusual traffic", "complete the security check",
+        "cf-chl", "captcha verification",
+    )
+    if re.search(r"/(?:captcha|challenge|verify|verification)(?:/|$)", path):
+        return ContentError("网站需要本人完成安全验证", "manual_verification_required")
+    if any(marker.lower() in lowered for marker in verification) and len(body) < 2500:
+        return ContentError("网站需要本人完成安全验证", "manual_verification_required")
+    login_path = bool(re.search(r"/(?:login|signin|passport)(?:/|$)", path)) or host.startswith("passport.")
+    if login_path:
+        return ContentError("网站需要本人登录授权", "auth_required")
+    login_markers = ("请登录后查看", "登录后继续查看", "登录以继续", "sign in to continue", "login to continue")
+    if len(body) < 1200 and any(marker.lower() in lowered for marker in login_markers):
+        return ContentError("网站需要本人登录授权", "auth_required")
+    if len(body) < 500 and re.search(r"^(?:登录|登 录|sign in|log in)$", title.strip(), re.I):
+        return ContentError("网站需要本人登录授权", "auth_required")
+    return None
 
 
 def chunk_text(text: str, max_chars: int = 3500) -> list[ContentChunk]:
@@ -470,6 +581,9 @@ def _bilibili(fetcher: SafeFetcher, page: FetchResult, max_chars: int) -> Extrac
     parser.feed(page.text)
     initial = _json_after(page.text, "__INITIAL_STATE__")
     playinfo = _json_after(page.text, "__playinfo__")
+    challenge = detect_bilibili_api_challenge(playinfo)
+    if challenge is not None and getattr(fetcher, "auth_business_errors", True):
+        raise challenge
     video = initial.get("videoData") or initial.get("data") or {}
     title = str(video.get("title") or parser.title).strip()
     desc = str(video.get("desc") or parser.description).strip()
@@ -493,10 +607,16 @@ def _bilibili(fetcher: SafeFetcher, page: FetchResult, max_chars: int) -> Extrac
                 headers={"Referer": page.final_url},
             )
             payload = json.loads(api.text)
+            challenge = detect_bilibili_api_challenge(payload)
+            if challenge is not None and getattr(fetcher, "auth_business_errors", True):
+                raise challenge
             subtitles = _subtitle_entries(payload)
             if not playinfo:
                 playinfo = payload
-        except (ContentError, json.JSONDecodeError):
+        except ContentError as exc:
+            if exc.code in ("auth_required", "manual_verification_required", "rate_limited", "browser_required"):
+                raise
+        except json.JSONDecodeError:
             pass
     subtitle_text = ""
     chunks: list[ContentChunk] = []
@@ -511,8 +631,14 @@ def _bilibili(fetcher: SafeFetcher, page: FetchResult, max_chars: int) -> Extrac
         try:
             result = fetcher.fetch(url, headers={"Referer": page.final_url})
             payload = json.loads(result.text)
+            challenge = detect_bilibili_api_challenge(payload)
+            if challenge is not None and getattr(fetcher, "auth_business_errors", True):
+                raise challenge
             subtitle_text, chunks = _subtitle_chunks(payload.get("body") or [], subtitle_budget)
-        except (ContentError, json.JSONDecodeError, TypeError, ValueError):
+        except ContentError as exc:
+            if exc.code in ("auth_required", "manual_verification_required", "rate_limited", "browser_required"):
+                raise
+        except (json.JSONDecodeError, TypeError, ValueError):
             continue
         if subtitle_text:
             break
@@ -562,11 +688,32 @@ def _douyin(page: FetchResult, max_chars: int) -> ExtractedContent:
     return ExtractedContent(page.final_url, "douyin", title, "", text, kind, chunk_text(text), media_url)
 
 
+def _is_dynamic_shell(page_text: str, parser: _PageParser, body: str) -> bool:
+    """仅在空正文且具有明确动态壳特征时分类，避免把普通空页面都交给浏览器。"""
+    if body.strip() or parser.description:
+        return False
+    raw = (page_text or "")[:200000]
+    lowered = raw.lower()
+    if re.search(r"(?:请|please)\s*(?:开启|启用|enable)\s*javascript|javascript\s+(?:is\s+)?required", lowered):
+        return True
+    has_root = bool(re.search(
+        r"<(?:div|main)[^>]+id=[\"'](?:app|root|__next|__nuxt)[\"']", raw, re.I,
+    ))
+    has_script = bool(re.search(r"<script[^>]+src=[\"'][^\"']+", raw, re.I))
+    return has_root and has_script
+
+
 def extract_content(url: str, max_chars: int = 120000,
                     allowed: Callable[[str], bool] | None = None,
                     fetcher: SafeFetcher | None = None) -> ExtractedContent:
     fetcher = fetcher or SafeFetcher(allowed=allowed)
     page = fetcher.fetch(url)
+    challenge = detect_access_challenge(
+        page.final_url, page.text,
+        bilibili_auth_business=getattr(fetcher, "auth_business_errors", True),
+    )
+    if challenge is not None:
+        raise challenge
     host = (urllib.parse.urlsplit(page.final_url).hostname or "").lower()
     original_host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if host == "bilibili.com" or host.endswith(".bilibili.com") or original_host == "b23.tv":
@@ -582,6 +729,8 @@ def extract_content(url: str, max_chars: int = 120000,
     if not body and parser.description:
         body = parser.description
     if not body.strip():
+        if _is_dynamic_shell(page.text, parser, body):
+            raise ContentError("页面需要动态浏览器渲染，当前读取器未执行页面脚本", "browser_required")
         raise ContentError("网页没有可读取的正文", "empty_content")
     title = parser.title or urllib.parse.urlsplit(page.final_url).hostname or "未命名内容"
     kind = "webpage" if len(body) >= 80 else "metadata"
