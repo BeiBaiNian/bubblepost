@@ -1,0 +1,55 @@
+<div id="qq-channel" data-status-url="/qq/status?{q}" data-diagnostics-url="/qq/diagnostics?{q}" data-action-url="/qq/action?{q}">
+  <div class="card">
+    <div class="card-title">QQ 通道 <span class="chip chip-violet" id="qq-status-chip">读取中</span></div>
+    <p class="muted">NapCat 与 QQNT 由 BubblePost 托管。扫码、快速登录和掉线恢复都在这里完成，无需打开 NapCat WebUI。</p>
+    <div class="qq-runtime-grid">
+      <div><span class="muted">NapCat</span><b id="qq-process">未知</b></div>
+      <div><span class="muted">OneBot 消息链路</span><b id="qq-onebot">未检查</b></div>
+      <div><span class="muted">自动登录</span><b id="qq-auto">未配置</b></div>
+    </div>
+    <p id="qq-account" class="qq-account" hidden></p>
+    <p id="qq-message" class="flash qq-message" hidden></p>
+    <div class="qq-actions">
+      <button type="button" class="btn" data-qq-action="start">扫码登录</button>
+      <button type="button" class="btn btn-outline" id="qq-refresh" data-qq-action="refresh">刷新二维码</button>
+      <button type="button" class="btn btn-outline" id="qq-cancel" data-qq-action="cancel">取消本次扫码</button>
+      <button type="button" class="btn-danger-ghost" data-qq-action="restart" data-confirm="确认重启 NapCat？消息链路会短暂中断。">重启 NapCat</button>
+    </div>
+  </div>
+
+  <div class="card qq-login-card" id="qq-login-card" hidden>
+    <div class="card-title">手机 QQ 扫码</div>
+    <div class="qq-login-layout">
+      <div class="qq-code-wrap"><canvas id="qq-canvas" width="325" height="325" aria-label="QQ 登录二维码"></canvas></div>
+      <div class="qq-login-help">
+        <p><b>电脑 / 另一台设备：</b>用手机 QQ「扫一扫」扫描左侧二维码，并在手机 QQ 上确认。</p>
+        <p><b>Android 同机：</b>先保存二维码，再打开手机 QQ →「扫一扫」→ 右上角相册 → 选择刚保存的图片 → 确认登录，最后返回本页面。</p>
+        <p class="muted">二维码具有时效，过期后请手动刷新。若官方要求设备锁、新设备或短信验证，请由本人在手机 QQ 官方流程中完成；BubblePost 不会绕过验证。</p>
+        <div class="qq-actions">
+          <button type="button" class="btn" id="qq-save">保存二维码</button>
+          <button type="button" class="btn btn-outline" id="qq-open-qq" hidden>打开手机 QQ 扫码</button>
+        </div>
+        <p class="muted" id="qq-app-hint" hidden>如果当前 QQ 版本不支持相册识别，请改用两台设备扫码或历史账号快速登录。</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">历史会话快速登录</div>
+    <div class="field"><label for="qq-history">可快速登录的账号</label><select id="qq-history"><option value="">读取中…</option></select></div>
+    <div class="field"><label for="qq-uin">或输入 QQ 号</label><input id="qq-uin" type="text" inputmode="numeric" pattern="[0-9]{{5,12}}" maxlength="12" autocomplete="off" placeholder="仅在历史列表不可用时输入"></div>
+    <label class="qq-remember"><input type="checkbox" id="qq-remember" checked> 设为 NapCat 自动登录账号，重启后优先免扫码恢复</label>
+    <div class="qq-actions">
+      <button type="button" class="btn" id="qq-quick">快速登录</button>
+      <button type="button" class="btn btn-outline" id="qq-disable-auto">关闭自动登录</button>
+    </div>
+  </div>
+
+  <details class="card qq-diagnostics">
+    <summary>安全诊断</summary>
+    <pre id="qq-diagnostics">读取中…</pre>
+    <p class="muted">诊断不包含 WebUI token、签名凭据、二维码内容、登录票据或完整 QQ 号。</p>
+  </details>
+</div>
+<script src="/assets/qq_qr.js?{q}&amp;v={qr_version}"></script>
+<script src="/assets/qq.js?{q}&amp;v={qq_version}"></script>

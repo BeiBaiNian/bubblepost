@@ -56,4 +56,10 @@
     <string name="confirm">确认</string>
     <string name="cancel">取消</string>
     <string name="close">关闭</string>
+    <string name="qq_bridge_unavailable">当前页面不允许使用 QQ 登录桥接，请重新打开「设置 → QQ 通道」。</string>
+    <string name="qq_qr_invalid">二维码图片格式或大小不符合要求，请刷新后重试。</string>
+    <string name="qq_storage_permission_required">请允许相册写入权限；授权后会自动保存本次二维码。</string>
+    <string name="qq_qr_saved">二维码已保存到系统相册的 Pictures/BubblePost，请打开手机 QQ 的「扫一扫 → 相册」识别。</string>
+    <string name="qq_qr_save_failed">保存二维码失败，请检查相册权限或改用两台设备扫码。</string>
+    <string name="qq_open_failed">无法打开手机 QQ，请手动打开后使用「扫一扫 → 相册」。</string>
 </resources>

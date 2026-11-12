@@ -405,6 +405,13 @@ class MainActivity : Activity() {
         root.requestApplyInsets()
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        panelController?.onStoragePermissionResult(
+            grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED,
+        )
+    }
+
     override fun onDestroy() {
         connectionForm?.close()
         cancelFileChooser()

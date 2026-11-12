@@ -27,6 +27,10 @@ jobs:
           python tools/smoke_content_edge.py
           python tools/smoke_auth.py
           python tools/smoke_content_admin.py
+          python tools/smoke_napcat_client.py
+          python tools/smoke_qq_channel.py
+          python tools/smoke_qq_admin.py
+          python tools/smoke_deploy.py
           python tools/smoke_build.py
       - name: Build the deployment archive without changing the version
         run: python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz --no-bump

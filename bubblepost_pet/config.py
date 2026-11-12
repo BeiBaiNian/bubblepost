@@ -63,6 +63,21 @@ def _bool(name: str, default: bool) -> bool:
     return v in ("1", "true", "yes", "on", "y")
 
 
+def _secret(name: str, file_name: str) -> str:
+    """优先读环境变量，也支持只读密钥文件；失败时不输出路径或内容。"""
+    direct = os.environ.get(name, "").strip()
+    if direct:
+        return direct
+    path = os.environ.get(file_name, "").strip()
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return f.read(4097).strip() if os.path.getsize(path) <= 4096 else ""
+    except OSError:
+        return ""
+
+
 def _family(raw: str) -> dict:
     """FAMILY_ROLES="10001:爸爸,10002:妈妈" -> {"10001": "爸爸", ...}"""
     out: dict[str, str] = {}
@@ -189,6 +204,18 @@ class Config:
     onebot_listen_port: int = 5700
     onebot_token: str = ""
     onebot_group_reply: bool = True
+    # ---- NapCat 托管登录（WebUI token 永不进入面板或诊断）----
+    napcat_managed: bool = False
+    napcat_webui_url: str = "http://127.0.0.1:6099"
+    napcat_webui_token: str = ""
+    napcat_auto_login_uin: str = ""
+    napcat_request_timeout: float = 8.0
+    napcat_watchdog_seconds: int = 15
+    napcat_reconnect_grace_seconds: int = 90
+    napcat_restart_cooldown_seconds: int = 300
+    napcat_max_restarts_per_hour: int = 3
+    napcat_start_command: str = ""
+    napcat_working_dir: str = ""
     group_enabled: bool = True
     group_require_at: bool = True
     group_proactive_chance: float = 0.4
@@ -293,6 +320,17 @@ class Config:
             onebot_listen_port=_int("ONEBOT_LISTEN_PORT", 5700),
             onebot_token=os.environ.get("ONEBOT_TOKEN", "").strip(),
             onebot_group_reply=_bool("ONEBOT_GROUP_REPLY", True),
+            napcat_managed=_bool("NAPCAT_MANAGED", False),
+            napcat_webui_url=os.environ.get("NAPCAT_WEBUI_URL", "http://127.0.0.1:6099").rstrip("/"),
+            napcat_webui_token=_secret("NAPCAT_WEBUI_TOKEN", "NAPCAT_WEBUI_TOKEN_FILE"),
+            napcat_auto_login_uin=os.environ.get("NAPCAT_AUTO_LOGIN_UIN", "").strip(),
+            napcat_request_timeout=min(60.0, max(1.0, _float("NAPCAT_REQUEST_TIMEOUT", 8))),
+            napcat_watchdog_seconds=max(2, _int("NAPCAT_WATCHDOG_SECONDS", 15)),
+            napcat_reconnect_grace_seconds=max(10, _int("NAPCAT_RECONNECT_GRACE_SECONDS", 90)),
+            napcat_restart_cooldown_seconds=max(30, _int("NAPCAT_RESTART_COOLDOWN_SECONDS", 300)),
+            napcat_max_restarts_per_hour=max(0, _int("NAPCAT_MAX_RESTARTS_PER_HOUR", 3)),
+            napcat_start_command=os.environ.get("NAPCAT_START_COMMAND", "").strip(),
+            napcat_working_dir=os.environ.get("NAPCAT_WORKING_DIR", "").strip(),
             group_enabled=_bool("GROUP_ENABLED", True),
             group_require_at=_bool("GROUP_REQUIRE_AT", True),
             group_proactive_chance=min(1.0, max(0.0, _float("GROUP_PROACTIVE_CHANCE", 0.4))),

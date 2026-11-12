@@ -558,10 +558,17 @@ async def main_async(args: argparse.Namespace) -> int:
     if hasattr(adapter, "peek_target_conv"):
         pet.conv_provider = adapter.peek_target_conv  # type: ignore[assignment]
 
+    qq_channel = None
+    if cfg.adapter == "onebot":
+        from .qq_channel import QQChannel
+        qq_channel = QQChannel(cfg)
+        if cfg.napcat_managed and not qq_channel.configured:
+            print("[qq] NAPCAT_MANAGED=true，但未配置 WebUI token；QQ 面板将显示未配置", flush=True)
+
     if cfg.admin_enabled:
         from .admin import AdminServer
 
-        AdminServer(cfg, store, pet).start()
+        AdminServer(cfg, store, pet, qq_channel=qq_channel).start()
 
     if args.say:
         conv = ""
@@ -625,6 +632,8 @@ async def main_async(args: argparse.Namespace) -> int:
         asyncio.create_task(pet.loop_content()),
         asyncio.create_task(adapter.run(pet)),
     ]
+    if qq_channel is not None and qq_channel.configured:
+        tasks.append(asyncio.create_task(qq_channel.run()))
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     for t in pending:
         t.cancel()
@@ -635,6 +644,8 @@ async def main_async(args: argparse.Namespace) -> int:
         if t.exception():
             failed = True
             print(f"[退出] {t.exception()}", flush=True)
+    if qq_channel is not None:
+        qq_channel.close()
     return 1 if failed else 0
 
 

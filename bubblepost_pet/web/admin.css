@@ -572,3 +572,23 @@ nav a.nav-settings{display:none}
 @media (prefers-contrast:more){
   .content-item-actions,.content-detail-toolbar,.content-item-actions .btn,.content-detail-toolbar .btn{box-shadow:inset 0 0 0 1.5px var(--text-1)}
 }
+
+/* QQ 通道与本地二维码 */
+.qq-runtime-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:16px 0}
+.qq-runtime-grid>div{display:flex;flex-direction:column;gap:5px;padding:12px;border-radius:var(--r-md);background:var(--inner-bg);box-shadow:inset 0 0 0 1px var(--hairline)}
+.qq-runtime-grid span{font-size:12px}.qq-runtime-grid b{font-size:14px;word-break:break-word}
+.qq-account{font-weight:600}.qq-message{margin-top:12px}.qq-message.qq-error{color:var(--danger)}
+.qq-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px}
+.qq-actions button:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.qq-login-layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:26px;align-items:center}
+.qq-code-wrap{width:280px;max-width:100%;padding:8px;border-radius:var(--r-md);background:#fff;box-shadow:var(--shadow-1)}
+.qq-code-wrap canvas{display:block;width:100%;height:auto;image-rendering:pixelated}
+.qq-login-help{line-height:1.75;font-size:13.5px}.qq-login-help .muted{font-size:12.5px}
+.qq-remember{display:flex;align-items:flex-start;gap:8px;margin:12px 0;color:var(--muted);font-size:13px;line-height:1.6}
+.qq-remember input{margin-top:4px}
+.qq-diagnostics summary{cursor:pointer;font-weight:600}.qq-diagnostics pre{max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+@media(max-width:700px){
+  .qq-runtime-grid{grid-template-columns:1fr}.qq-login-layout{grid-template-columns:1fr;justify-items:center;gap:18px}
+  .qq-login-help{width:100%}.qq-actions{align-items:stretch}.qq-actions button{flex:1;min-height:42px}
+}
+@media(pointer:coarse){.qq-actions button{min-height:44px}}

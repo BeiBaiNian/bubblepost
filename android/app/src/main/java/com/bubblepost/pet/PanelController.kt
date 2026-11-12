@@ -1,11 +1,16 @@
 package com.bubblepost.pet
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
+import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -25,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.util.concurrent.Executors
 import org.json.JSONObject
 
@@ -40,6 +46,8 @@ class PanelController(
     private var pageFailed = false
     private var destroyed = false
     private var loadGeneration = 0
+    @Volatile private var qqBridgeEnabled = false
+    @Volatile private var pendingQRCode: ByteArray? = null
     private val targetCheckExecutor = Executors.newSingleThreadExecutor()
 
     val webView: WebView = WebView(activity)
@@ -80,6 +88,7 @@ class PanelController(
         }
         CookieManager.getInstance().setAcceptCookie(false)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        webView.addJavascriptInterface(QQLoginBridge(), "BubblePostAndroid")
         webView.webViewClient = PanelWebViewClient()
         webView.webChromeClient = PanelWebChromeClient()
         ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
@@ -162,9 +171,12 @@ class PanelController(
     fun destroy(clearWebData: Boolean) {
         if (destroyed) return
         destroyed = true
+        qqBridgeEnabled = false
+        pendingQRCode = null
         loadGeneration++
         targetCheckExecutor.shutdownNow()
         activity.cancelFileChooser()
+        webView.removeJavascriptInterface("BubblePostAndroid")
         webView.stopLoading()
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.clearHistory()
@@ -196,6 +208,90 @@ class PanelController(
             })();
         """.trimIndent()
         webView.evaluateJavascript(script, null)
+    }
+
+    private fun saveQRCode(dataUrl: String): String {
+        if (!qqBridgeEnabled || destroyed) return activity.getString(R.string.qq_bridge_unavailable)
+        val bytes = try {
+            QRCodeImage.decodeDataUrl(dataUrl)
+        } catch (_: Exception) {
+            return activity.getString(R.string.qq_qr_invalid)
+        }
+        if (Build.VERSION.SDK_INT < 29 && activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingQRCode = bytes
+            activity.runOnUiThread {
+                if (!destroyed) activity.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), QR_PERMISSION_REQUEST)
+            }
+            return activity.getString(R.string.qq_storage_permission_required)
+        }
+        return writeQRCode(bytes)
+    }
+
+    private fun writeQRCode(bytes: ByteArray): String {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "BubblePost-QQ-login-${System.currentTimeMillis()}.png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            if (Build.VERSION.SDK_INT >= 29) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BubblePost")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        var uri: Uri? = null
+        return try {
+            uri = activity.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert failed")
+            activity.contentResolver.openOutputStream(uri!!, "w")?.use { it.write(bytes) }
+                ?: throw IOException("MediaStore open failed")
+            if (Build.VERSION.SDK_INT >= 29) {
+                val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                activity.contentResolver.update(uri!!, ready, null, null)
+            }
+            activity.getString(R.string.qq_qr_saved)
+        } catch (_: Exception) {
+            uri?.let { runCatching { activity.contentResolver.delete(it, null, null) } }
+            activity.getString(R.string.qq_qr_save_failed)
+        }
+    }
+
+    internal fun onStoragePermissionResult(granted: Boolean) {
+        val bytes = pendingQRCode
+        pendingQRCode = null
+        if (!granted || bytes == null || destroyed) {
+            activity.showMessage(activity.getString(R.string.qq_qr_save_failed))
+            return
+        }
+        targetCheckExecutor.execute {
+            val message = writeQRCode(bytes)
+            activity.runOnUiThread { if (!destroyed) activity.showMessage(message) }
+        }
+    }
+
+    private fun openQQ(): Boolean {
+        if (!qqBridgeEnabled || destroyed) return false
+        val intent = try {
+            activity.packageManager.getLaunchIntentForPackage(QQ_PACKAGE)
+        } catch (_: SecurityException) {
+            null
+        } ?: return false
+        activity.runOnUiThread {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                activity.startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                activity.showMessage(activity.getString(R.string.qq_open_failed))
+            } catch (_: SecurityException) {
+                activity.showMessage(activity.getString(R.string.qq_open_failed))
+            }
+        }
+        return true
+    }
+
+    private inner class QQLoginBridge {
+        @android.webkit.JavascriptInterface
+        fun saveQRCode(dataUrl: String): String = this@PanelController.saveQRCode(dataUrl)
+
+        @android.webkit.JavascriptInterface
+        fun openQQ(): Boolean = this@PanelController.openQQ()
     }
 
     private fun showError(message: String) {
@@ -245,6 +341,7 @@ class PanelController(
         }
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            qqBridgeEnabled = false
             pageFailed = false
             errorLayout.visibility = View.GONE
             progressBar.progress = 0
@@ -255,6 +352,7 @@ class PanelController(
             progressBar.visibility = View.GONE
             if (!pageFailed && url != null && OriginPolicy.isSameOrigin(connection, url)) {
                 lastSuccessfulUrl = url
+                qqBridgeEnabled = Uri.parse(url).path == "/qq"
                 decorateSettingsPage(url)
             }
         }
@@ -333,6 +431,8 @@ class PanelController(
     }
 
     companion object {
+        private const val QQ_PACKAGE = "com.tencent.mobileqq"
+        private const val QR_PERMISSION_REQUEST = 4201
         private fun blockedResponse() = WebResourceResponse(
             "text/plain",
             "UTF-8",

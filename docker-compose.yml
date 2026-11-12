@@ -1,0 +1,73 @@
+name: bubblepost
+
+services:
+  napcat:
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+    restart: unless-stopped
+    environment:
+      MODE: ws
+      WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run python deploy/render_config.py first}
+      NAPCAT_QUICK_ACCOUNT: ${NAPCAT_AUTO_LOGIN_UIN:-}
+    volumes:
+      - ./data/napcat/qq:/app/.config/QQ
+      - ./data/napcat/config:/app/napcat/config
+      - ./data/napcat/plugins:/app/napcat/plugins
+    networks:
+      - qq_internal
+      - egress
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6099"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    logging:
+      options: { max-size: 20m, max-file: "3" }
+
+  bubblepost:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      napcat:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      ADAPTER: onebot
+      ADMIN_ENABLED: "true"
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: "5800"
+      ONEBOT_API: http://napcat:3000
+      ONEBOT_LISTEN_HOST: 0.0.0.0
+      ONEBOT_LISTEN_PORT: "5700"
+      ONEBOT_TOKEN: ${ONEBOT_TOKEN:?Run python deploy/render_config.py first}
+      NAPCAT_MANAGED: "true"
+      NAPCAT_WEBUI_URL: http://napcat:6099
+      NAPCAT_WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run python deploy/render_config.py first}
+      NAPCAT_WEBUI_TOKEN_FILE: ""
+      NAPCAT_START_COMMAND: ""
+    ports:
+      - "${BUBBLEPOST_BIND:-127.0.0.1}:${ADMIN_PORT:-5800}:5800"
+    volumes:
+      - bubblepost-data:/app/data
+    networks:
+      - qq_internal
+      - egress
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;s=socket.create_connection(('127.0.0.1',5800),3);s.close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging:
+      options: { max-size: 20m, max-file: "3" }
+
+networks:
+  qq_internal:
+    internal: true
+  egress:
+
+volumes:
+  bubblepost-data:

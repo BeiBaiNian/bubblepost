@@ -10,10 +10,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "bubblepost-pet"
-ROOT_FILES = (".env.example", "README.md", "LICENSE", "requirements-auth.txt")
+ROOT_FILES = (".env.example", "README.md", "LICENSE", "requirements-auth.txt", "docker-compose.yml")
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
-    "tools/*.py", "docs/*.md", "deploy/*.sh",
+    "tools/*.py", "docs/*.md", "deploy/*.sh", "deploy/*.py", "deploy/Dockerfile",
 )
 VERSION_FILE = ROOT / "bubblepost_pet" / "__init__.py"
 _VERSION_RE = re.compile(r'^__version__ = "(\d+)\.(\d+)\.(\d+)"$', re.M)

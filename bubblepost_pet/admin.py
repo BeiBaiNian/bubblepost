@@ -64,9 +64,12 @@ TUNABLES = [
 WEB_DIR = Path(__file__).with_name("web")
 _PAGE = (WEB_DIR / "layout.html").read_text(encoding="utf-8")
 _STICKERS = (WEB_DIR / "stickers.html").read_text(encoding="utf-8")
+_QQ = (WEB_DIR / "qq.html").read_text(encoding="utf-8")
 _ASSETS = {
     "/assets/admin.css": ("text/css", (WEB_DIR / "admin.css").read_bytes()),
     "/assets/admin.js": ("text/javascript", (WEB_DIR / "admin.js").read_bytes()),
+    "/assets/qq.js": ("text/javascript", (WEB_DIR / "qq.js").read_bytes()),
+    "/assets/qq_qr.js": ("text/javascript", (WEB_DIR / "qq_qr.js").read_bytes()),
 }
 _ASSET_VERSIONS = {url: hashlib.sha256(data).hexdigest()[:12] for url, (_, data) in _ASSETS.items()}
 
@@ -238,10 +241,14 @@ def _build_pager(page: int, total_pages: int, base_qs: str, token_qs: str) -> st
 
 
 class AdminServer:
-    def __init__(self, cfg: Config, store: Store, pet: Any) -> None:
+    def __init__(self, cfg: Config, store: Store, pet: Any, qq_channel: Any | None = None) -> None:
         self.cfg = cfg
         self.store = store
         self.pet = pet
+        if qq_channel is None:
+            from .qq_channel import QQChannel
+            qq_channel = QQChannel(cfg)
+        self.qq_channel = qq_channel
 
     def start(self) -> None:
         if not self.cfg.admin_enabled:
@@ -260,6 +267,8 @@ class AdminServer:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -267,6 +276,10 @@ class AdminServer:
 
             def _send(self, body: str, status: int = 200, ctype: str = "text/html; charset=utf-8") -> None:
                 self._send_bytes(body.encode("utf-8"), status, ctype)
+
+            def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+                self._send(json.dumps(payload, ensure_ascii=False), status,
+                           "application/json; charset=utf-8")
 
             def _auth(self, params: dict[str, list[str]]) -> bool:
                 token = (params.get("token") or [""])[0]
@@ -276,7 +289,8 @@ class AdminServer:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 active = {
                     "编辑记忆": "记忆", "记忆详情": "记忆", "站点授权": "内容",
-                    "内容详情": "内容", "编辑内容": "内容", "汇报详情": "内容", "编辑汇报": "内容", "重启": "",
+                    "内容详情": "内容", "编辑内容": "内容", "汇报详情": "内容", "编辑汇报": "内容",
+                    "QQ 通道": "设置", "重启": "",
                 }.get(title, title)
                 icons = {
                     "概览": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>",
@@ -342,6 +356,12 @@ class AdminServer:
                     self._memory_edit_form(params)
                 elif u.path == "/settings":
                     self._settings()
+                elif u.path == "/qq":
+                    self._qq()
+                elif u.path == "/qq/status":
+                    self._qq_status()
+                elif u.path == "/qq/diagnostics":
+                    self._qq_diagnostics()
                 elif u.path == "/content":
                     self._content_get((params.get("flash") or [""])[0])
                 elif u.path == "/content/item/view":
@@ -385,6 +405,8 @@ class AdminServer:
                     self._tuning_post(form, params)
                 elif u.path == "/restart":
                     self._restart()
+                elif u.path == "/qq/action":
+                    self._qq_action(form)
                 elif u.path == "/memory/batch-delete":
                     self._memory_batch_delete(form, params)
                 elif u.path == "/memory/add":
@@ -570,6 +592,7 @@ class AdminServer:
             def _settings(self):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 items = [
+                    ("QQ 通道", "/qq", "扫码登录、快速登录、查看在线状态与掉线恢复"),
                     ("额度", "/quota", "查看 5 小时、本周和本月额度，刷新官方数据"),
                     ("指令", "/commands", "管理自定义指令，隐藏或恢复内置指令"),
                     ("人格", "/persona", "编辑自定义人格，或恢复内置人格"),
@@ -600,6 +623,65 @@ class AdminServer:
   <button type="button" class="btn-outline" onclick="toggleTheme()">切换浅色 / 深色</button>
 </div>"""
                 self._send(self._page("设置", body))
+
+            def _qq(self):
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                body = _QQ.format(
+                    q=q,
+                    qr_version=_ASSET_VERSIONS["/assets/qq_qr.js"],
+                    qq_version=_ASSET_VERSIONS["/assets/qq.js"],
+                )
+                self._send(self._page("QQ 通道", body))
+
+            def _qq_status(self):
+                try:
+                    if outer.qq_channel.configured:
+                        payload = outer.qq_channel.poll(allow_recovery=False)
+                    else:
+                        payload = outer.qq_channel.status()
+                    self._send_json(payload)
+                except Exception as exc:
+                    from .qq_channel import QQOperationError
+                    if isinstance(exc, QQOperationError):
+                        self._send_json({"ok": False, "error": str(exc), "code": exc.code}, exc.status)
+                    else:
+                        self._send_json({"ok": False, "error": "QQ 状态读取失败", "code": "status_failed"}, 502)
+
+            def _qq_diagnostics(self):
+                try:
+                    if outer.qq_channel.configured:
+                        outer.qq_channel.poll(allow_recovery=False)
+                    self._send_json(outer.qq_channel.diagnostics())
+                except Exception:
+                    # 即使状态不可达，也只返回本地脱敏诊断，不回显上游响应。
+                    self._send_json(outer.qq_channel.diagnostics())
+
+            def _qq_action(self, form):
+                from .qq_channel import QQOperationError
+                action = (form.get("action") or [""])[0].strip()
+                account = (form.get("account") or [""])[0].strip()
+                remember = (form.get("remember") or ["1"])[0] == "1"
+                try:
+                    if action == "start":
+                        payload = outer.qq_channel.start_qrcode()
+                    elif action == "refresh":
+                        payload = outer.qq_channel.start_qrcode(refresh=True)
+                    elif action == "cancel":
+                        payload = outer.qq_channel.cancel()
+                    elif action == "quick":
+                        payload = outer.qq_channel.quick_login(account, remember=remember)
+                    elif action == "auto":
+                        payload = outer.qq_channel.set_auto_login(account)
+                    elif action == "restart":
+                        payload = outer.qq_channel.restart()
+                    else:
+                        self._send_json({"ok": False, "error": "不支持的 QQ 操作", "code": "invalid_action"}, 400)
+                        return
+                    self._send_json(payload)
+                except QQOperationError as exc:
+                    self._send_json({"ok": False, "error": str(exc), "code": exc.code}, exc.status)
+                except Exception:
+                    self._send_json({"ok": False, "error": "QQ 操作失败，请重新读取状态", "code": "operation_failed"}, 502)
 
             def _memory(self, params):
                 fam = getattr(outer.cfg, "family", {}) or {}

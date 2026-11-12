@@ -14,8 +14,8 @@
 - 宠物数值、作息、主动行为、日记和自定义人格。
 - OpenCode Go 本地与官方额度统计。
 - 响应式管理面板：移动端四项导航、设置中心和记忆卡片详情。
-- Kotlin Android 客户端：安全连接、Keystore 凭据、同源 WebView 和系统文件选择。
-- OneBot/NapCat、Telegram 与终端接入，Linux systemd 运维和 NapCat 看门狗。
+- Kotlin Android 客户端：安全连接、Keystore 凭据、同源 WebView、系统文件选择与 QQ 登录桥接。
+- OneBot/NapCat、Telegram 与终端接入；NapCat 统一启动、面板扫码/快速登录和限频掉线恢复。
 
 ## 快速启动
 
@@ -48,6 +48,29 @@ ADMIN_TOKEN=<自行生成的随机令牌>
 ```
 
 打开 `http://127.0.0.1:5800/?token=<你的令牌>`。公网部署应使用 HTTPS 或 SSH 隧道，不要直接暴露 NapCat WebUI、扫码页面或 OneBot 管理接口。
+
+## NapCat 统一启动与 QQ 登录
+
+Windows 安装 NapCat.Shell 与官方 QQNT 后，在 `.env` 设置 `ADAPTER=onebot`、`NAPCAT_MANAGED=true`，再运行 `.\run.ps1` 或 `启动管理面板.bat`。自动搜索不到 NapCat 时，只需在 `NAPCAT_WINDOWS_EXE` 填写 `NapCat.Shell.exe` 的完整路径。启动器会在 `data/napcat-windows/` 生成内网配置、启动 NapCat+QQNT 和 BubblePost；检测到其他 NapCat 实例时会先要求正常关闭，避免混用配置目录。
+
+Linux 服务器使用统一 Compose：
+
+```sh
+# 首次及每次启动：渲染缺失密钥和内网配置，然后拉起两个服务
+bash deploy/start.sh
+
+# 显式查看含管理 token 的本机面板地址
+python3 deploy/render_config.py --show-panel-url
+
+# 已完成初始化后，也可直接执行
+docker compose up -d
+```
+
+NapCat WebUI 与 OneBot 不发布主机端口；管理面板默认仅绑定 `127.0.0.1`，公网访问应通过 HTTPS 反向代理。QQ 数据、NapCat 配置与 BubblePost 数据均持久化。`NAPCAT_IMAGE` 可指定 NapCat 镜像，生产环境应在验证后固定版本或 digest，不要盲目追随 `latest`。
+
+在「设置 → QQ 通道」可查看 NapCat/OneBot 状态、展示或刷新二维码、取消本次扫码、选择历史会话快速登录、设置自动登录账号和受控重启。掉线后先等待 NapCat 自身重连，超过宽限期才按冷却时间和每小时上限执行恢复；快速登录失败才转入扫码。原始 WebUI token、签名凭据和二维码内容不进入业务数据库、诊断或日志。设备锁、新设备验证和短信验证仍由本人在官方流程中完成。
+
+Android App 复用同一面板。同机操作时点击「保存二维码」，再点击「打开手机 QQ」，在 QQ 的「扫一扫 → 相册」中选择图片并确认，最后返回 App 等待上线。Android 10 及以上直接写入系统相册，旧版本会请求一次相册写入权限。不同 QQ 版本的相册识别能力可能变化，失败时改用两台设备扫码或历史会话快速登录；该路径仍需真机验收。
 
 ## 内容阅读与自主访问
 
@@ -104,7 +127,8 @@ CONTENT_AUTH_HEADLESS=true
 | `bubblepost_pet/` | Python 包；入口为 `__main__.py` |
 | `bubblepost_pet/admin.py`、`bubblepost_pet/web/` | 管理面板路由、模板、CSS 和浏览器脚本 |
 | `android/` | Kotlin Android 客户端、Gradle 工程和 JVM 测试 |
-| `deploy/` | Linux 初始化、NapCat 诊断和看门狗脚本 |
+| `deploy/` | 统一 Compose 构建与配置渲染、Linux 初始化和脱敏诊断 |
+| `docker-compose.yml` | NapCat+QQNT 与 BubblePost 单入口部署；不公开 NapCat/OneBot 端口 |
 | `tools/` | 冒烟测试和发布打包工具 |
 | `docs/family.example.md` | 可公开的家庭背景空白模板；其他使用与运维笔记不随仓库发布 |
 | `data/` | 本机数据库、个人设定、会话目标和图库；不进入 Git 或标准部署包 |
@@ -121,6 +145,10 @@ python tools/smoke_content.py
 python tools/smoke_content_edge.py
 python tools/smoke_auth.py
 python tools/smoke_content_admin.py
+python tools/smoke_napcat_client.py
+python tools/smoke_qq_channel.py
+python tools/smoke_qq_admin.py
+python tools/smoke_deploy.py
 python tools/smoke_build.py
 ```
 
@@ -132,7 +160,7 @@ python tools/smoke_auth.py --worker-probe
 
 `python tools/smoke_auth.py --browser-probe` 会打开真实哔哩哔哩官方登录页，但不登录、不保存凭据，仅用于确认部署网络能显示授权页面。
 
-离线测试不能代替真实验收。发布前仍需由本人账号完成一次哔哩哔哩授权和原链接恢复，确认人工验证、过期/撤销、群与私聊通知，并在 Android 真机检查点击、键盘输入和外部浏览器返回。真实验收只使用正常官方流程，不通过反复登录测试平台风控。
+离线测试不能代替真实验收。发布前仍需由本人账号完成一次哔哩哔哩授权和原链接恢复，确认人工验证、过期/撤销、群与私聊通知，并在 Android 真机检查点击、键盘输入和外部浏览器返回。QQ 通道还需有限次验证真实扫码、重启快速登录、掉线恢复、恢复后消息不重复投递，以及 Android 同机保存二维码并由手机 QQ 相册识别。真实验收只使用正常官方流程，不通过反复登录测试平台风控。
 
 Android 测试与调试构建：
 

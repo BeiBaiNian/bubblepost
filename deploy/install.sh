@@ -199,6 +199,21 @@ else
   echo ".env 已存在，保留不动"
 fi
 
+# 老部署升级：只补齐统一登录所需字段，不覆盖既有模型、主人和群策略。
+if ! grep -q '^NAPCAT_WEBUI_TOKEN_FILE=' "$APP_DIR/.env" && ! grep -q '^NAPCAT_WEBUI_TOKEN=' "$APP_DIR/.env"; then
+  cat >> "$APP_DIR/.env" <<ENV
+
+# ===== NapCat 统一登录（由 BubblePost 服务端持有密钥）=====
+NAPCAT_MANAGED=true
+NAPCAT_WEBUI_URL=http://127.0.0.1:$WEBUI_PORT
+NAPCAT_WEBUI_TOKEN_FILE=$TOKEN_FILE
+NAPCAT_WATCHDOG_SECONDS=15
+NAPCAT_RECONNECT_GRACE_SECONDS=90
+NAPCAT_RESTART_COOLDOWN_SECONDS=300
+NAPCAT_MAX_RESTARTS_PER_HOUR=3
+ENV
+fi
+
 say "5/6 注册 systemd 服务"
 cat > /etc/systemd/system/bubblepost-pet.service <<UNIT
 [Unit]
@@ -227,14 +242,14 @@ sleep 3
 systemctl --no-pager --lines=8 status bubblepost-pet || true
 
 say "6/6 汇总"
-echo "NapCat WebUI : http://<服务器公网IP>:$WEBUI_PORT/webui?token=$TOKEN"
-echo "WebUI token  : $TOKEN   (已存 $TOKEN_FILE)"
-echo "NapCat API   : http://127.0.0.1:$API_PORT  (仅本机)"
+echo "NapCat WebUI : http://127.0.0.1:$WEBUI_PORT（仅 BubblePost 服务端访问，不对用户开放）"
+echo "WebUI token  : 已保存在 $TOKEN_FILE，不在终端显示"
+echo "NapCat API   : http://127.0.0.1:$API_PORT（仅本机）"
 echo "bubblepost-pet 配置 : $APP_DIR/.env"
 echo "bubblepost-pet 日志 : journalctl -u bubblepost-pet -f"
 echo
 echo "下一步："
-echo "  1) 腾讯云防火墙放行 TCP $WEBUI_PORT（其余端口不要开）"
-echo "  2) 浏览器打开上面的 WebUI 地址，扫码登录鱼号，立即改强密码"
-echo "  3) WebUI 里建两条连接：HTTP服务端 127.0.0.1:$API_PORT / HTTP客户端 http://127.0.0.1:5700/"
-echo "  4) 编辑 $APP_DIR/.env 填 DEEPSEEK_API_KEY 和 OWNER_IDS，然后 systemctl restart bubblepost-pet"
+echo "  1) 不要对公网放行 $WEBUI_PORT 或 $API_PORT"
+echo "  2) 编辑 $APP_DIR/.env 填 DEEPSEEK_API_KEY、ADMIN_TOKEN 和 OWNER_IDS"
+echo "  3) systemctl restart bubblepost-pet，然后打开 BubblePost 管理面板"
+echo "  4) 在「设置 → QQ 通道」扫码或快速登录，无需再手工配置 NapCat WebUI"

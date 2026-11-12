@@ -54,13 +54,9 @@ hr "OneBot 接口状态"
 echo -n "get_status     : "; api get_status
 echo -n "get_login_info : "; api get_login_info
 
-hr "登录 / 掉线时间线（最近 7 天，用于算单次在线时长）"
-docker logs --since 168h "$CONTAINER" 2>&1 \
-  | grep -aiE '登录|登入|下线|踢|offline|online|token|失败|retcode|kick|verify|风控' \
-  | tail -150
-
-hr "最近 60 行原始日志"
-docker logs --tail 60 "$CONTAINER" 2>&1
+hr "日志安全说明"
+echo "原始 NapCat 日志可能包含二维码内容、登录票据或 WebUI 令牌，本诊断不再采集。"
+echo "如需排查原始日志，请由管理员在本机查看并先脱敏，不要直接外发。"
 
 hr "完成"
-echo "把以上输出整段贴回来即可；里面不含 QQ 密码和 WebUI 令牌。"
+echo "以上输出不包含主动采集的 QQ 密码、二维码内容、登录票据或 WebUI 令牌。"

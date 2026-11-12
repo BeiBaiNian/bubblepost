@@ -3,4 +3,4 @@
 PROJECT_NAME = "泡泡来信"
 PROJECT_NAME_EN = "BubblePost"
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
