@@ -368,14 +368,13 @@ class ContentService:
         try:
             if item["status"] == "fetching":
                 extracted = self._fetch_extracted(item)
-                self.db.save_fetched(
+                current = self.db.save_fetched(
                     int(item["id"]), platform=extracted.platform, title=extracted.title,
                     author=extracted.author, text=extracted.text,
                     content_kind=extracted.content_kind,
                     content_hash=hashlib.sha256(extracted.text.encode("utf-8")).hexdigest(),
                     chunks=extracted.chunks, expected_generation=int(current["generation"]),
                 )
-                current = self.db.get(int(item["id"])) or item
             summary, reflection, topics = self._summarize(current, guard)
             self.db.mark_ready(
                 int(item["id"]), summary, reflection, topics,
@@ -537,22 +536,19 @@ class ContentService:
 
     def _save_auto_notes(self) -> bool:
         rows = self.db.auto_notes_pending()
-        if not rows:
-            return False
+        saved = False
         for item in rows:
             note = (
                 f"我自己读了《{item.get('title') or '未命名内容'}》：{item.get('summary')}\n"
                 f"我的感想：{item.get('reflection')}\n来源：{item.get('canonical_url')}"
             )[:2000]
-            self.store.add_memory("content", note, 1.15, conv="self")
-            self.store.add_diary(f"{time.strftime('%m-%d %H:%M')} [阅读] {note}")
-            self.db.mark_auto_notes(int(item["id"]))
             share = (
                 f"我自己看了《{item.get('title') or '未命名内容'}》。{item.get('reflection')}\n\n"
                 f"我记下的重点：{str(item.get('summary') or '')[:1000]}\n来源：{item.get('canonical_url')}"
             )
-            self.db.create_share_report(int(item["id"]), share)
-        return True
+            if self.db.save_auto_notes(item, note, share):
+                saved = True
+        return saved
 
     def _daily_text(self, items: list[dict[str, Any]]) -> str:
         source = "\n\n".join(

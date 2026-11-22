@@ -142,6 +142,13 @@ class PanelController(
         loadAfterTargetCheck(lastSuccessfulUrl ?: connection.overviewUrl)
     }
 
+    fun onResume() {
+        if (!destroyed && qqBridgeEnabled) {
+            // 只触发页面现有 GET 状态查询，绝不重放表单或密码请求。
+            webView.evaluateJavascript("window.dispatchEvent(new Event('focus'));", null)
+        }
+    }
+
     fun closeOpenEditor(callback: (Boolean) -> Unit) {
         if (destroyed) {
             callback(false)
@@ -319,6 +326,10 @@ class PanelController(
     private inner class PanelWebViewClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val rawUrl = request.url.toString()
+            if (request.isForMainFrame && OriginPolicy.isQQVerificationRequest(connection, rawUrl)) {
+                openExternal(rawUrl)
+                return true
+            }
             if (OriginPolicy.isConnectionSettingsRequest(connection, rawUrl)) {
                 activity.openConnectionSettings()
                 return true

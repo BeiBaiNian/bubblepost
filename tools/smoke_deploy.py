@@ -69,7 +69,8 @@ def main() -> int:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     check("NapCat 和 OneBot 不发布主机端口", compose.count("ports:") == 1
           and "${BUBBLEPOST_BIND:-127.0.0.1}" in compose and "6099:" not in compose and "3000:" not in compose)
-    check("BubblePost 与 NapCat 数据持久化", "bubblepost-data:/app/data" in compose
+    check("BubblePost 与 NapCat 数据持久化", "./data:/app/data" in compose
+          and "bubblepost-data:/app/data" not in compose
           and "/app/.config/QQ" in compose and "/app/napcat/config" in compose)
     check("NapCat 健康检查不依赖 Node", '["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6099"]' in compose
           and '["CMD", "node"' not in compose)

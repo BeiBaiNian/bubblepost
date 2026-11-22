@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -63,9 +65,9 @@ def main() -> int:
         with urllib.request.urlopen(base + path, timeout=5) as resp:
             return resp.read().decode("utf-8")
 
-    def post(path: str, values: dict[str, str]) -> str:
+    def post(path: str, values: dict) -> str:
         req = urllib.request.Request(
-            base + path, data=urllib.parse.urlencode(values).encode("utf-8"), method="POST"
+            base + path, data=urllib.parse.urlencode(values, doseq=True).encode("utf-8"), method="POST"
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.read().decode("utf-8")
@@ -137,10 +139,68 @@ def main() -> int:
     post(f"/content/report/delete?{token}", {"id": str(report_id)})
     check("删除汇报不影响原内容", db.get_report(report_id) is None and db.get(item_id) is not None)
 
-    post(f"/content/item/delete?{token}", {"id": str(item_id)})
+    def selections(page):
+        return re.findall(r'type="checkbox" form="content-selection" name="selected" value="([^"]+)"', page)
+
+    single = selections(get(f"/content?{token}"))[0]
+    refused = post(f"/content/item/delete?{token}", {"id": str(item_id)})
+    check("单删必须带勾选时的版本", db.get(item_id) is not None and "请先勾选" in refused)
+    post(f"/content/item/delete?{token}", {"selected": single})
     check("删除内容清理正文与绑定", db.get(item_id) is None and db.chunks(item_id) == []
           and store.db.execute("SELECT 1 FROM content_binding WHERE item_id=?", (item_id,)).fetchone() is None)
     check("删除后不再进入追问上下文", "新的结论" not in pet.content.context_for_message("这条内容讲了什么？", "private:A"))
+
+    start = time.mktime(time.strptime("2024-02-29", "%Y-%m-%d"))
+    next_day = time.mktime(time.strptime("2024-03-01", "%Y-%m-%d"))
+    early = []
+    for n, stamp in enumerate([start, start + 123, next_day - 0.1, next_day, start - 0.1]):
+        row, _ = db.enqueue(f"https://example.com/dated/{n}", "group:A")
+        early.append(row["id"])
+        db.enqueue(row["canonical_url"], "private:B")
+        with store.db:
+            store.db.execute("UPDATE content_item SET created_at=?,status='ready',title=? WHERE id=?",
+                             (stamp, f"闰日测试-{n}", row["id"]))
+    for n in range(86):
+        db.enqueue(f"https://example.com/later/{n}", "group:C")
+    query = f"from=2024-02-29&to=2024-02-29&status=ready&{token}"
+    day_page = get(f"/content?{query}")
+    day_selected = selections(day_page)
+    check("穿过80条更新记录找到闰日含小数秒的三条旧内容",
+          [int(value.split(":")[0]) for value in day_selected] == list(reversed(early[:3]))
+          and "收录 2024-02-29" in day_page and "共 3 条" in day_page)
+    check("单端日期筛选", len(selections(get(f"/content?to=2024-02-28&{token}"))) == 1
+          and len(selections(get(f"/content?from=2024-03-01&status=ready&{token}"))) == 1)
+    detail = html.unescape(get(f"/content/item/view?id={early[0]}&{query}"))
+    check("详情返回保留日期和状态", re.search(r'href="/content\?[^"]*from=2024-02-29[^"]*status=ready[^"]*#content-records"', detail))
+    check("空区间区别于空库", "没有匹配记录" in get(f"/content?to=2020-01-01&{token}"))
+    confirm_page = post(f"/content/item/delete-preview?{query}", {"selected": day_selected[:2]})
+    check("仅预览两条且取消保留内容", "确认删除 2 条内容" in confirm_page and "所有会话绑定" in confirm_page
+          and "闰日测试-2" in confirm_page and "闰日测试-1" in confirm_page and "闰日测试-0" not in confirm_page
+          and len(selections(get(f"/content?{query}"))) == 3)
+    for bad in ("from=2024-02-30", "from=2024-03-01&to=2024-02-29"):
+        bad_page = get(f"/content?{bad}&{token}")
+        post(f"/content/item/delete?{bad}&{token}", {"selected": day_selected[:2]})
+        check("日期错误关闭批删并拒绝提交 " + bad, not selections(bad_page)
+              and "disabled>删除勾选内容" in bad_page and db.get(early[1]) is not None)
+    oversized = [f"{i}:" + "0" * 64 for i in range(1, 32)]
+    check("超量整单拒绝", "一次最多删除" in post(f"/content/item/delete?{token}", {"selected": oversized}))
+    db.create_share_report(early[1], "单项分享")
+    db.create_daily_report("2024-02-29", early[:3], "日报原稿")
+    receipt = post(f"/content/item/delete?{query}", {"selected": day_selected[:2] + day_selected[:1]})
+    check("仅删除勾选的两条并去重", "已删除 2 条，跳过 0 条" in receipt and len(selections(receipt)) == 1
+          and db.get(early[0]) and db.get(early[3]) and db.get(early[4]))
+    check("清理多个绑定和单项分享", not store.db.execute(
+        "SELECT 1 FROM content_binding WHERE item_id IN (?,?)", early[1:3]).fetchone()
+        and not store.db.execute("SELECT 1 FROM content_report WHERE kind='share'").fetchone())
+    daily = db.list_reports()[0]
+    check("日报保留原稿并说明内容已删除", "内容已删除" in get(f"/content/report/view?id={daily['id']}&{token}")
+          and daily["text"] == "日报原稿")
+    duplicate = post(f"/content/item/delete?{query}", {"selected": day_selected[:2]})
+    check("重复提交显示实际零删除", "已删除 0 条，跳过 2 条" in duplicate)
+    # 86 new items + 3 survivors = 89. Remove all 29 remaining on the last page.
+    tail = selections(get(f"/content?page=3&{token}"))
+    tail_receipt = post(f"/content/item/delete?page=3&{token}", {"selected": tail})
+    check("末页删空回到有效页", len(tail) == 29 and "第 2 / 2 页" in tail_receipt)
 
     ok_all = True
     for name, ok, note in CHECKS:

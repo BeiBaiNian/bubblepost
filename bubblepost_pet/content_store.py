@@ -11,6 +11,13 @@ from typing import Any
 
 from .store import Store, _tokens
 
+CONTENT_PAGE_SIZE = 30
+
+
+def item_version(row: Any) -> str:
+    values = [row["id"], row["generation"], row["status"], row["updated_at"]]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
 
 class ContentStore:
     def __init__(self, store: Store) -> None:
@@ -58,6 +65,8 @@ class ContentStore:
             item_id = int(row["id"])
             created = int(row["created_at"]) == int(now) and not row["fetched_at"]
             if origin == "user":
+                # A new request can add or replace a binding that deletion would remove.
+                self.db.execute("UPDATE content_item SET updated_at=? WHERE id=?", (now, item_id))
                 self.db.execute("UPDATE content_binding SET is_current=0 WHERE conv=?", (conv,))
                 self.db.execute(
                     "INSERT INTO content_binding(item_id,conv,origin,request_text,requested_at,last_referenced_at,"
@@ -114,22 +123,30 @@ class ContentStore:
             ).fetchone()
         return self._row(row)
 
-    def list_items(self, limit: int = 100, status: str = "", query: str = "") -> list[dict[str, Any]]:
-        sql = "SELECT i.*,(SELECT GROUP_CONCAT(DISTINCT b.origin) FROM content_binding b "
-        sql += "WHERE b.item_id=i.id) origins FROM content_item i WHERE 1=1"
+    def items_page(self, start: float | None, end: float | None, status: str,
+                   page: int) -> tuple[list[dict[str, Any]], int, int]:
+        conditions = []
         params: list[Any] = []
+        if start is not None:
+            conditions.append("created_at>=?")
+            params.append(start)
+        if end is not None:
+            conditions.append("created_at<?")
+            params.append(end)
         if status:
-            sql += " AND i.status=?"
+            conditions.append("status=?")
             params.append(status)
-        if query:
-            sql += " AND (i.title LIKE ? OR i.canonical_url LIKE ? OR i.summary LIKE ?)"
-            needle = f"%{query}%"
-            params.extend([needle, needle, needle])
-        sql += " ORDER BY i.updated_at DESC,i.id DESC LIMIT ?"
-        params.append(max(1, min(500, int(limit))))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
-            rows = self.db.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+            total = self.db.execute("SELECT COUNT(*) FROM content_item" + where, params).fetchone()[0]
+            page = max(1, min(page, (total + CONTENT_PAGE_SIZE - 1) // CONTENT_PAGE_SIZE))
+            rows = self.db.execute(
+                "SELECT id,title,platform,canonical_url,status,content_kind,summary,last_error,"
+                "generation,created_at,updated_at FROM content_item" + where +
+                " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
+                [*params, CONTENT_PAGE_SIZE, (page - 1) * CONTENT_PAGE_SIZE],
+            ).fetchall()
+        return [dict(row) for row in rows], total, page
 
     def update_item(self, item_id: int, *, title: str, author: str, summary: str,
                     reflection: str, topics: list[str], text: str,
@@ -148,7 +165,7 @@ class ContentStore:
             if text_changed and not chunks:
                 raise ValueError("正文变化后必须重新生成有效分块")
             content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest() if text_changed else None
-            assignments = "title=?,author=?,summary=?,reflection=?,topics_json=?,text=?,updated_at=?"
+            assignments = "title=?,author=?,summary=?,reflection=?,topics_json=?,text=?,updated_at=?,generation=generation+1"
             params: list[Any] = [
                 title.strip(), author.strip(), summary.strip(), reflection.strip(),
                 json.dumps(topics[:6], ensure_ascii=False), text, time.time(),
@@ -172,12 +189,42 @@ class ContentStore:
             return True
 
     def delete(self, item_id: int) -> bool:
+        item = self.get(item_id)
+        return bool(item and self.delete_selected({item_id: item_version(item)})[0])
+
+    def delete_selected(self, selected: dict[int, str]) -> tuple[int, dict[int, str]]:
+        if not 1 <= len(selected) <= CONTENT_PAGE_SIZE:
+            raise ValueError(f"请选择 1 至 {CONTENT_PAGE_SIZE} 条内容")
+        skipped: dict[int, str] = {}
         with self._lock, self.db:
-            self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
-            self.db.execute("DELETE FROM content_binding WHERE item_id=?", (item_id,))
-            self.db.execute("DELETE FROM content_report WHERE kind='share' AND period=?", (f"item:{item_id}",))
-            cur = self.db.execute("DELETE FROM content_item WHERE id=?", (item_id,))
-            return cur.rowcount > 0
+            self.db.execute("BEGIN IMMEDIATE")
+            for item_id, version in selected.items():
+                row = self.db.execute(
+                    "SELECT id,generation,status,updated_at FROM content_item WHERE id=?", (item_id,)
+                ).fetchone()
+                if row is None:
+                    skipped[item_id] = "已删除"
+                    continue
+                if row["status"] in ("fetching", "summarizing"):
+                    skipped[item_id] = "正在处理"
+                    continue
+                period = f"item:{item_id}"
+                sending = self.db.execute(
+                    "SELECT 1 FROM content_binding WHERE item_id=? AND notify_status='sending' "
+                    "UNION ALL SELECT 1 FROM content_report WHERE kind='share' AND period=? AND status='sending' LIMIT 1",
+                    (item_id, period),
+                ).fetchone()
+                if sending:
+                    skipped[item_id] = "正在投递"
+                    continue
+                if item_version(row) != version:
+                    skipped[item_id] = "自勾选后已更新"
+                    continue
+                self.db.execute("DELETE FROM content_chunk WHERE item_id=?", (item_id,))
+                self.db.execute("DELETE FROM content_binding WHERE item_id=?", (item_id,))
+                self.db.execute("DELETE FROM content_report WHERE kind='share' AND period=?", (period,))
+                self.db.execute("DELETE FROM content_item WHERE id=?", (item_id,))
+        return len(selected) - len(skipped), skipped
 
     def retry(self, item_id: int) -> bool:
         now = time.time()
@@ -196,6 +243,7 @@ class ContentStore:
     def claim_item(self) -> dict[str, Any] | None:
         now = time.time()
         with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT * FROM content_item WHERE next_retry_at<=? AND attempts<3 AND "
                 "(status IN ('queued','fetched','failed','rate_limited')) "
@@ -214,11 +262,11 @@ class ContentStore:
 
     def save_fetched(self, item_id: int, *, platform: str, title: str, author: str,
                      text: str, content_kind: str, content_hash: str,
-                     chunks: list[Any], expected_generation: int) -> None:
+                     chunks: list[Any], expected_generation: int) -> dict[str, Any]:
         now = time.time()
         with self._lock, self.db:
             cur = self.db.execute(
-                "UPDATE content_item SET platform=?,title=?,author=?,status='fetched',text=?,"
+                "UPDATE content_item SET platform=?,title=?,author=?,status='summarizing',text=?,"
                 "content_kind=?,content_hash=?,fetched_at=?,updated_at=?,last_error='' "
                 "WHERE id=? AND generation=?",
                 (platform, title, author, text, content_kind, content_hash, now, now,
@@ -235,6 +283,7 @@ class ContentStore:
                     for c in chunks
                 ],
             )
+            return dict(self.db.execute("SELECT * FROM content_item WHERE id=?", (item_id,)).fetchone())
 
     def mark_blocked(self, item_id: int, status: str, error: str, expected_generation: int) -> None:
         """需要本人操作或动态浏览器时不消耗失败次数，也不被 worker 自动认领。"""
@@ -380,6 +429,7 @@ class ContentStore:
     def claim_notification(self) -> dict[str, Any] | None:
         now = time.time()
         with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT i.*,b.conv binding_conv,b.notify_attempts,b.requested_at binding_ts,b.request_text,b.request_generation "
                 "FROM content_binding b JOIN content_item i ON i.id=b.item_id "
@@ -444,20 +494,37 @@ class ContentStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def mark_auto_notes(self, item_id: int) -> None:
+    def save_auto_notes(self, item: dict[str, Any], note: str, share: str) -> bool:
+        item_id = int(item["id"])
+        now = time.time()
         with self._lock, self.db:
-            self.db.execute(
-                "UPDATE content_binding SET notes_saved=1 WHERE item_id=? AND conv='self' AND origin='auto'",
-                (item_id,),
+            claimed = self.db.execute(
+                "UPDATE content_binding SET notes_saved=1,last_reported_at=? WHERE item_id=? "
+                "AND conv='self' AND origin='auto' AND notes_saved=0 AND EXISTS "
+                "(SELECT 1 FROM content_item WHERE id=? AND status='ready' AND generation=? AND updated_at=?)",
+                (now, item_id, item_id, item["generation"], item["updated_at"]),
             )
+            if not claimed.rowcount:
+                return False
+            self.db.execute(
+                "INSERT INTO memory(ts,kind,text,weight,scope,conv) VALUES(?,'content',?,1.15,'self','self')",
+                (now, note[:2000]),
+            )
+            diary = f"{time.strftime('%m-%d %H:%M', time.localtime(now))} [阅读] {note}"
+            self.db.execute("INSERT INTO diary(ts,text) VALUES(?,?)", (now, diary[:4000]))
+            self._insert_share(item_id, share)
+            return True
+
+    def _insert_share(self, item_id: int, text: str) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO content_report(kind,period,conv,item_ids_json,text,created_at) "
+            "SELECT 'share',?,'self',?,?,? FROM content_item WHERE id=?",
+            (f"item:{item_id}", json.dumps([item_id]), text, time.time(), item_id),
+        )
 
     def create_share_report(self, item_id: int, text: str) -> None:
         with self._lock, self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO content_report(kind,period,conv,item_ids_json,text,created_at) "
-                "VALUES('share',?,'self',?,?,?)",
-                (f"item:{item_id}", json.dumps([item_id]), text, time.time()),
-            )
+            self._insert_share(item_id, text)
             self.db.execute(
                 "UPDATE content_binding SET last_reported_at=? WHERE item_id=? AND conv='self' AND origin='auto'",
                 (time.time(), item_id),
@@ -548,6 +615,7 @@ class ContentStore:
 
     def claim_report(self, report_id: int) -> dict[str, Any] | None:
         with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT * FROM content_report WHERE id=? AND status='pending'", (report_id,)
             ).fetchone()

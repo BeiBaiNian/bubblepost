@@ -13,10 +13,12 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import Future
+from functools import wraps
 from typing import Any, Callable
 
 from .config import Config
-from .napcat_client import NapCatAPIError, NapCatClient, NapCatError, safe_napcat_message
+from .napcat_client import MANUAL_LOGIN_HINTS, NapCatAPIError, NapCatClient, NapCatError, login_intervention, safe_napcat_message
 
 
 _PHASE_LABELS = {
@@ -24,7 +26,8 @@ _PHASE_LABELS = {
     "not_configured": "通道未配置",
     "starting": "正在连接 NapCat",
     "generating_qrcode": "正在生成二维码",
-    "waiting_qrcode": "等待扫码",
+    "waiting_qrcode": "等待扫描登录二维码",
+    "awaiting_login": "未登录",
     "qrcode_scanned": "已扫码，等待手机 QQ 确认",
     "initializing": "登录确认成功，正在初始化",
     "ready": "QQ 已登录，等待上线",
@@ -33,8 +36,12 @@ _PHASE_LABELS = {
     "reconnecting": "正在重连",
     "quick_login": "正在快速登录",
     "restarting": "正在重启 NapCat",
-    "cancelled": "已取消本次扫码",
+    "cancelled": "已取消本次登录",
     "error": "通道异常",
+    "qrcode_expired": "登录二维码已过期",
+    "verification_required": "等待本人完成安全验证",
+    "login_limited": "QQ 登录受限",
+    "quick_uncertain": "正在核对快速登录结果",
 }
 
 
@@ -51,6 +58,34 @@ def mask_uin(value: Any) -> str:
 
 def _account_id(uin: str) -> str:
     return "account-" + hashlib.sha256(uin.encode("ascii", "ignore")).hexdigest()[:16]
+
+
+def _login_operation(method):
+    """旧扫码/快速登录与 NI-7 使用同一操作互斥边界。"""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        owner = threading.get_ident()
+        with self._lock:
+            if kwargs.get("automatic"):
+                expected = kwargs.setdefault("expected_generation", self._generation)
+                if self._manual_step or expected != self._generation:
+                    return self.status()
+            if self.password.busy() or self._legacy_busy not in (None, owner):
+                if kwargs.get("automatic"):
+                    return self.status()
+                raise QQOperationError("已有登录操作，请等待或取消后再试", status=409, code="login_busy")
+            previous = self._legacy_busy
+            self._legacy_busy = owner
+        try:
+            return method(self, *args, **kwargs)
+        except QQOperationError as exc:
+            if kwargs.get("automatic") and exc.code == "stale_recovery":
+                return self.status()
+            raise
+        finally:
+            with self._lock:
+                self._legacy_busy = previous
+    return run
 
 
 class QQOperationError(RuntimeError):
@@ -101,6 +136,8 @@ class QQChannel:
         self._suppress_qrcode = False
         self._last_error = ""
         self._last_action = ""
+        self._action_started_at = 0.0
+        self._manual_step = ""
         self._updated_at = 0.0
         self._last_poll_at = float("-inf")
         self._last_accounts_at = float("-inf")
@@ -115,7 +152,11 @@ class QQChannel:
         self._pending_quick_uin = ""
         self._quick_login_not_before = 0.0
         self._last_auto_qrcode_at = float("-inf")
-        self._stop = threading.Event()
+        # close() 可先于 run() 调用，也可来自其他线程。
+        self._closed: Future[None] = Future()
+        self._legacy_busy = None
+        from .qq_password import QQPasswordLogin
+        self.password = QQPasswordLogin(self)
 
     def _probe_onebot(self) -> dict[str, Any]:
         body = json.dumps({}).encode("utf-8")
@@ -157,16 +198,29 @@ class QQChannel:
             return True  # 无法核实进程时宁可不拉起，避免重复实例。
         return result.returncode == 0 and executable.lower() in (result.stdout or "").lower()
 
-    def _next_generation(self, action: str, phase: str) -> int:
+    def _next_generation(self, action: str, phase: str, *, expected: int | None = None) -> int:
         with self._lock:
+            if expected is not None and (self._generation != expected or self._manual_step):
+                raise QQOperationError("登录状态已更新", status=409, code="stale_recovery")
             self._generation += 1
             self._phase = phase
             self._last_action = action
+            self._action_started_at = self._clock()
+            self._pending_quick_uin = ""
+            self._manual_step = "manual" if action in ("start_qrcode", "refresh_qrcode", "auto_qrcode", "quick_login",
+                                                       "password_login", "saved_login", "cancel") else ""
             self._last_error = ""
             self._qrcode = ""
             self._suppress_qrcode = False
             self._updated_at = time.time()
             return self._generation
+
+    def _hold_for_verification(self, reason: str) -> None:
+        with self._lock:
+            self._manual_step = self._phase = reason
+            self._last_error = MANUAL_LOGIN_HINTS[reason]
+            self._qrcode = ""
+            self._pending_quick_uin = ""
 
     def _is_current(self, generation: int) -> bool:
         with self._lock:
@@ -214,7 +268,10 @@ class QQChannel:
             self._is_offline = status.get("isOffline") is True
             self._core_ready = status.get("coreReady") is True
             self._qr_accepted = status.get("qrLoginAccepted") is True
+            issue = login_intervention(status.get("loginError"))
             login_error = safe_napcat_message(status.get("loginError"), "") if status.get("loginError") else ""
+            if self.cfg.qq_password_enabled and login_error:
+                login_error = "NapCat 报告登录异常，请查看本次登录进度或使用扫码入口"
             self._last_error = login_error
             qrcode = str(status.get("qrcodeurl") or "").strip()
             if self._is_login:
@@ -223,6 +280,17 @@ class QQChannel:
                 self._suppress_qrcode = False
                 self._offline_since = None
                 self._pending_quick_uin = ""
+                self._manual_step = ""
+            elif self._phase == "cancelled" and self._suppress_qrcode:
+                self._qrcode = ""
+            elif self._napcat_phase in ("qrcode_scanned", "initializing", "ready") and not self._is_offline:
+                self._phase = self._napcat_phase
+                self._qrcode = ""
+                self._offline_since = None
+                self._pending_quick_uin = ""
+                self._manual_step = "manual" if self._phase == "qrcode_scanned" else ""
+            elif issue or self._manual_step in MANUAL_LOGIN_HINTS:
+                self._hold_for_verification(issue or self._manual_step)
             elif self._napcat_phase == "reconnecting":
                 self._phase = "reconnecting"
                 self._qrcode = ""
@@ -233,18 +301,15 @@ class QQChannel:
                 self._qrcode = ""
                 if self._offline_since is None:
                     self._offline_since = self._clock()
-            elif self._napcat_phase in ("qrcode_scanned", "initializing", "ready"):
-                self._phase = self._napcat_phase
-                self._qrcode = ""
-                self._offline_since = None
             elif self._napcat_phase == "generating_qrcode":
                 self._phase = "generating_qrcode"
                 self._qrcode = ""
-            elif self._phase not in ("quick_login", "restarting", "cancelled"):
+            elif (self._phase == "quick_login" and not login_error and
+                  self._clock() - self._action_started_at < self.cfg.napcat_reconnect_grace_seconds):
+                self._qrcode = ""
+            elif self._phase != "restarting" or self._napcat_phase == "waiting_qrcode":
                 self._phase = "waiting_qrcode"
                 self._qrcode = "" if self._suppress_qrcode else qrcode
-            if self._phase == "cancelled":
-                self._qrcode = ""
             if onebot is not None:
                 self._onebot = onebot
             elif not self._is_login:
@@ -307,7 +372,7 @@ class QQChannel:
         accounts = None
         auto_uin = None
         onebot = None
-        if online and (force_accounts or now - self._last_info_at >= 60):
+        if online and (self.password.busy() or force_accounts or now - self._last_info_at >= 60):
             try:
                 info = client.login_info()
                 self._last_info_at = now
@@ -338,11 +403,23 @@ class QQChannel:
                 self._last_poll_at = self._clock()
         if applied and allow_recovery:
             self._maybe_recover(generation, napcat_status)
+        if applied:
+            self.password.observe(napcat_status, info)
         return self.status()
 
     def status(self, *, include_qrcode: bool = True) -> dict[str, Any]:
         with self._lock:
             phase = self._phase
+            password = self.password.status()
+            task = password["task"]
+            if phase == "waiting_qrcode" and not self._qrcode:
+                phase = "awaiting_login"
+            label = _PHASE_LABELS.get(phase, "状态未知")
+            if (task and task["generation"] == self._generation and task["stage"] not in ("complete", "cancelled")
+                    and (phase in ("starting", "generating_qrcode", "awaiting_login", "offline")
+                         or (phase == "verification_required" and task.get("challenge_id")))):
+                phase = {"failed": "password_failed", "expired": "password_expired"}.get(task["stage"], "password_login")
+                label = task["label"]
             account = {
                 "uin": mask_uin(self._account.get("uin")),
                 "nickname": self._account.get("nickname", ""),
@@ -354,7 +431,7 @@ class QQChannel:
                 "configured": self.configured,
                 "process": self._process,
                 "phase": phase,
-                "status_label": _PHASE_LABELS.get(phase, "状态未知"),
+                "status_label": label,
                 "login_phase": self._napcat_phase,
                 "is_login": self._is_login,
                 "is_offline": self._is_offline,
@@ -369,7 +446,7 @@ class QQChannel:
                 ],
                 "auto_login": {"configured": bool(self._auto_uin), "uin": mask_uin(self._auto_uin)},
                 "request_generation": self._generation,
-                "can_refresh": phase not in ("reconnecting", "restarting", "online"),
+                "can_refresh": not password["busy"] and phase not in ("reconnecting", "restarting", "online", "qrcode_scanned", "initializing", "ready"),
                 "can_cancel": bool(self._qrcode) and not self._suppress_qrcode,
                 "message": self._last_error,
                 "last_action": self._last_action,
@@ -378,6 +455,7 @@ class QQChannel:
                     "pending_quick_login": bool(self._pending_quick_uin),
                 },
                 "updated_at": self._updated_at,
+                "password_login": password,
             }
             if include_qrcode and self._qrcode and not self._suppress_qrcode and phase == "waiting_qrcode":
                 result["qrcode"] = self._qrcode
@@ -404,12 +482,16 @@ class QQChannel:
                     return item["uin"]
         raise QQOperationError("请选择有效的历史账号，或输入 5–12 位 QQ 号", status=400, code="invalid_uin")
 
-    def start_qrcode(self, *, refresh: bool = False, automatic: bool = False) -> dict[str, Any]:
+    @_login_operation
+    def start_qrcode(self, *, refresh: bool = False, automatic: bool = False, expected_generation: int | None = None) -> dict[str, Any]:
         client = self._require_client()
         with self._lock:
             if self._napcat_phase == "reconnecting" or self._phase in ("reconnecting", "restarting"):
                 raise QQOperationError("NapCat 正在重连，请勿重复刷新二维码", status=409, code="reconnecting")
-        generation = self._next_generation("auto_qrcode" if automatic else ("refresh_qrcode" if refresh else "start_qrcode"), "generating_qrcode")
+            if self._phase in ("qrcode_scanned", "initializing", "ready", "online"):
+                raise QQOperationError("QQ 已收到登录请求，请在手机 QQ 确认并等待状态更新", status=409, code="login_in_progress")
+            generation = self._next_generation("auto_qrcode" if automatic else ("refresh_qrcode" if refresh else "start_qrcode"),
+                                               "generating_qrcode", expected=expected_generation)
         try:
             if refresh:
                 result = client.refresh_qrcode()
@@ -457,36 +539,47 @@ class QQChannel:
 
     def cancel(self) -> dict[str, Any]:
         self._require_client()
-        self._next_generation("cancel", "cancelled")
         with self._lock:
+            self.password.cancel()
+            self._next_generation("cancel", "cancelled")
             self._suppress_qrcode = True
             self._pending_quick_uin = ""
             self._updated_at = time.time()
         return self.status()
 
-    def quick_login(self, account: str, *, remember: bool = True, automatic: bool = False) -> dict[str, Any]:
+    @_login_operation
+    def quick_login(self, account: str, *, remember: bool = True, automatic: bool = False, expected_generation: int | None = None) -> dict[str, Any]:
         client = self._require_client()
         uin = self._resolve_uin(account)
-        generation = self._next_generation("auto_quick_login" if automatic else "quick_login", "quick_login")
+        with self._lock:
+            if self._phase in ("reconnecting", "restarting", "qrcode_scanned", "initializing", "ready", "online"):
+                raise QQOperationError("QQ 正在恢复或已接受登录，请等待状态更新", status=409, code="login_in_progress")
+            generation = self._next_generation("auto_quick_login" if automatic else "quick_login", "quick_login", expected=expected_generation)
         try:
             if remember:
                 client.set_auto_login_account(uin)
             client.quick_login(uin)
         except NapCatError as exc:
             with self._lock:
-                if generation == self._generation:
-                    self._last_error = safe_napcat_message(exc)
-                    self._phase = "error"
-                if automatic:
-                    self._pending_quick_uin = ""
+                if generation != self._generation:
+                    return self.status()
+                issue = login_intervention(exc)
+                if not issue and not isinstance(exc, NapCatAPIError):
+                    issue = "quick_uncertain"
+                if issue:
+                    self._hold_for_verification(issue)
+                    return self.status()
+                self._last_error = safe_napcat_message(exc)
+                self._phase = "error"
             if automatic:
-                return self.start_qrcode(refresh=True, automatic=True)
+                return self.start_qrcode(refresh=True, automatic=True, expected_generation=generation)
             raise QQOperationError(str(exc)) from None
         with self._lock:
             if generation == self._generation:
                 self._pending_quick_uin = ""
                 if remember:
                     self._auto_uin = uin
+                self._manual_step = "manual"
                 self._updated_at = time.time()
         return self.status()
 
@@ -503,7 +596,8 @@ class QQChannel:
             self._updated_at = time.time()
         return self.status()
 
-    def restart(self, *, automatic: bool = False) -> dict[str, Any]:
+    @_login_operation
+    def restart(self, *, automatic: bool = False, expected_generation: int | None = None) -> dict[str, Any]:
         client = self._require_client()
         if not self._recovery_lock.acquire(blocking=False):
             if automatic:
@@ -523,8 +617,8 @@ class QQChannel:
                         return self.status()
                     raise QQOperationError("距离上次重启过近，请稍后再试", status=429, code="restart_cooldown")
                 # 先记录尝试，防止上游重启导致连接中断时被其他线程立即重复触发。
+                generation = self._next_generation("auto_restart" if automatic else "restart", "restarting", expected=expected_generation)
                 recent.append(self._clock())
-            generation = self._next_generation("auto_restart" if automatic else "restart", "restarting")
             try:
                 client.restart()
             except NapCatError as exc:
@@ -545,16 +639,20 @@ class QQChannel:
             self._recovery_lock.release()
 
     def _maybe_recover(self, generation: int, napcat_status: dict[str, Any]) -> None:
+        if self.password.busy():
+            return
         if not self._is_current(generation) or napcat_status.get("isLogin") is True:
             return
         with self._lock:
+            if self._manual_step:
+                return
             pending = self._pending_quick_uin
             due = self._clock() >= self._quick_login_not_before
             offline_since = self._offline_since
             phase = self._phase
         if pending:
-            if due and phase not in ("reconnecting", "restarting"):
-                self.quick_login(pending, remember=True, automatic=True)
+            if due and phase in ("waiting_qrcode", "offline"):
+                self.quick_login(pending, remember=False, automatic=True, expected_generation=generation)
             return
         if phase not in ("offline", "reconnecting") or offline_since is None:
             return
@@ -565,9 +663,9 @@ class QQChannel:
             if self._clock() - self._last_auto_qrcode_at < 300:
                 return
             self._last_auto_qrcode_at = self._clock()
-            self.start_qrcode(refresh=True, automatic=True)
+            self.start_qrcode(refresh=True, automatic=True, expected_generation=generation)
             return
-        self.restart(automatic=True)
+        self.restart(automatic=True, expected_generation=generation)
 
     def _try_start_process(self) -> None:
         starter = self.process_starter
@@ -607,7 +705,8 @@ class QQChannel:
 
     async def run(self) -> None:
         """后台看门狗；单次失败不会终止 BubblePost 主进程。"""
-        while not self._stop.is_set():
+        closed = asyncio.wrap_future(self._closed)
+        while not self._closed.done():
             try:
                 await asyncio.to_thread(self.poll)
             except (NapCatError, QQOperationError):
@@ -615,10 +714,11 @@ class QQChannel:
             except Exception:
                 # 看门狗不能因未预期异常退出；详细响应不记录，避免泄露票据。
                 pass
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.cfg.napcat_watchdog_seconds)
-            except asyncio.TimeoutError:
-                pass
+            # 超时后继续轮询，保留同一个关闭信号供下一轮异步等待。
+            await asyncio.wait((closed,), timeout=self.cfg.napcat_watchdog_seconds)
 
     def close(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self.password.cancel()
+            if not self._closed.done():
+                self._closed.set_result(None)

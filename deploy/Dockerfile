@@ -6,6 +6,8 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai
 
 WORKDIR /app
+COPY requirements-qq.txt ./
+RUN pip install --no-cache-dir -r requirements-qq.txt
 COPY bubblepost_pet/ ./bubblepost_pet/
 RUN groupadd --gid 10001 bubblepost \
     && useradd --uid 10001 --gid bubblepost --no-create-home bubblepost \

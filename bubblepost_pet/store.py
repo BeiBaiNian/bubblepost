@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS qq_login_credential (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    state    TEXT NOT NULL,
+    envelope BLOB
+);
 CREATE TABLE IF NOT EXISTS memory (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     ts     REAL NOT NULL,
@@ -37,6 +42,17 @@ CREATE TABLE IF NOT EXISTS diary (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     ts    REAL NOT NULL,
     text  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_compression_draft (
+    id          TEXT PRIMARY KEY,
+    status      TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    expires_at  REAL NOT NULL,
+    context     TEXT NOT NULL,
+    groups_json TEXT NOT NULL,
+    error       TEXT NOT NULL DEFAULT '',
+    removed     INTEGER NOT NULL DEFAULT 0,
+    inserted    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS collect (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +192,7 @@ CREATE TABLE IF NOT EXISTS content_auth_session (
 CREATE INDEX IF NOT EXISTS idx_content_auth_session_account ON content_auth_session(account_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_content_auth_session_status ON content_auth_session(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_content_item_status ON content_item(status, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_content_item_created ON content_item(created_at, id);
 CREATE INDEX IF NOT EXISTS idx_content_chunk_item ON content_chunk(item_id, seq);
 CREATE INDEX IF NOT EXISTS idx_content_binding_conv ON content_binding(conv, is_current, last_referenced_at);
 CREATE INDEX IF NOT EXISTS idx_content_binding_notify ON content_binding(notify_status, next_notify_at);

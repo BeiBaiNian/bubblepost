@@ -216,6 +216,11 @@ class Config:
     napcat_max_restarts_per_hour: int = 3
     napcat_start_command: str = ""
     napcat_working_dir: str = ""
+    qq_password_enabled: bool = True
+    qq_password_contract: str = ""  # 现场核验后设为 napcat-ni7-v1
+    qq_password_image: str = ""     # 现场核验的镜像 digest，非自动版本探测
+    admin_public_origin: str = ""
+    admin_trusted_proxies: str = ""  # 精确 IP 列表；不默认信任转发头
     group_enabled: bool = True
     group_require_at: bool = True
     group_proactive_chance: float = 0.4
@@ -331,6 +336,11 @@ class Config:
             napcat_max_restarts_per_hour=max(0, _int("NAPCAT_MAX_RESTARTS_PER_HOUR", 3)),
             napcat_start_command=os.environ.get("NAPCAT_START_COMMAND", "").strip(),
             napcat_working_dir=os.environ.get("NAPCAT_WORKING_DIR", "").strip(),
+            qq_password_enabled=_bool("QQ_PASSWORD_ENABLED", True),
+            qq_password_contract=os.environ.get("QQ_PASSWORD_CONTRACT", "").strip(),
+            qq_password_image=os.environ.get("QQ_PASSWORD_IMAGE", "").strip(),
+            admin_public_origin=os.environ.get("ADMIN_PUBLIC_ORIGIN", "").strip().rstrip("/"),
+            admin_trusted_proxies=os.environ.get("ADMIN_TRUSTED_PROXIES", "").strip(),
             group_enabled=_bool("GROUP_ENABLED", True),
             group_require_at=_bool("GROUP_REQUIRE_AT", True),
             group_proactive_chance=min(1.0, max(0.0, _float("GROUP_PROACTIVE_CHANCE", 0.4))),

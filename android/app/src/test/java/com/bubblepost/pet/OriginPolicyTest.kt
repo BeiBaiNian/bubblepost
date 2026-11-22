@@ -8,6 +8,29 @@ class OriginPolicyTest {
     private val config = ConnectionConfig("https", "panel.example", 443, "secret")
 
     @Test
+    fun `only scoped same origin QQ verification leaves the WebView`() {
+        val entry = "a".repeat(43)
+        assertTrue(OriginPolicy.isQQVerificationRequest(config, "https://panel.example/qq/verify?entry=$entry"))
+        listOf(
+            "https://other.example/qq/verify?entry=$entry",
+            "https://panel.example/qq/verify?entry=$entry&token=secret",
+            "https://panel.example/qq/verify?entry=$entry&entry=$entry",
+            "https://panel.example/qq/verify?token=secret",
+            "https://panel.example/qq/verify?entry=short",
+            "https://panel.example/qq/verify/submit?entry=$entry",
+            "https://panel.example/qq/%76erify?entry=$entry",
+            "https://panel.example/qq/verify?entry=$entry#x",
+            "http://panel.example/qq/verify?entry=$entry",
+        ).forEach { assertFalse(OriginPolicy.isQQVerificationRequest(config, it)) }
+        val http = ConnectionConfig("http", "192.0.2.12", 5800, "secret")
+        assertTrue(OriginPolicy.isQQVerificationRequest(http, "http://192.0.2.12:5800/qq/verify?entry=$entry"))
+        assertFalse(OriginPolicy.isQQVerificationRequest(http, "http://192.0.2.12/qq/verify?entry=$entry"))
+        assertFalse(OriginPolicy.isQQVerificationRequest(http, "http://192.0.2.12:5800/qq/verify?entry=$entry&token=secret"))
+        assertFalse(OriginPolicy.isQQVerificationRequest(http, "https://192.0.2.12:5800/qq/verify?entry=$entry"))
+        assertFalse(OriginPolicy.isSameOrigin(config, "https://captcha.gtimg.com/TCaptcha.js"))
+    }
+
+    @Test
     fun `allows only exact scheme host and effective port`() {
         assertTrue(OriginPolicy.isSameOrigin(config, "https://panel.example/quota?token=secret"))
         assertTrue(OriginPolicy.isSameOrigin(config, "https://PANEL.EXAMPLE:443/assets/admin.css?v=1"))

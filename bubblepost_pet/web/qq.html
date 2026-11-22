@@ -1,11 +1,11 @@
-<div id="qq-channel" data-status-url="/qq/status?{q}" data-diagnostics-url="/qq/diagnostics?{q}" data-action-url="/qq/action?{q}">
+<div id="qq-channel" data-csrf="{csrf}" data-status-url="/qq/status?{q}" data-diagnostics-url="/qq/diagnostics?{q}" data-action-url="/qq/action?{q}">
   <div class="card">
     <div class="card-title">QQ 通道 <span class="chip chip-violet" id="qq-status-chip">读取中</span></div>
     <p class="muted">NapCat 与 QQNT 由 BubblePost 托管。扫码、快速登录和掉线恢复都在这里完成，无需打开 NapCat WebUI。</p>
     <div class="qq-runtime-grid">
       <div><span class="muted">NapCat</span><b id="qq-process">未知</b></div>
       <div><span class="muted">OneBot 消息链路</span><b id="qq-onebot">未检查</b></div>
-      <div><span class="muted">自动登录</span><b id="qq-auto">未配置</b></div>
+      <div><span class="muted">NapCat 历史会话恢复</span><b id="qq-auto">未配置</b></div>
     </div>
     <p id="qq-account" class="qq-account" hidden></p>
     <p id="qq-message" class="flash qq-message" hidden></p>
@@ -17,8 +17,44 @@
     </div>
   </div>
 
-  <div class="card qq-login-card" id="qq-login-card" hidden>
-    <div class="card-title">手机 QQ 扫码</div>
+  <div class="card" id="qq-password-card">
+    <div class="card-title">账号密码登录</div>
+    <p id="qq-password-saved" class="muted">正在读取凭据保存状态…</p>
+    <p id="qq-password-reason" class="muted"></p>
+    <p id="qq-password-transport" class="muted"></p>
+    <p id="qq-password-progress" role="status" aria-live="polite"></p>
+    <div class="qq-actions">
+      <button type="button" class="btn" id="qq-saved-login" disabled>使用已保存凭据登录</button>
+      <button type="button" class="btn btn-outline" id="qq-update-password">更新密码</button>
+      <button type="button" class="btn-danger-ghost" id="qq-forget-password" disabled>清除已保存凭据</button>
+      <button type="button" class="btn btn-outline" id="qq-password-cancel" hidden>取消本次登录</button>
+      <button type="button" class="btn" id="qq-verification" hidden>继续人工验证</button>
+      <a class="btn" id="qq-verification-link" target="_blank" rel="noopener noreferrer" hidden>新窗口被拦截，点此打开验证页</a>
+    </div>
+    <dialog id="qq-verification-dialog" aria-labelledby="qq-verification-title" aria-describedby="qq-verification-help">
+      <h2 class="card-title" id="qq-verification-title">QQ 登录需要验证</h2>
+      <p id="qq-verification-help"></p>
+      <p id="qq-verification-error" role="alert" hidden></p>
+      <div class="qq-actions">
+        <button type="button" id="qq-verification-open" autofocus>去验证</button>
+        <button type="button" id="qq-verification-scan" hidden>改用扫码登录</button>
+        <button type="button" class="btn-outline" id="qq-verification-later">稍后处理</button>
+      </div>
+    </dialog>
+    <div id="qq-password-form">
+      <fieldset id="qq-password-fields" {password_disabled}>
+        <div class="field"><label for="qq-password-uin">QQ 号</label><input id="qq-password-uin" type="text" inputmode="numeric" maxlength="12" autocomplete="off" placeholder="输入 QQ 号"></div>
+        <div class="field"><label for="qq-password">QQ 密码</label><input id="qq-password" type="password" maxlength="256" autocomplete="new-password" value=""></div>
+        <label class="qq-remember"><input id="qq-password-save" type="checkbox" checked> 登录成功后保存凭据</label>
+        <p class="muted">验证成功后，登录凭据将加密保存在当前服务器的数据库。下次可直接使用已保存凭据登录，无需重新输入；网页和 App 共享保存结果，密码不会回填。已有账号在线时，请先由本人退出后再验证新密码。</p>
+        <button type="button" class="btn" id="qq-password-submit">登录</button>
+      </fieldset>
+    </div>
+    <p class="muted">清除凭据不会退出 QQ，也不会删除 NapCat 的历史会话票据。</p>
+  </div>
+
+  <div class="card qq-login-card" id="qq-login-card" role="region" aria-labelledby="qq-login-title" tabindex="-1" hidden>
+    <div class="card-title" id="qq-login-title">手机 QQ 扫码登录</div>
     <div class="qq-login-layout">
       <div class="qq-code-wrap"><canvas id="qq-canvas" width="325" height="325" aria-label="QQ 登录二维码"></canvas></div>
       <div class="qq-login-help">
@@ -38,7 +74,7 @@
     <div class="card-title">历史会话快速登录</div>
     <div class="field"><label for="qq-history">可快速登录的账号</label><select id="qq-history"><option value="">读取中…</option></select></div>
     <div class="field"><label for="qq-uin">或输入 QQ 号</label><input id="qq-uin" type="text" inputmode="numeric" pattern="[0-9]{{5,12}}" maxlength="12" autocomplete="off" placeholder="仅在历史列表不可用时输入"></div>
-    <label class="qq-remember"><input type="checkbox" id="qq-remember" checked> 设为 NapCat 自动登录账号，重启后优先免扫码恢复</label>
+    <label class="qq-remember"><input type="checkbox" id="qq-remember" checked> 设为 NapCat 历史会话恢复账号（不保存密码）</label>
     <div class="qq-actions">
       <button type="button" class="btn" id="qq-quick">快速登录</button>
       <button type="button" class="btn btn-outline" id="qq-disable-auto">关闭自动登录</button>

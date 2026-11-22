@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import os
+import signal
 import shutil
 import sys
 import tempfile
@@ -30,6 +32,20 @@ def _fix_console() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:
             pass
+
+
+def _enable_stack_dump_signal() -> bool:
+    """在 Linux 容器中按 SIGUSR1 输出 Python 线程栈，不包含局部变量。"""
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
+        return False
+    try:
+        faulthandler.register(sig, file=sys.stderr, all_threads=True, chain=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[bubblepost-pet] 线程栈信号不可用（{type(exc).__name__}）", flush=True)
+        return False
+    print("[bubblepost-pet] Python 线程栈诊断已启用（SIGUSR1）", flush=True)
+    return True
 
 
 def _make(cfg: Config, db: str | None = None) -> tuple[Store, Brain, Pet, list[str]]:
@@ -344,12 +360,19 @@ async def selftest() -> int:
     req = _url.Request(f"http://127.0.0.1:{port}/content/item/retry?token=t123",
                        data=f"id={content_item['id']}".encode(), method="POST")
     with _url.urlopen(req, timeout=5) as resp:
-        resp.read()
+        retry_page = resp.read().decode("utf-8")
     check("面板重试内容任务", content_item["id"] > 0)
-    req = _url.Request(f"http://127.0.0.1:{port}/content/item/delete?token=t123",
-                       data=f"id={content_item['id']}".encode(), method="POST")
-    with _url.urlopen(req, timeout=5) as resp:
-        resp.read()
+    import re
+    selection = re.search(rf'name="selected" value="({content_item["id"]}:[0-9a-f]{{64}})"', retry_page)
+    if selection:
+        selected = ("selected=" + selection[1]).encode()
+        req = _url.Request(f"http://127.0.0.1:{port}/content/item/delete-preview?token=t123", data=selected)
+        with _url.urlopen(req, timeout=5) as resp:
+            preview = resp.read().decode("utf-8")
+        check("面板删除前核对勾选项", "确认删除 1 条内容" in preview and pet.content.db.get(content_item["id"]) is not None)
+        req = _url.Request(f"http://127.0.0.1:{port}/content/item/delete?token=t123", data=selected)
+        with _url.urlopen(req, timeout=5) as resp:
+            resp.read()
     check("面板删除内容任务", pet.content.db.get(int(content_item["id"])) is None)
     pet.content.save_runtime({"auto_enabled": False})
     with _url.urlopen(f"http://127.0.0.1:{port}/memory?token=t123", timeout=5) as resp:
@@ -625,6 +648,8 @@ async def main_async(args: argparse.Namespace) -> int:
         quota_line = f"暂不可用（{type(e).__name__}）"
         print(f"[bubblepost-pet] 额度统计异常: {e}", flush=True)
     print(f"[bubblepost-pet] 额度：{quota_line}", flush=True)
+
+    _enable_stack_dump_signal()
 
     tasks = [
         asyncio.create_task(pet.loop_ticks()),

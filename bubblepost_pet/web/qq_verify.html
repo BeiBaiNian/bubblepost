@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>QQ 人工验证</title>
+<style>body{font:16px/1.7 system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 20px;color:#242237;background:#f6f5fa}button,a{padding:10px 18px;font:inherit}canvas{max-width:100%;background:white}p{overflow-wrap:anywhere}[hidden]{display:none!important}</style></head>
+<body><h1 id="verify-title">QQ 人工验证</h1><p id="verify-message" role="status">正在读取本次验证…</p><p>本页仅用于当前登录，最多五分钟有效。完成后请切回原来的 QQ 通道页面或 BubblePost App 查看登录结果。</p>
+<button id="verify-start" type="button" hidden>重新打开滑块验证</button>
+<button id="verify-retry" type="button" hidden>重新读取设备验证</button>
+<canvas id="verify-qr" width="325" height="325" hidden aria-label="新设备验证二维码"></canvas>
+<button id="verify-save" type="button" hidden>保存验证二维码</button>
+<p id="verify-device-help" hidden>使用本人手机 QQ 扫描并确认；同机可保存图片后在 QQ「扫一扫 → 相册」选择。只扫描而未确认不会继续登录。</p>
+<script src="/qq/verify/qr.js"></script><script src="/qq/verify/client.js"></script></body></html>

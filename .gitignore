@@ -1,4 +1,4 @@
-# Local secrets and personal runtime data: database, QQ targets, family/persona, custom stickers, backups
+﻿# Local secrets and personal runtime data: database, QQ targets, family/persona, custom stickers, backups
 .env
 .env.*
 !.env.example
@@ -32,6 +32,8 @@ Thumbs.db
 /启动管理面板.bat
 /admin_launcher.ps1
 
+/tools/diag_server_db.sh
+
 # Private keys and local certificate bundles
 *.pem
 *.key
@@ -56,3 +58,8 @@ Thumbs.db
 .pyright/
 .coverage
 htmlcov/
+
+# Project Markdown is local except for these two public documents.
+*.[mM][dD]
+!/README.md
+!/docs/family.example.md

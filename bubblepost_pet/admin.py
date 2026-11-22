@@ -18,22 +18,31 @@ import html
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
 from . import PROJECT_NAME, PROJECT_NAME_EN
 from .config import Config
 from .content import chunk_text
+from .content_admin import ContentFilters, selected_versions
+from .content_store import CONTENT_PAGE_SIZE, item_version
 from .content_auth import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES, AuthError
 from .content_service import normalize_source
+from .memory_compression import CompressionError, MemoryCompression
+from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
+from .memory_filter import KIND_NAMES, memory_kind_label, memory_where, read_memory_filters
 from .store import Store
+from .qq_security import origin as qq_origin, request_origin, secure_request, password_request_allowed
 
 PAGE_SIZE = 30
 
@@ -200,24 +209,27 @@ def _conv_label(conv: str, family: dict[str, str]) -> str:
     return {"self": "自己的生活", "journal": "日记", "legacy": "老数据"}.get(conv, conv)
 
 
-def _conv_type(conv: str) -> str:
-    if conv.startswith("private:"):
-        return "private"
-    if conv.startswith("group:"):
-        return "group"
-    if conv == "self":
-        return "self"
-    if conv == "journal":
-        return "journal"
-    return "other"
+def _memory_page(params: dict[str, list[str]]) -> int:
+    try:
+        return max(1, int(params.get("page", ["1"])[0]))
+    except ValueError:
+        return 1
 
 
-def _build_pager(page: int, total_pages: int, base_qs: str, token_qs: str) -> str:
+def _kind_datalist(kinds: list[str]) -> str:
+    options = "".join(
+        f"<option value='{_esc(kind)}'>{_esc(memory_kind_label(kind))}</option>"
+        for kind in sorted(set(kinds) | KIND_NAMES.keys())
+    )
+    return f"<datalist id='memory-kinds'>{options}</datalist>"
+
+
+def _build_pager(page: int, total_pages: int, filters: dict[str, str], token: str) -> str:
     if total_pages <= 1:
         return ""
     parts: list[str] = []
     def _url(p: int) -> str:
-        return f"/memory?{base_qs}&page={p}&{token_qs}"
+        return "/memory?" + _esc(urllib.parse.urlencode(dict(filters, page=p, token=token)))
     if page > 1:
         parts.append(f"<a href='{_url(page - 1)}'>上一页</a>")
     start = max(1, page - 3)
@@ -249,6 +261,16 @@ class AdminServer:
             from .qq_channel import QQChannel
             qq_channel = QQChannel(cfg)
         self.qq_channel = qq_channel
+        self.qq_csrf = secrets.token_urlsafe(32)
+        self.panel_csrf = secrets.token_urlsafe(32)
+        self.compression_panel = None
+        if store is not None:
+            self.compression = MemoryCompression(store, getattr(pet, "brain", None),
+                                                 getattr(pet, "quota_guard_tripped", None))
+            self.compression_panel = CompressionPanel(
+                self.compression, store, cfg.admin_token, self.panel_csrf,
+                lambda conv: _conv_label(conv, cfg.family),
+            )
 
     def start(self) -> None:
         if not self.cfg.admin_enabled:
@@ -268,11 +290,21 @@ class AdminServer:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Pragma", "no-cache")
-                self.send_header("Referrer-Policy", "no-referrer")
+                # 原生表单在 no-referrer 下发送 Origin: null。记忆页仅传 origin，
+                # 保留同源 POST 的校验能力，同时避免将查询串中的管理 token 用作 Referer。
+                path = urllib.parse.urlsplit(self.path).path
+                self.send_header("Referrer-Policy", "strict-origin" if path == "/memory" or
+                                 path.startswith("/memory/compress") else "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                if urllib.parse.urlsplit(self.path).path.startswith("/qq/verify"):
+                    self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self' https://captcha.gtimg.com https://ssl.captcha.qq.com https://t.captcha.qq.com https://turing.captcha.qcloud.com; frame-src https://t.captcha.qq.com https://ssl.captcha.qq.com https://turing.captcha.qcloud.com; connect-src 'self' https://t.captcha.qq.com https://ssl.captcha.qq.com https://turing.captcha.qcloud.com; img-src 'self' data: https://captcha.gtimg.com https://t.captcha.qq.com https://ssl.captcha.qq.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
                 self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True  # 浏览器切换验证页时可能已取消状态查询。
 
             def _send(self, body: str, status: int = 200, ctype: str = "text/html; charset=utf-8") -> None:
                 self._send_bytes(body.encode("utf-8"), status, ctype)
@@ -281,16 +313,59 @@ class AdminServer:
                 self._send(json.dumps(payload, ensure_ascii=False), status,
                            "application/json; charset=utf-8")
 
+            def _reject_unread_post(self, body: str | dict[str, Any]) -> None:
+                if isinstance(body, dict):
+                    self._send_json(body, 403)
+                else:
+                    self._send(body, 403)
+                # Windows 关闭带有未读表单的套接字可能丢掉已经发出的 403。
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    remaining = min(int(self.headers.get("Content-Length", "0")), 16384)
+                    deadline = time.monotonic() + 0.25
+                    while remaining > 0:
+                        timeout = deadline - time.monotonic()
+                        if timeout <= 0:
+                            break
+                        self.connection.settimeout(timeout)
+                        received = len(self.rfile.read1(remaining))
+                        if not received:
+                            break
+                        remaining -= received
+                except (OSError, ValueError):
+                    pass
+
             def _auth(self, params: dict[str, list[str]]) -> bool:
                 token = (params.get("token") or [""])[0]
-                return bool(token) and token == outer.cfg.admin_token
+                return bool(token) and secrets.compare_digest(token.encode("utf-8"), outer.cfg.admin_token.encode("utf-8"))
+
+            def _qq_secure(self):
+                return secure_request(outer.cfg, self.headers, self.client_address[0], self.connection)
+
+            def _qq_allowed(self):
+                return password_request_allowed(outer.cfg, self.headers, self.client_address[0], self.connection)
+
+            def _same_origin(self):
+                supplied = qq_origin(self.headers.get("Origin", ""))
+                actual = request_origin(outer.cfg, self.headers, self.client_address[0], self.connection)
+                return bool(self._qq_allowed() and supplied and supplied == actual and self.headers.get("Sec-Fetch-Site") != "cross-site")
+
+            def _qq_payload(self, payload):
+                login = payload.get("password_login")
+                if login is not None:
+                    login["secure_transport"] = self._qq_secure()
+                    login["connection_allowed"] = self._qq_allowed()
+                    if not login["connection_allowed"]:
+                        login.update(available=False, reason="当前访问地址与配置的面板公开来源不一致")
+                return payload
 
             def _page(self, title: str, body: str) -> str:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 active = {
                     "编辑记忆": "记忆", "记忆详情": "记忆", "站点授权": "内容",
                     "内容详情": "内容", "编辑内容": "内容", "汇报详情": "内容", "编辑汇报": "内容",
-                    "QQ 通道": "设置", "重启": "",
+                    "压缩记忆": "记忆", "重启": "",
                 }.get(title, title)
                 icons = {
                     "概览": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>",
@@ -303,19 +378,23 @@ class AdminServer:
                     "设置": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15 1.7 1.7 0 0 0 3.08 14H3v-4h.08A1.7 1.7 0 0 0 4.6 8.96a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3.08V3h4v.08A1.7 1.7 0 0 0 15.04 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.15.6.66 1 1.28 1H21v4h-.08A1.7 1.7 0 0 0 19.4 15z'/></svg>",
                 }
                 icons["内容"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 19.5A2.5 2.5 0 0 1 6.5 17H20'/><path d='M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z'/></svg>"
+                icons["QQ 通道"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linejoin='round'><path d='M20 12a8 8 0 0 1-8 8H4l1.5-4A8 8 0 1 1 20 12z'/><path d='M8 10h8M8 14h5'/></svg>"
                 items = [
                     ("概览", "/", ""), ("额度", "/quota", "nav-secondary"),
                     ("记忆", "/memory", ""), ("指令", "/commands", "nav-secondary"),
                     ("表情包", "/stickers", ""), ("人格", "/persona", "nav-secondary"),
                     ("调参", "/tuning", "nav-secondary"), ("内容", "/content", "nav-secondary"),
-                    ("设置", "/settings", "nav-settings"),
+                    ("QQ 通道", "/qq", "nav-secondary"), ("设置", "/settings", "nav-settings"),
                 ]
 
                 def nav_class(label, extra):
                     classes = [extra] if extra else []
                     if label == active or (label == "设置" and active in {"额度", "指令", "人格", "调参", "内容"}):
                         classes.append("active")
-                    return f" class='{' '.join(classes)}'" if classes else ""
+                    attrs = f" class='{' '.join(classes)}'" if classes else ""
+                    if label == active:
+                        attrs += " aria-current='page'"
+                    return attrs
 
                 nav = "".join(
                     f"<a href='{path}?{q}'{nav_class(label, extra)}>{icons[label]}<span>{label}</span></a>"
@@ -323,6 +402,7 @@ class AdminServer:
                 )
                 return _PAGE.format(
                     title=_esc(title), q=q, nav=nav, body=body,
+                    qq_current=" aria-current='page'" if active == "QQ 通道" else "",
                     project_name=_esc(PROJECT_NAME), project_name_en=_esc(PROJECT_NAME_EN),
                     css_version=_ASSET_VERSIONS["/assets/admin.css"],
                     js_version=_ASSET_VERSIONS["/assets/admin.js"],
@@ -331,6 +411,9 @@ class AdminServer:
             def do_GET(self):
                 u = urllib.parse.urlparse(self.path)
                 params = urllib.parse.parse_qs(u.query)
+                if u.path in ("/qq/verify", "/qq/verify/state", "/qq/verify/client.js", "/qq/verify/qr.js"):
+                    self._qq_verify_get(u.path, params)
+                    return
                 if not self._auth(params):
                     self._send("403：链接里要带 ?token=", status=403)
                     return
@@ -354,6 +437,8 @@ class AdminServer:
                     self._memory_detail(params)
                 elif u.path == "/memory/edit":
                     self._memory_edit_form(params)
+                elif u.path == "/memory/compress":
+                    self._compression("view", params, {})
                 elif u.path == "/settings":
                     self._settings()
                 elif u.path == "/qq":
@@ -363,7 +448,7 @@ class AdminServer:
                 elif u.path == "/qq/diagnostics":
                     self._qq_diagnostics()
                 elif u.path == "/content":
-                    self._content_get((params.get("flash") or [""])[0])
+                    self._content_get((params.get("flash") or [""])[0], params)
                 elif u.path == "/content/item/view":
                     self._content_item_view(params)
                 elif u.path == "/content/item/edit":
@@ -394,10 +479,47 @@ class AdminServer:
             def do_POST(self):
                 u = urllib.parse.urlparse(self.path)
                 params = urllib.parse.parse_qs(u.query)
-                if not self._auth(params):
-                    self._send("403", status=403)
+                if u.path == "/qq/verify/submit":
+                    self._qq_verify_post()
                     return
-                length = int(self.headers.get("Content-Length", 0) or 0)
+                if not self._auth(params):
+                    self._reject_unread_post("403")
+                    return
+                if u.path.startswith("/memory/compress/"):
+                    if not self._same_origin():
+                        self._reject_unread_post("请求来源校验失败")
+                        return
+                    try:
+                        size = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < size <= 128 * 1024:
+                            raise ValueError
+                        form = urllib.parse.parse_qs(self.rfile.read(size).decode("utf-8"), keep_blank_values=True)
+                    except ValueError:
+                        self._send("表单无效", 400)
+                        return
+                    csrf = form.get("csrf", [""])[0].encode("utf-8")
+                    if not secrets.compare_digest(csrf, outer.panel_csrf.encode("ascii")):
+                        self._send("表单校验失败，请刷新页面。", 403)
+                        return
+                    self._compression(u.path.removeprefix("/memory/compress/"), params, form)
+                    return
+                if u.path == "/qq/action":
+                    if not self._same_origin() or not secrets.compare_digest(self.headers.get("X-QQ-CSRF", "").encode("utf-8"), outer.qq_csrf.encode("ascii")):
+                        self._reject_unread_post({"ok": False, "error": "请求来源或 CSRF 校验失败", "code": "csrf"})
+                        return
+                    try:
+                        if not 0 < int(self.headers.get("Content-Length", "0")) <= 16384:
+                            raise ValueError()
+                    except ValueError:
+                        self._send_json({"ok": False, "error": "请求大小无效", "code": "invalid_body"}, 400)
+                        return
+                try:
+                    length = int(self.headers.get("Content-Length", 0) or 0)
+                    if length < 0 or (u.path in ("/content/item/delete-preview", "/content/item/delete") and length > 16384):
+                        raise ValueError
+                except ValueError:
+                    self._send("提交的表单大小无效", 400)
+                    return
                 form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
                 if u.path == "/persona":
                     self._persona_post(form)
@@ -432,11 +554,11 @@ class AdminServer:
                 elif u.path == "/content/source/delete":
                     self._content_source_delete(form)
                 elif u.path == "/content/item/retry":
-                    self._content_item_retry(form)
-                elif u.path == "/content/item/delete":
-                    self._content_item_delete(form)
+                    self._content_item_retry(form, params)
+                elif u.path in ("/content/item/delete-preview", "/content/item/delete"):
+                    self._content_item_delete(form, params, preview=u.path.endswith("-preview"))
                 elif u.path == "/content/item/save":
-                    self._content_item_save(form)
+                    self._content_item_save(form, params)
                 elif u.path == "/content/report/retry":
                     self._content_report_retry(form)
                 elif u.path == "/content/report/save":
@@ -455,6 +577,47 @@ class AdminServer:
                     self._content_auth_action(form)
                 else:
                     self._send("404", status=404)
+
+            def _compression(self, action, params, form):
+                panel = outer.compression_panel
+                if panel is None:
+                    self._send("记忆库未连接", 503)
+                    return
+                service = panel.service
+                location = panel.url("/memory", **read_memory_filters(params),
+                                     page=params.get("page", ["1"])[0])
+                try:
+                    if action == "prepare":
+                        draft_id = panel.prepare(params, form)
+                        location = panel.url("/memory/compress", draft=draft_id)
+                    else:
+                        draft_id = (form if self.command == "POST" else params).get("draft", [""])[0]
+                        draft = service.get(draft_id)
+                        location = panel.url("/memory/compress", draft=draft_id)
+                        if action == "view" and self.command == "GET":
+                            self._send(self._page("压缩记忆", panel.show(draft)))
+                            return
+                        if action == "generate":
+                            service.start(draft_id)
+                        elif action == "review":
+                            self._send(self._page("压缩记忆", panel.review(draft, form.get("groups", []))))
+                            return
+                        elif action == "confirm":
+                            location = panel.confirm(draft, form.get("groups", []))
+                        elif action == "cancel":
+                            service.cancel(draft_id)
+                            location = panel.list_url(draft, flash="已取消本次压缩。")
+                        else:
+                            self._send("404", 404)
+                            return
+                except CompressionError as exc:
+                    body = (f'<div class="card"><h2 class="card-title">压缩记忆</h2><p>{_esc(exc)}</p>'
+                            f'<a class="btn btn-outline" href="{_esc(location)}">返回</a></div>')
+                    self._send(self._page("压缩记忆", body), 409)
+                    return
+                self.send_response(303)
+                self.send_header("Location", location)
+                self.end_headers()
 
             def _home(self):
                 rows = []
@@ -628,6 +791,8 @@ class AdminServer:
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 body = _QQ.format(
                     q=q,
+                    csrf=_esc(outer.qq_csrf),
+                    password_disabled="disabled",  # 浏览器与状态接口均确认可用后才允许输入
                     qr_version=_ASSET_VERSIONS["/assets/qq_qr.js"],
                     qq_version=_ASSET_VERSIONS["/assets/qq.js"],
                 )
@@ -639,7 +804,7 @@ class AdminServer:
                         payload = outer.qq_channel.poll(allow_recovery=False)
                     else:
                         payload = outer.qq_channel.status()
-                    self._send_json(payload)
+                    self._send_json(self._qq_payload(payload))
                 except Exception as exc:
                     from .qq_channel import QQOperationError
                     if isinstance(exc, QQOperationError):
@@ -662,7 +827,26 @@ class AdminServer:
                 account = (form.get("account") or [""])[0].strip()
                 remember = (form.get("remember") or ["1"])[0] == "1"
                 try:
-                    if action == "start":
+                    if action in ("password_login", "saved_login", "verification_link") and not self._qq_allowed():
+                        raise QQOperationError("当前访问地址与配置的面板公开来源不一致", status=403, code="origin_mismatch")
+                    if action == "password_login":
+                        password = (form.pop("password", None) or [""])[0]
+                        try:
+                            payload = outer.qq_channel.password.start(uin=account, password=password,
+                                      save=(form.get("save") or ["1"])[0] == "1",
+                                      confirm_replace=(form.get("confirm_replace") or [""])[0] == "1")
+                        finally:
+                            password = ""
+                    elif action == "saved_login":
+                        payload = outer.qq_channel.password.start(saved=True)
+                    elif action == "forget_password":
+                        if (form.get("confirm") or [""])[0] != "1":
+                            raise QQOperationError("请确认清除保存的登录凭据", status=400, code="confirmation_required")
+                        payload = outer.qq_channel.password.forget()
+                    elif action == "verification_link":
+                        challenge_id = (form.get("challenge_id") or [None])[0]
+                        payload = {"ok": True, "url": outer.qq_channel.password.verification_link(challenge_id)}
+                    elif action == "start":
                         payload = outer.qq_channel.start_qrcode()
                     elif action == "refresh":
                         payload = outer.qq_channel.start_qrcode(refresh=True)
@@ -677,98 +861,136 @@ class AdminServer:
                     else:
                         self._send_json({"ok": False, "error": "不支持的 QQ 操作", "code": "invalid_action"}, 400)
                         return
-                    self._send_json(payload)
+                    self._send_json(self._qq_payload(payload))
                 except QQOperationError as exc:
                     self._send_json({"ok": False, "error": str(exc), "code": exc.code}, exc.status)
                 except Exception:
                     self._send_json({"ok": False, "error": "QQ 操作失败，请重新读取状态", "code": "operation_failed"}, 502)
 
+            def _qq_verify_cookie(self):
+                try:
+                    cookie = SimpleCookie(self.headers.get("Cookie", ""))
+                    name = "__Secure-bp_qq_verify" if self._qq_secure() else "bp_qq_verify"
+                    return cookie[name].value if name in cookie else ""
+                except Exception:
+                    return ""
+
+            def _qq_verify_get(self, path, params):
+                from .qq_channel import QQOperationError
+                try:
+                    if not self._qq_allowed() or "token" in params:
+                        raise QQOperationError("验证入口需要匹配面板来源和专用验证会话", status=403)
+                    if path == "/qq/verify" and "entry" in params:
+                        session = outer.qq_channel.password.redeem(params["entry"][0])
+                        self.send_response(303)
+                        self.send_header("Location", "/qq/verify")
+                        secure = self._qq_secure()
+                        name = "__Secure-bp_qq_verify" if secure else "bp_qq_verify"
+                        self.send_header("Set-Cookie", name + "=" + session + "; Path=/qq/verify; Max-Age=300; HttpOnly; SameSite=Strict" + ("; Secure" if secure else ""))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    state = outer.qq_channel.password.verification_state(self._qq_verify_cookie())
+                    if path == "/qq/verify/state":
+                        self._send_json(state)
+                    elif path == "/qq/verify/client.js":
+                        self._send_bytes((WEB_DIR / "qq_verify.js").read_bytes(), ctype="text/javascript; charset=utf-8")
+                    elif path == "/qq/verify/qr.js":
+                        self._send_bytes(_ASSETS["/assets/qq_qr.js"][1], ctype="text/javascript; charset=utf-8")
+                    else:
+                        self._send((WEB_DIR / "qq_verify.html").read_text(encoding="utf-8"))
+                except QQOperationError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, exc.status)
+                except Exception:
+                    self._send_json({"ok": False, "error": "验证入口不可用，请返回 QQ 页重新获取"}, 403)
+
+            def _qq_verify_post(self):
+                from .qq_channel import QQOperationError
+                try:
+                    if not self._same_origin():
+                        self._reject_unread_post({"ok": False, "error": "验证请求来源不可信"})
+                        return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 16384:
+                        raise QQOperationError("验证请求大小无效", status=400)
+                    form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+                    self._send_json(outer.qq_channel.password.verify(self._qq_verify_cookie(),
+                                    self.headers.get("X-QQ-Nonce", ""), form))
+                except QQOperationError as exc:
+                    self._send_json({"ok": False, "error": str(exc), "code": exc.code}, exc.status)
+                except Exception:
+                    self._send_json({"ok": False, "error": "验证处理失败，请返回 QQ 页查询状态"}, 400)
+
+            def _memory_qs(self, params, page=None):
+                filters = read_memory_filters(params)
+                return urllib.parse.urlencode(dict(filters, page=page or _memory_page(params),
+                                                   token=outer.cfg.admin_token))
+
+            def _memory_kinds(self):
+                with outer.store._lock:
+                    return [r["kind"] for r in outer.store.db.execute(
+                        "SELECT DISTINCT kind FROM memory ORDER BY kind")]
+
             def _memory(self, params):
                 fam = getattr(outer.cfg, "family", {}) or {}
-                conv = (params.get("conv") or [""])[0]
-                scope = (params.get("scope") or [""])[0]
-                conv_type = (params.get("type") or [""])[0]
-                search = (params.get("q") or [""])[0]
-                date_from = (params.get("from") or [""])[0]
-                date_to = (params.get("to") or [""])[0]
-                page = max(1, int((params.get("page") or ["1"])[0] or 1))
-
-                sql_count = "SELECT COUNT(*) c FROM memory"
-                sql = "SELECT id, ts, scope, conv, kind, weight, text FROM memory"
-                conds, args = [], []
-
-                if conv:
-                    conds.append("conv=?"); args.append(conv)
-                if scope:
-                    conds.append("scope=?"); args.append(scope)
-                if conv_type:
-                    if conv_type == "private":
-                        conds.append("conv LIKE 'private:%'")
-                    elif conv_type == "group":
-                        conds.append("conv LIKE 'group:%'")
-                    elif conv_type == "self":
-                        conds.append("conv='self'")
-                    elif conv_type == "journal":
-                        conds.append("conv='journal'")
-                if search:
-                    conds.append("text LIKE ?"); args.append(f"%{search}%")
-                if date_from:
-                    try:
-                        ts_from = time.mktime(time.strptime(date_from, "%Y-%m-%d"))
-                        conds.append("ts>=?"); args.append(ts_from)
-                    except ValueError:
-                        pass
-                if date_to:
-                    try:
-                        ts_to = time.mktime(time.strptime(date_to + " 23:59:59", "%Y-%m-%d %H:%M:%S"))
-                        conds.append("ts<=?"); args.append(ts_to)
-                    except ValueError:
-                        pass
-
-                if conds:
-                    where = " WHERE " + " AND ".join(conds)
-                    sql_count += where
-                    sql += where
-                total = outer.store.db.execute(sql_count, args).fetchone()["c"]
-                total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-                page = min(page, total_pages)
-                sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
-                args += [PAGE_SIZE, (page - 1) * PAGE_SIZE]
-                rows = outer.store.db.execute(sql, args).fetchall()
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                filters = read_memory_filters(params)
+                conv = filters.get("conv", "")
+                kind = filters.get("kind", "")
+                where, args = memory_where(filters)
+                with outer.store._lock:
+                    total = outer.store.db.execute("SELECT count(*) FROM memory" + where, args).fetchone()[0]
+                    total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                    page = min(_memory_page(params), total_pages)
+                    rows = outer.store.db.execute(
+                        "SELECT * FROM memory" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                        [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                    ).fetchall()
+                    scopes = outer.store.memory_scopes()
+                    kinds = self._memory_kinds()
+                q = _esc(self._memory_qs(params, page))
                 trs = []
                 for r in rows:
-                    detail_link = f"/memory/detail?id={r['id']}&{q}"
+                    detail_link = f"/memory/detail?id={r['id']}&amp;{q}"
                     trs.append(
                         f"<tr>"
                         f"<td class='mem-select'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}' aria-label='选择记忆 {r['id']}'></td>"
                         f"<td class='mem-time muted'>{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))}</td>"
                         f"<td class='mem-conv'>{_esc(_conv_label(r['conv'], fam))}</td>"
-                        f"<td class='mem-kind'><span class='chip chip-cyan'>{_esc(r['kind'])}</span></td>"
+                        f"<td class='mem-kind'><span class='chip chip-cyan'>{_esc(memory_kind_label(r['kind']))}</span></td>"
                         f"<td class='mem-text'>{_esc(r['text'][:100])}{'...' if len(r['text']) > 100 else ''}</td>"
                         f"<td class='col-action'><a href='{detail_link}' class='btn btn-outline btn-sm memory-detail-link'>查看详情</a></td></tr>"
                     )
-                title = _conv_label(conv, fam) if conv else ("域 " + scope if scope else "全部记忆")
-                filter_qs = urllib.parse.urlencode({k: v for k, v in [("conv", conv), ("scope", scope), ("type", conv_type), ("q", search), ("from", date_from), ("to", date_to)] if v})
-                base_qs = filter_qs
-                pager_html = _build_pager(page, total_pages, base_qs, q)
-
-                scopes = outer.store.memory_scopes()
-                conv_options = [("", "全部会话")] + [(r["conv"], _conv_label(r["conv"], fam)) for r in scopes]
+                pager_html = _build_pager(page, total_pages, filters, outer.cfg.admin_token)
+                conversations = list(dict.fromkeys(r["conv"] for r in scopes))
+                if conv and conv not in conversations:
+                    conversations.append(conv)
+                conv_options = [("", "全部会话")] + [(c, _conv_label(c, fam)) for c in conversations]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==conv else ''}>{_esc(l)}</option>" for v, l in conv_options)
-                type_options = [("", "全部类型"), ("self", "自己"), ("private", "私聊"), ("group", "群聊"), ("journal", "日记")]
-                type_opts = "".join(f"<option value='{v}' {'selected' if v==conv_type else ''}>{l}</option>" for v, l in type_options)
+                type_options = [("", "全部范围"), ("self", "自己"), ("private", "私聊"), ("group", "群聊"), ("journal", "日记")]
+                type_opts = "".join(f"<option value='{v}' {'selected' if v==filters.get('type', '') else ''}>{l}</option>" for v, l in type_options)
+                if kind and kind not in kinds:
+                    kinds.append(kind)  # 删除最后一条后仍能看到当前筛选条件
+                kind_opts = "<option value=''>全部记忆类型</option>" + "".join(
+                    f"<option value='{_esc(k)}' {'selected' if k==kind else ''}>{_esc(memory_kind_label(k))}</option>"
+                    for k in kinds
+                )
+                flash = (params.get("flash") or [""])[0]
+                flash_html = f"<div class='flash' role='status'>{_esc(flash)}</div>" if flash else ""
 
                 body = f"""
-<div class="card"><div class="card-title">记忆管理</div>
+{flash_html}<div class="card"><div class="card-title">记忆管理</div>
 <button type="button" class="btn-outline filter-toggle" aria-expanded="false" aria-controls="memory-filters" onclick="const f=document.getElementById('memory-filters');f.classList.toggle('show');this.setAttribute('aria-expanded',f.classList.contains('show'))">筛选与搜索</button>
 <form method="get" action="/memory" class="filter-bar" id="memory-filters">
 <input type="hidden" name="token" value="{_esc(outer.cfg.admin_token)}">
-<div class="field"><label>会话</label><select name="conv">{conv_opts}</select></div>
-<div class="field"><label>类型</label><select name="type">{type_opts}</select></div>
-<div class="field"><label>开始日期</label><input type="date" name="from" value="{_esc(date_from)}"></div>
-<div class="field"><label>结束日期</label><input type="date" name="to" value="{_esc(date_to)}"></div>
-<div class="field"><label>搜索内容</label><input type="text" name="q" value="{_esc(search)}" placeholder="关键词..."></div>
+<input type="hidden" name="scope" value="{_esc(filters.get('scope', ''))}">
+<div class="field"><label for="conv-type">会话范围</label><select id="conv-type" name="type">{type_opts}</select></div>
+<div class="field"><label for="filter-conv">会话</label><select id="filter-conv" name="conv">{conv_opts}</select></div>
+<div class="field"><label for="filter-kind">记忆类型</label><select id="filter-kind" name="kind">{kind_opts}</select></div>
+<div class="field"><label for="mem-from">开始日期</label><input id="mem-from" type="date" name="from" value="{_esc(filters.get('from', ''))}"></div>
+<div class="field"><label for="mem-to">结束日期</label><input id="mem-to" type="date" name="to" value="{_esc(filters.get('to', ''))}"></div>
+<div class="field"><label for="mem-search">搜索内容</label><input id="mem-search" type="text" name="q" value="{_esc(filters.get('q', ''))}" placeholder="关键词..."></div>
 <div class="field"><label>&nbsp;</label><button type="submit" class="filter-btn">搜索</button></div>
 </form>
 <div class="toolbar">
@@ -777,17 +999,12 @@ class AdminServer:
 <span class="spacer"></span>
 <button class="btn btn-sm" onclick="openModal('addModal')">添加记忆</button>
 </div>
-<form method="post" action="/memory/batch-delete?{q}" id="batchForm" onsubmit="return confirm('确认删除选中的记忆？')">
-<input type="hidden" name="conv" value="{urllib.parse.quote(conv)}">
-<input type="hidden" name="scope" value="{urllib.parse.quote(scope)}">
-<input type="hidden" name="page" value="{page}">
-<input type="hidden" name="type" value="{urllib.parse.quote(conv_type)}">
-<input type="hidden" name="q" value="{urllib.parse.quote(search)}">
-<input type="hidden" name="from" value="{_esc(date_from)}">
-<input type="hidden" name="to" value="{_esc(date_to)}">
-<table class="memory-table"><thead><tr><th class="mem-select"><input type="checkbox" onclick="toggleAll(this)" title="全选" aria-label="全选记忆"></th><th>时间</th><th>会话</th><th>类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
+<form method="post" action="/memory/batch-delete?{q}" id="batchForm">
+<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
+<table class="memory-table"><thead><tr><th class="mem-select"><input type="checkbox" onclick="toggleAll(this)" title="全选" aria-label="全选记忆"></th><th>时间</th><th>会话</th><th>记忆类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
 <div class="toolbar" style="margin-top:14px;margin-bottom:0">
-<button class="btn-danger btn-sm" type="submit">删除选中</button>
+<button class="btn btn-sm" type="submit" formaction="/memory/compress/prepare?{q}">压缩记忆</button>
+<button class="btn-danger btn-sm" type="submit" onclick="return confirm('确认删除选中的记忆？')">删除选中</button>
 <span class="spacer"></span>
 {pager_html}
 </div>
@@ -798,7 +1015,7 @@ class AdminServer:
 <h3>添加记忆</h3>
 <form method="post" action="/memory/add?{q}">
 <div class="field"><label>会话</label><select name="conv">{conv_opts}</select></div>
-<div class="field"><label>类型 (kind)</label><input type="text" name="kind" value="episodic" placeholder="episodic/semantic/feed/rest..."></div>
+<div class="field"><label for="add-kind">记忆类型（可自定义）</label><input id="add-kind" type="text" list="memory-kinds" name="kind" value="{_esc(kind or 'episodic')}">{_kind_datalist(kinds)}</div>
 <div class="field"><label>权重</label><input type="number" name="weight" value="1.0" step="0.1" min="0" max="10"></div>
 <div class="field"><label>内容</label><textarea name="text" rows="4" placeholder="记忆内容..." required></textarea></div>
 <div class="actions"><button type="button" class="btn-outline" onclick="closeModal('addModal')">取消</button><button type="submit">添加</button></div>
@@ -807,22 +1024,23 @@ class AdminServer:
 
             def _memory_detail(self, params):
                 mid = int((params.get("id") or ["0"])[0] or 0)
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+                q = _esc(self._memory_qs(params))
+                with outer.store._lock:
+                    row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
                 if not row:
                     body = f"<div class='card'><div class='card-title'>记忆详情</div><p class='muted'>记忆不存在或已删除。</p><p><a href='/memory?{q}' class='btn btn-outline'>返回记忆列表</a></p></div>"
                     self._send(self._page("记忆详情", body))
                     return
                 fam = getattr(outer.cfg, "family", {}) or {}
                 when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
-                edit_link = f"/memory/edit?id={mid}&{q}"
+                edit_link = f"/memory/edit?id={mid}&amp;{q}"
                 body = f"""
 <div class="card">
   <div class="card-title">记忆详情 #{mid}</div>
   <div class="memory-meta">
     <div><span class="memory-meta-label muted">日期</span><b>{when}</b></div>
     <div><span class="memory-meta-label muted">会话</span><b>{_esc(_conv_label(row['conv'], fam))}</b></div>
-    <div><span class="memory-meta-label muted">类型</span><b>{_esc(row['kind'])}</b></div>
+    <div><span class="memory-meta-label muted">记忆类型</span><b>{_esc(memory_kind_label(row['kind']))}</b></div>
     <div><span class="memory-meta-label muted">权重</span><b>{float(row['weight']):g}</b></div>
   </div>
   <pre class="memory-detail-text">{_esc(row['text'])}</pre>
@@ -835,8 +1053,9 @@ class AdminServer:
 
             def _memory_edit_form(self, params):
                 mid = int((params.get("id") or ["0"])[0] or 0)
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+                q = _esc(self._memory_qs(params))
+                with outer.store._lock:
+                    row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
                 if not row:
                     self._send(self._page("编辑", f"<div class='card'><p class='muted'>记忆不存在</p><p><a href='/memory?{q}' class='btn btn-outline'>返回</a></p></div>"))
                     return
@@ -849,7 +1068,7 @@ class AdminServer:
 <form method="post" action="/memory/update?{q}">
 <input type="hidden" name="id" value="{mid}">
 <div class="field" style="margin-bottom:14px"><label style="display:block;font-size:13px;color:var(--muted);margin-bottom:4px">会话</label><select name="conv" style="width:100%;height:40px">{conv_opts}</select></div>
-<div class="field" style="margin-bottom:14px"><label style="display:block;font-size:13px;color:var(--muted);margin-bottom:4px">类型 (kind)</label><input type="text" name="kind" value="{_esc(row['kind'])}" style="width:100%;height:40px"></div>
+<div class="field" style="margin-bottom:14px"><label for="edit-kind">记忆类型 · {_esc(memory_kind_label(row['kind']))}</label><input id="edit-kind" type="text" name="kind" list="memory-kinds" value="{_esc(row['kind'])}" style="width:100%;height:40px">{_kind_datalist(self._memory_kinds())}</div>
 <div class="field" style="margin-bottom:14px"><label style="display:block;font-size:13px;color:var(--muted);margin-bottom:4px">权重</label><input type="number" name="weight" value="{row['weight']}" step="0.1" min="0" max="10" style="width:100%;height:40px"></div>
 <div class="field" style="margin-bottom:14px"><label style="display:block;font-size:13px;color:var(--muted);margin-bottom:4px">内容</label><textarea name="text" rows="6" style="width:100%">{_esc(row['text'])}</textarea></div>
 <div style="display:flex;gap:10px"><button type="submit">保存</button><a href="/memory?{q}" class="btn btn-outline">取消</a></div>
@@ -863,10 +1082,7 @@ class AdminServer:
                 text = (form.get("text") or [""])[0].strip()
                 if text:
                     outer.store.add_memory(kind, text, weight, conv)
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                self.send_response(303)
-                self.send_header("Location", f"/memory?{q}")
-                self.end_headers()
+                self._memory_redirect(params)
 
             def _memory_update(self, form, params):
                 mid = int((form.get("id") or ["0"])[0] or 0)
@@ -876,25 +1092,15 @@ class AdminServer:
                 text = (form.get("text") or [""])[0].strip()
                 if mid > 0 and text:
                     scope = conv if conv in ("self", "journal", "legacy") else ("private" if conv.startswith("private:") else "group" if conv.startswith("group:") else "other")
-                    outer.store.db.execute(
-                        "UPDATE memory SET conv=?, scope=?, kind=?, weight=?, text=? WHERE id=?",
-                        (conv, scope, kind, weight, text[:2000], mid)
-                    )
-                    outer.store.db.commit()
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                self.send_response(303)
-                self.send_header("Location", f"/memory?{q}")
-                self.end_headers()
+                    with outer.store._lock, outer.store.db:
+                        outer.store.db.execute(
+                            "UPDATE memory SET conv=?, scope=?, kind=?, weight=?, text=? WHERE id=?",
+                            (conv, scope, kind, weight, text[:2000], mid)
+                        )
+                self._memory_redirect(params)
 
             def _memory_batch_delete(self, form, params):
                 ids = form.get("ids") or []
-                conv = (form.get("conv") or [""])[0]
-                scope = (form.get("scope") or [""])[0]
-                page = (form.get("page") or ["1"])[0]
-                conv_type = (form.get("type") or [""])[0]
-                search = (form.get("q") or [""])[0]
-                date_from = (form.get("from") or [""])[0]
-                date_to = (form.get("to") or [""])[0]
                 for raw_id in ids:
                     try:
                         mid = int(raw_id)
@@ -902,10 +1108,11 @@ class AdminServer:
                             outer.store.delete_memory(mid)
                     except (TypeError, ValueError):
                         continue
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
-                filter_qs = urllib.parse.urlencode({k: v for k, v in [("conv", conv), ("scope", scope), ("type", conv_type), ("q", search), ("from", date_from), ("to", date_to), ("page", page)] if v})
+                self._memory_redirect(params)
+
+            def _memory_redirect(self, params):
                 self.send_response(303)
-                self.send_header("Location", f"/memory?{filter_qs}&{q}")
+                self.send_header("Location", "/memory?" + self._memory_qs(params))
                 self.end_headers()
 
             def _commands(self):
@@ -1198,7 +1405,7 @@ class AdminServer:
                 self._send(self._page("人格", f"<div class='card'><div class='card-title'>操作成功</div><p>{_esc(msg)}</p><p style='margin-top:14px'><a href='/persona?{q}' class='btn btn-outline'>返回继续编辑</a></p></div>"))
 
             def _content_item_view(self, params):
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                q = _esc(ContentFilters.read(params).query(outer.cfg.admin_token))
                 try:
                     item_id = int((params.get("id") or ["0"])[0])
                 except ValueError:
@@ -1248,9 +1455,9 @@ class AdminServer:
 <div class="card"><div class="card-title">{_esc(str(item.get('title') or '（尚未取得标题）'))}</div>
 <p class="muted">任务 #{item_id} · {_esc(item.get('platform') or 'web')} · {_esc(kind_names.get(item.get('content_kind'), item.get('content_kind') or '尚未读取'))} · {_esc(status_names.get(status, status))}</p>
 <p class="content-break"><a href="{_esc(item.get('canonical_url'))}" target="_blank" rel="noreferrer">{_esc(item.get('canonical_url'))}</a></p>
-<div class="content-detail-toolbar"><div class="content-toolbar-group"><a class="btn btn-outline btn-sm" href="/content?{q}">← 返回内容管理</a></div>
+<div class="content-detail-toolbar"><div class="content-toolbar-group"><a class="btn btn-outline btn-sm" href="/content?{q}#content-records">← 返回内容管理</a></div>
 <div class="content-toolbar-group content-toolbar-main">{edit_link}{auth_link}
-<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除这条内容的原文、分块、会话绑定和单项分享记录？已生成的记忆、日记和已发送消息不会撤回。')"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-danger-ghost btn-sm">删除内容</button></form></div></div></div>
+<form method="post" action="/content/item/delete-preview?{q}"><input type="hidden" name="selected" value="{item_id}:{item_version(item)}"><button class="btn btn-danger-ghost btn-sm">删除内容</button></form></div></div></div>
 <div class="card"><div class="card-title">内容信息</div><div class="content-kv">
 <div><span>作者</span><b>{_esc(str(item.get('author') or '未知'))}</b></div>
 <div><span>保存文本</span><b>{len(text)} 字 / {len(chunks)} 个分块</b></div>
@@ -1267,7 +1474,7 @@ class AdminServer:
                 self._send(self._page("内容详情", body))
 
             def _content_item_edit(self, params, flash: str = ""):
-                q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
+                q = _esc(ContentFilters.read(params).query(outer.cfg.admin_token))
                 try:
                     item_id = int((params.get("id") or ["0"])[0])
                 except ValueError:
@@ -1379,11 +1586,20 @@ class AdminServer:
 <div class="content-form-actions"><button type="submit">保存文案</button><a class="btn btn-outline" href="/content/report/view?id={report_id}&{q}">取消</a></div></form></div>"""
                 self._send(self._page("编辑汇报", body))
 
-            def _content_get(self, flash: str = ""):
+            def _content_get(self, flash: str = "", params=None):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 service = outer.pet.content
                 runtime = service.runtime()
                 counts = service.db.counts()
+                filters = ContentFilters.read(params or {})
+                error = ""
+                rows, total = [], 0
+                try:
+                    start, end = filters.bounds()
+                    rows, total, filters.page = service.db.items_page(start, end, filters.status, filters.page)
+                except ValueError as exc:
+                    error = str(exc)
+                record_q = _esc(filters.query(outer.cfg.admin_token))
                 source_rows = []
                 kind_names = {"url": "精确链接", "prefix": "链接前缀", "domain": "网站域名"}
                 for source in service.sources():
@@ -1404,25 +1620,41 @@ class AdminServer:
                     "rate_limited": "访问限流退避", "browser_required": "需要动态浏览器",
                 }
                 kind_names = {"webpage": "网页正文", "subtitle": "平台字幕", "transcript": "音频转写", "metadata": "标题与简介"}
-                for item in service.db.list_items(80):
+                for item in rows:
                     title = str(item.get("title") or "（尚未取得标题）")
                     status = str(item.get("status") or "")
                     status_label = status_names.get(status, status)
                     kind_label = kind_names.get(item.get("content_kind"), str(item.get("content_kind") or "尚未读取"))
                     summary = str(item.get("summary") or item.get("last_error") or "等待处理")
                     item_id = int(item["id"])
-                    edit_link = f"<a class='btn btn-outline btn-sm' href='/content/item/edit?id={item_id}&{q}'>编辑</a>" if status == "ready" else ""
+                    selection = f"{item_id}:{item_version(item)}"
+                    edit_link = f"<a class='btn btn-outline btn-sm' href='/content/item/edit?id={item_id}&amp;{record_q}'>编辑</a>" if status == "ready" else ""
                     auth_provider = service.auth.provider_for_url(str(item.get("canonical_url") or "")) if status in ("auth_required", "manual_verification_required") else None
                     auth_link = f"<a class='btn btn-sm' href='/content/auth?{q}'>去授权</a>" if auth_provider else ""
                     status_class = "chip-green" if status == "ready" else ("chip-red" if status == "failed" else ("chip-cyan" if status == "browser_required" else "chip-violet"))
                     items.append(f"""<div class="content-item">
-<div class="content-item-head"><div><b>{_esc(title)}</b><p class="muted">{_esc(item.get('platform') or 'web')} · {_esc(kind_label)} · {time.strftime('%m-%d %H:%M', time.localtime(float(item.get('updated_at') or 0)))}</p></div>
+<div class="content-item-head"><div><label class="content-check"><input type="checkbox" form="content-selection" name="selected" value="{selection}"><b>{_esc(title)}</b></label>
+<p class="muted">{_esc(item.get('platform') or 'web')} · {_esc(kind_label)} · 收录 {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['created_at']))} · 更新 {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['updated_at']))}</p></div>
 <span class="chip {status_class}">{_esc(status_label)}</span></div>
 <p class="muted content-break"><a href="{_esc(item.get('canonical_url'))}" target="_blank" rel="noreferrer">{_esc(item.get('canonical_url'))}</a></p>
 <details class="content-detail"><summary>摘要 / 错误预览</summary><p>{_esc(summary)}</p></details>
-<div class="content-actions content-item-actions"><a class="btn btn-sm" href="/content/item/view?id={item_id}&{q}">查看</a>{edit_link}{auth_link}
-<form method="post" action="/content/item/retry?{q}"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-outline btn-sm">重新处理</button></form>
-<form method="post" action="/content/item/delete?{q}" onsubmit="return confirm('删除内容、分块、会话绑定和单项分享记录？已生成的记忆、日记和已发送消息不会撤回。')"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-danger-ghost btn-sm">删除</button></form></div></div>""")
+<div class="content-actions content-item-actions"><a class="btn btn-sm" href="/content/item/view?id={item_id}&amp;{record_q}">查看</a>{edit_link}{auth_link}
+<form method="post" action="/content/item/retry?{record_q}"><input type="hidden" name="id" value="{item_id}"><button class="btn btn-outline btn-sm">重新处理</button></form>
+<form method="post" action="/content/item/delete-preview?{record_q}"><input type="hidden" name="selected" value="{selection}"><button class="btn btn-danger-ghost btn-sm">删除</button></form></div></div>""")
+                if error:
+                    record_summary = f"<p role='alert'>{_esc(error)}</p>"
+                elif total:
+                    pages = (total + CONTENT_PAGE_SIZE - 1) // CONTENT_PAGE_SIZE
+                    record_summary = f"<p class='muted'>共 {total} 条 · 第 {filters.page} / {pages} 页</p>"
+                elif counts.get("total"):
+                    record_summary = "<p class='muted'>当前日期和状态下没有匹配记录。</p>"
+                else:
+                    record_summary = "<p class='muted'>还没有内容任务。可以在 QQ 里给它发一个公开链接。</p>"
+                pager = []
+                for target, label in ((filters.page - 1, "上一页"), (filters.page + 1, "下一页")):
+                    if 1 <= target <= (total + CONTENT_PAGE_SIZE - 1) // CONTENT_PAGE_SIZE:
+                        url = _esc(filters.query(outer.cfg.admin_token, page=target))
+                        pager.append(f"<a href='/content?{url}#content-records'>{label}</a>")
                 report_rows = []
                 report_status_names = {"pending": "等待投递", "sending": "投递中", "sent": "已发送", "failed": "明确失败", "unknown": "结果未知"}
                 report_kind_names = {"share": "单项分享", "daily": "每日汇报"}
@@ -1440,7 +1672,8 @@ class AdminServer:
                     report_rows.append(f"""<div class="content-item"><div class="content-item-head"><div><b>{_esc(kind_label)} · {_esc(report.get('period'))}</b><p class="muted">{_esc(report.get('last_error') or '已记录投递状态')}</p></div><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status_label)}</span></div><div class="content-actions content-item-actions">{''.join(actions)}</div></div>""")
                 flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
                 owner_warning = "" if outer.pet.owner_conv() else "<p class='chip chip-red'>尚未发现主人私聊目标：请先配置 OWNER_IDS 或让主人私聊它一句，否则只保存笔记，不发送汇报。</p>"
-                body = f"""{flash_html}
+                receipt = flash_html if params else ""
+                body = f"""{'' if receipt else flash_html}
 <div class="card"><div class="card-title">自主阅读设置</div>
 {owner_warning}
 <p class="muted">手动发链接不要求白名单；自主发现只访问这里允许的公网链接。域名前加英文句点（如 .example.com）才包含子域名。</p>
@@ -1460,8 +1693,19 @@ class AdminServer:
 <select name="kind"><option value="url">精确链接</option><option value="prefix">链接前缀</option><option value="domain">网站域名</option></select>
 <input type="text" name="value" required placeholder="https://example.com/article 或 example.com"><button type="submit">添加来源</button></form>
 {''.join(source_rows) if source_rows else '<p class="muted">还没有允许来源，自主访问不会抓取任何网站。</p>'}</div>
-<div class="card"><div class="card-title">内容记录</div>
-{''.join(items) if items else '<p class="muted">还没有内容任务。可以直接在 QQ 里给它发一个公开链接。</p>'}</div>
+<div class="card" id="content-records"><div class="card-title">内容记录</div>{receipt}
+<form method="get" id="content-filters" action="/content#content-records" class="filter-bar show">
+<input type="hidden" name="token" value="{_esc(outer.cfg.admin_token)}">
+<div class="field"><label for="content-from">收录开始日期</label><input type="date" id="content-from" name="from" value="{_esc(filters.start)}"></div>
+<div class="field"><label for="content-to">收录结束日期</label><input type="date" id="content-to" name="to" value="{_esc(filters.end)}"></div>
+<div class="field"><label for="content-status">处理状态</label><select id="content-status" name="status"><option value="">全部状态</option>
+<option value="ready" {'selected' if filters.status == 'ready' else ''}>宠物已读完</option></select></div>
+<button type="submit">筛选</button><a class="btn btn-outline" href="/content?{q}#content-records">重置</a></form>
+{record_summary}
+<form id="content-selection" method="post" action="/content/item/delete-preview?{record_q}" class="content-actions">
+<label class="content-check"><input id="content-select-all" type="checkbox" {'disabled' if not rows else ''}> 全选本页</label>
+<button type="submit" class="btn btn-danger-ghost btn-sm" {'disabled' if not rows else ''}>删除勾选内容</button></form>
+{''.join(items)}<div class="pager">{''.join(pager)}</div></div>
 <div class="card"><div class="card-title">汇报记录</div>
 <p class="muted">这里是投递副本，不是 Agent 的阅读资料。unknown 表示结果无法确认，系统不会自动重发；请先确认对方是否收到，再决定是否人工重试。</p>
 {''.join(report_rows) if report_rows else '<p class="muted">还没有自主分享或日报记录。</p>'}</div>"""
@@ -1652,23 +1896,47 @@ class AdminServer:
                 outer.pet.content.save_sources(sources)
                 self._content_get("已删除来源；已有内容笔记保留。")
 
-            def _content_item_retry(self, form):
+            def _content_item_retry(self, form, params):
                 try:
                     item_id = int((form.get("id") or ["0"])[0])
                 except ValueError:
                     item_id = 0
                 ok = outer.pet.content.db.retry(item_id) if item_id > 0 else False
-                self._content_get("已重新加入处理队列。" if ok else "内容不存在。")
+                self._content_get("已重新加入处理队列。" if ok else "内容不存在。", params)
 
-            def _content_item_delete(self, form):
+            def _content_item_delete(self, form, params, *, preview: bool):
+                filters = ContentFilters.read(params)
+                db = outer.pet.content.db
                 try:
-                    item_id = int((form.get("id") or ["0"])[0])
-                except ValueError:
-                    item_id = 0
-                ok = outer.pet.content.db.delete(item_id) if item_id > 0 else False
-                self._content_get("内容已删除。" if ok else "内容不存在。")
+                    start, end = filters.bounds()
+                    selected = selected_versions(form)
+                except ValueError as exc:
+                    self._content_get(str(exc), params)
+                    return
+                if preview:
+                    q = _esc(filters.query(outer.cfg.admin_token))
+                    entries, hidden = [], []
+                    for item_id, version in selected.items():
+                        row = db.get(item_id)
+                        title = (row["title"] or row["canonical_url"]) if row else "内容已删除"
+                        entries.append(f"<li>#{item_id} {_esc(title)}</li>")
+                        hidden.append(f"<input type='hidden' name='selected' value='{item_id}:{version}'>")
+                    body = f"""<div class="card"><div class="card-title">确认删除 {len(selected)} 条内容</div>
+<ul>{''.join(entries)}</ul><p>将移除每条内容的原文、分块、所有会话绑定和单项分享。记忆、日记、日报原稿和已发送的消息保留。</p>
+<form method="post" action="/content/item/delete?{q}" class="content-actions">{''.join(hidden)}
+<a class="btn btn-outline" href="/content?{q}#content-records">取消</a><button class="btn btn-danger-ghost">确认删除</button></form></div>"""
+                    self._send(self._page("内容", body))
+                    return
+                deleted, skipped = db.delete_selected(selected)
+                message = f"已删除 {deleted} 条，跳过 {len(skipped)} 条。"
+                if skipped:
+                    message += "、".join(f"#{key} {reason}" for key, reason in skipped.items())
+                _, _, page = db.items_page(start, end, filters.status, filters.page)
+                self.send_response(303)
+                self.send_header("Location", "/content?" + filters.query(outer.cfg.admin_token, page=page, flash=message) + "#content-records")
+                self.end_headers()
 
-            def _content_item_save(self, form):
+            def _content_item_save(self, form, params):
                 try:
                     item_id = int((form.get("id") or ["0"])[0])
                 except ValueError:
@@ -1676,7 +1944,7 @@ class AdminServer:
                 db = outer.pet.content.db
                 old = db.get(item_id) if item_id > 0 else None
                 if old is None:
-                    self._content_get("内容不存在或已删除，未保存修改。")
+                    self._content_get("内容不存在或已删除，未保存修改。", params)
                     return
                 try:
                     values = {}
@@ -1702,9 +1970,9 @@ class AdminServer:
                         topics=topics, text=text, chunks=chunks,
                     )
                 except ValueError as exc:
-                    self._content_item_edit({"id": [str(item_id)]}, f"保存失败：{exc}")
+                    self._content_item_edit({**params, "id": [str(item_id)]}, f"保存失败：{exc}")
                     return
-                self._content_item_view({"id": [str(item_id)], "flash": ["内容已保存，后续追问将使用修正后的正文。"]})
+                self._content_item_view({**params, "id": [str(item_id)], "flash": ["内容已保存，后续追问将使用修正后的正文。"]})
 
             def _content_report_save(self, form):
                 try:
@@ -1791,8 +2059,8 @@ class AdminServer:
 
             def _tuning_post(self, form, params):
                 if (form.get("__reset") or [""])[0]:
-                    outer.store.db.execute("DELETE FROM state WHERE key LIKE 'tune_%'")
-                    outer.store.db.commit()
+                    with outer.store._lock, outer.store.db:
+                        outer.store.db.execute("DELETE FROM state WHERE key LIKE 'tune_%'")
                     self._tuning_get("已恢复默认值。")
                     return
                 updates: dict[str, str] = {}

@@ -120,6 +120,14 @@ data class ConnectionConfig(
 
 /** 协议、规范化主机和有效端口必须全部一致，忽略路径与查询串。 */
 object OriginPolicy {
+    /** 只允许当前 HTTP/HTTPS 实例、精确验证路径和一个短期能力令牌；不能携带管理 token。 */
+    fun isQQVerificationRequest(config: ConnectionConfig, rawUrl: String): Boolean {
+        if (!isSameOrigin(config, rawUrl)) return false
+        val uri = try { URI(rawUrl) } catch (_: Exception) { return false }
+        return uri.rawPath == "/qq/verify" && uri.fragment == null &&
+            Regex("entry=[A-Za-z0-9_-]{43}").matches(uri.rawQuery.orEmpty())
+    }
+
     fun isSameOrigin(config: ConnectionConfig, rawUrl: String): Boolean {
         val uri = try {
             URI(rawUrl)

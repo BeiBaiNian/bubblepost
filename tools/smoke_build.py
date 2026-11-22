@@ -20,8 +20,12 @@ def main() -> int:
     (project / "docs").mkdir()
     (project / "deploy").mkdir()
     shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
-    for name in (".env.example", "README.md", "LICENSE", "requirements-auth.txt", "docker-compose.yml"):
+    for name in (
+        ".env.example", "README.md", "docs/family.example.md", "LICENSE",
+        "requirements-auth.txt", "requirements-qq.txt", "docker-compose.yml",
+    ):
         shutil.copy2(ROOT / name, project / name)
+    (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
     version_file = project / "bubblepost_pet" / "__init__.py"
     version_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")
     script = project / "tools" / "build_package.py"
@@ -44,6 +48,11 @@ def main() -> int:
     first = project / "dist" / "first.tar.gz"
     result = run(first)
     checks.append(("首次正式打包成功", result.returncode == 0, result.stderr[-200:]))
+    with tarfile.open(first, "r:gz") as archive:
+        markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
+    checks.append(("部署包只含公开 Markdown", markdown == {
+        "bubblepost-pet/README.md", "bubblepost-pet/docs/family.example.md",
+    }))
     checks.append(("首包使用0.1.0", packaged_version(first) == '__version__ = "0.1.0"'))
     checks.append(("成功后源码进入0.1.1", '0.1.1' in version_file.read_text(encoding="utf-8")))
 

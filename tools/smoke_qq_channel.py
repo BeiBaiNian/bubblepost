@@ -159,6 +159,61 @@ def main() -> int:
     channel2.poll()
     check("无会话自动建码限频", fake2.refresh_calls == 1)
 
+    # 重启后的真实上游通常先回到 waiting_qrcode，不能在本地一直显示 restarting。
+    recovered = FakeClient()
+    resumed = QQChannel(config(), client=recovered, onebot_probe=lambda: True, clock=lambda: now[0])
+    resumed.poll()
+    resumed.restart()
+    now[0] += 21
+    resumed.poll()
+    resumed.poll()
+    check("重启后回到扫码页只尝试一次历史会话", recovered.quick_calls == ["12345678"])
+
+    scanned = FakeClient()
+    manual = QQChannel(config(), client=scanned, onebot_probe=lambda: True, clock=lambda: now[0])
+    manual.poll()
+    manual.restart()
+    scanned.status["loginPhase"] = "qrcode_scanned"
+    now[0] += 22
+    confirming = manual.poll()
+    check("手机确认优先于排队的历史登录", confirming["phase"] == "qrcode_scanned" and not confirming["can_refresh"]
+          and not confirming["recovery"]["pending_quick_login"] and not scanned.quick_calls)
+    try:
+        manual.start_qrcode(refresh=True)
+        rejected = False
+    except QQOperationError as exc:
+        rejected = exc.code == "login_in_progress"
+    check("手机确认期间不刷新正在确认的二维码", rejected and not scanned.refresh_calls)
+
+    for error, phase in (("二维码已过期，请刷新", "qrcode_expired"), ("需要短信安全验证", "verification_required"),
+                         ("操作过于频繁", "login_limited")):
+        locked = FakeClient()
+        locked.status.update(isOffline=True, loginPhase="offline", loginError=error + " private-marker")
+        channel3 = QQChannel(config(), client=locked, clock=lambda: now[0])
+        state = channel3.poll()
+        locked.status["loginError"] = ""
+        now[0] += 600
+        waiting = channel3.poll()
+        check(phase + " 保留人工提示并暂停自动操作", state["phase"] == waiting["phase"] == phase
+              and "private-marker" not in json.dumps(state, ensure_ascii=False) and "qrcode" not in waiting
+              and not locked.restart_calls and not locked.quick_calls and not locked.refresh_calls)
+        locked.status.update(isOffline=False, loginPhase="waiting_qrcode")
+        check(phase + " 可由本人重新获取二维码", channel3.start_qrcode(refresh=True).get("qrcode") == QR)
+
+    from bubblepost_pet.napcat_client import NapCatUnavailable
+    def lost_response(_uin):
+        raise NapCatUnavailable("请求超时")
+    uncertain = FakeClient()
+    uncertain.quick_login = lost_response
+    stalled = QQChannel(config(), client=uncertain, clock=lambda: now[0])
+    stalled.poll()
+    stalled.restart()
+    now[0] += 21
+    for _ in range(3):
+        result = stalled.poll()
+    check("快速登录响应丢失后只查询状态", result["phase"] == "quick_uncertain" and uncertain.refresh_calls == 0
+          and uncertain.restart_calls == 1)
+
     starts = []
     dead = QQChannel(config(), client=FakeClient(), process_probe=lambda: False,
                      process_starter=lambda: starts.append(1), clock=lambda: now[0])

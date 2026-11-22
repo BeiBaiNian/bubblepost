@@ -4,6 +4,8 @@
 
 仓库与部署目录使用 `bubblepost-pet`，Python 包使用 `bubblepost_pet`。面板项目名为「泡泡来信」，宠物昵称通过 `PET_NAME` 单独设置。
 
+> **部署或迁移前先核对数据源。** 当前 Compose 使用 `./data:/app/data`；已有数据不会自动迁入新命名卷。面板显示空库时，先核对运行实例、挂载源、工作目录和实际数据库，不能上传本地 `data/` 覆盖服务器，也不能据此初始化或恢复旧库。
+
 ## 功能
 
 - 私聊、群聊、引用图片、会话隔离和长期记忆。
@@ -13,17 +15,18 @@
 - 白名单内自主阅读、内容归纳、主人私聊分享与每日汇总。
 - 宠物数值、作息、主动行为、日记和自定义人格。
 - OpenCode Go 本地与官方额度统计。
-- 响应式管理面板：移动端四项导航、设置中心和记忆卡片详情。
+- 响应式管理面板支持按会话和记忆类型组合筛选。桌面侧栏、手机页头可直接打开 QQ 通道。
+- 在记忆页勾选记录，点「压缩记忆」核对范围与模型。也可选当前筛选的所有页。生成预览后可展开原文、跳过整组，再确认替换。草稿一小时内有效，期间来源被改动时须重新预览。
 - Kotlin Android 客户端：安全连接、Keystore 凭据、同源 WebView、系统文件选择与 QQ 登录桥接。
 - OneBot/NapCat、Telegram 与终端接入；NapCat 统一启动、面板扫码/快速登录和限频掉线恢复。
 
 ## 快速启动
 
-需要 Python 3.10 或更高版本。应用与测试只使用 Python 标准库，请在本文件所在目录运行命令。
+需要 Python 3.10 或更高版本。终端聊天可直接启动。运行完整测试或在裸机使用 QQ 密码凭据时，先安装 `requirements-qq.txt` 中的加密依赖。以下命令在本文件所在目录执行。
 
 ```powershell
 # Windows
-Copy-Item .env.example .env
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 python -m bubblepost_pet --selftest
 python -m bubblepost_pet
 ```
@@ -31,7 +34,7 @@ python -m bubblepost_pet
 Linux 或 macOS：
 
 ```sh
-cp .env.example .env
+[ -e .env ] || cp .env.example .env
 python3 -m bubblepost_pet --selftest
 python3 -m bubblepost_pet
 ```
@@ -51,7 +54,7 @@ ADMIN_TOKEN=<自行生成的随机令牌>
 
 ## NapCat 统一启动与 QQ 登录
 
-Windows 安装 NapCat.Shell 与官方 QQNT 后，在 `.env` 设置 `ADAPTER=onebot`、`NAPCAT_MANAGED=true`，再运行 `.\run.ps1` 或 `启动管理面板.bat`。自动搜索不到 NapCat 时，只需在 `NAPCAT_WINDOWS_EXE` 填写 `NapCat.Shell.exe` 的完整路径。启动器会在 `data/napcat-windows/` 生成内网配置、启动 NapCat+QQNT 和 BubblePost；检测到其他 NapCat 实例时会先要求正常关闭，避免混用配置目录。
+Windows 使用 NapCat.Shell 和官方 QQNT 时，先启动 NapCat，启用 OneBot HTTP 服务，并将事件上报地址指向 BubblePost 的监听端口。在 `.env` 中设置 `ADAPTER=onebot`，核对 `ONEBOT_API`、`ONEBOT_LISTEN_PORT` 和两端的 `ONEBOT_TOKEN`，然后运行 `python -m bubblepost_pet`。如需从面板管理 QQ 登录，再设置 `NAPCAT_MANAGED=true`、`NAPCAT_WEBUI_URL` 和 `NAPCAT_WEBUI_TOKEN_FILE`。字段示例见 [.env.example](.env.example)。
 
 Linux 服务器使用统一 Compose：
 
@@ -59,18 +62,54 @@ Linux 服务器使用统一 Compose：
 # 首次及每次启动：渲染缺失密钥和内网配置，然后拉起两个服务
 bash deploy/start.sh
 
-# 显式查看含管理 token 的本机面板地址
+# 重新渲染配置，并显式输出含管理 token 的本机地址（仅私有终端）
 python3 deploy/render_config.py --show-panel-url
 
-# 已完成初始化后，也可直接执行
-docker compose up -d
+# 初始化完成后更新应用源码：重建镜像并启动
+docker compose up -d --build bubblepost
 ```
 
 NapCat WebUI 与 OneBot 不发布主机端口；管理面板默认仅绑定 `127.0.0.1`，公网访问应通过 HTTPS 反向代理。QQ 数据、NapCat 配置与 BubblePost 数据均持久化。`NAPCAT_IMAGE` 可指定 NapCat 镜像，生产环境应在验证后固定版本或 digest，不要盲目追随 `latest`。
 
+应用容器工作目录是 `/app`，默认 `DB_PATH=data/bubblepost-pet.db` 解析为 `/app/data/bubblepost-pet.db`。`./data` 相对于 Compose 项目目录；BubblePost 使用 UID/GID `10001:10001`，已有数据库、授权密钥和私人资源需具备相应访问权限。NapCat 的 `data/napcat/qq`、`config`、`plugins` 单独绑定到其容器目录，不要把全部数据递归改成同一所有者。
+
+源码升级必须构建包含新代码的镜像。仅重启现有镜像可用 `docker compose restart bubblepost`；修改 `.env` 后须用 `docker compose up -d bubblepost` 让环境重新注入。当前面板“重启应用”仍调用 systemd，Compose 部署请使用终端命令。
+
+迁移前使用 SQLite Backup API 或停写后的一致副本，保留尚未 checkpoint 的 WAL；运行中依次复制 `.db/-wal/-shm` 不能保证一致。标准升级保留 `.env` 和运行数据，不包含删卷、`down -v` 或恢复旧数据库。
+
 在「设置 → QQ 通道」可查看 NapCat/OneBot 状态、展示或刷新二维码、取消本次扫码、选择历史会话快速登录、设置自动登录账号和受控重启。掉线后先等待 NapCat 自身重连，超过宽限期才按冷却时间和每小时上限执行恢复；快速登录失败才转入扫码。原始 WebUI token、签名凭据和二维码内容不进入业务数据库、诊断或日志。设备锁、新设备验证和短信验证仍由本人在官方流程中完成。
 
 Android App 复用同一面板。同机操作时点击「保存二维码」，再点击「打开手机 QQ」，在 QQ 的「扫一扫 → 相册」中选择图片并确认，最后返回 App 等待上线。Android 10 及以上直接写入系统相册，旧版本会请求一次相册写入权限。不同 QQ 版本的相册识别能力可能变化，失败时改用两台设备扫码或历史会话快速登录；该路径仍需真机验收。
+
+### QQ 账号密码登录
+
+QQ 页支持通过 IP + HTTP 或 HTTPS 输入账号密码。确认本次密码登录对应的目标账号上线后，按默认勾选项将凭据加密保存到当前数据库。以后点击「使用已保存凭据登录」即可复用，服务重启后也无需重新输入。优先使用该账号的历史会话；没有可用会话或会话明确失败时才解密并提交一次保存的密码摘要。网络超时只查询状态，后台掉线监测不会使用保存的密码。QQ 在线、OneBot 可用、凭据是否保存分别显示。
+
+新安装默认开启密码入口；旧配置若显式写了 `QQ_PASSWORD_ENABLED=false`，需改为 `true` 后重建应用。接口契约和镜像记录可留空，实际不支持的 NapCat 接口会返回明确错误。部署升级前仍须核验正式数据绑定，真实密码、验证码和设备续登需在目标镜像上验收：
+
+```ini
+QQ_PASSWORD_ENABLED=true
+QQ_PASSWORD_CONTRACT=          # 可选，当前支持 napcat-ni7-v1
+QQ_PASSWORD_IMAGE=             # 可选的已核验运行镜像 digest
+ADMIN_PUBLIC_ORIGIN=           # 可留空；填写时须与实际 HTTP/HTTPS 来源一致
+ADMIN_TRUSTED_PROXIES=         # 应用实际看到的可信代理 IP，逗号分隔
+```
+
+HTTP 不再禁用输入框或验证页，但 HTTP 传输本身未加密，数据库加密不能保护传输中的密码。管理员认证、同源 Origin 和 CSRF 检查仍生效。使用 HTTPS 反代时须保留公开 `Host`、覆盖 `X-Forwarded-Proto`，且只有精确配置的可信代理可以提供该头。旧的 `QQ_PASSWORD_ALLOW_LOOPBACK` 已不再使用。默认镜像安装 `requirements-qq.txt`；裸机先运行 `python -m pip install -r requirements-qq.txt`。
+
+出现「QQ 需要滑块验证」时，点「打开滑块验证」完成人机验证。出现「QQ 需要确认新设备」时，点「查看设备二维码」，用本人手机 QQ 扫描并确认。网页会打开独立验证窗口，Android App 会打开系统浏览器。滑块通过后如果还需确认设备，同一验证窗口会显示二维码。选了「稍后处理」可从 QQ 通道点「继续人工验证」。
+
+验证地址未通过校验时，弹窗会说明受影响的步骤。点「改用扫码登录」即可获取普通登录二维码。手机 QQ 提出了短信或设备锁要求时，请按手机上的提示操作。完成后回到 QQ 通道查看登录结果。「已保存登录凭据」及保存时间可用于确认服务器上已有的凭据。
+
+验证入口只携带一次性令牌。Android 仅将同源 `/qq/verify?entry=…` 交给系统浏览器。验证页使用短期 HttpOnly、SameSite Cookie，HTTPS 下增加 Secure，后续每项验证单独换发入口。目标镜像、官方验证码和 Android 真机仍需本人验收。
+
+掉线后，面板先等待 QQ 重连。历史会话明确失效时可转为扫码，手机已扫码时会等待本人确认。二维码过期后点「刷新二维码」。如果 QQ 明确提示设备锁、短信验证或登录受限，后台暂停自动尝试，面板会提示你在手机 QQ 处理，再手动登录。快速登录响应丢失时，面板继续查询实际在线状态。
+
+每实例保存一个账号，改用另一账号前会要求明确确认。已有账号在线时不能验证新密码或自动切换；请本人在 NapCat/QQ 官方入口退出后再试。清除保存凭据需要确认，同时取消旧任务，但不退出 QQ、不删除 NapCat 历史票据。候选凭据最长保留 10 分钟；初始密码请求至少间隔 30 秒，连续 3 次明确密码拒绝后冷却 15 分钟，冷却跨服务重启保留。
+
+`DB_PATH` 指向的现有 SQLite 库新增 `qq_login_credential` 表，保存 AES-GCM 密文以及 revision/冷却状态，事务更新失败会保留旧值。QQ 号和可用于 NapCat 登录的密码摘要均在密文中，原始密码不落盘。随机主密钥单独位于数据库父目录 `qq-login-master.key`，不存入数据库；锁文件位于 `qq-login/`。Linux 密钥为 0600、锁目录为 0700，Windows 新文件使用当前用户专用 ACL。密钥缺失、损坏或写入失败不会生成替代密钥或明文降级。
+
+上一版 `qq-login/account.enc` 与 `state.json` 会在首次登录操作时校验并事务导入当前数据库，原件保留；已有数据库记录后不会重新导入旧文件。清除凭据会同时移除这两份旧原件，保留密钥和冷却状态。升级先核验数据源并保存单次一致快照，恢复时数据库与密钥须配套；不改 `DB_PATH`、不替换数据卷、不新增定时备份。关闭功能保留密文，并仍允许管理员清除。
 
 ## 内容阅读与自主访问
 
@@ -90,7 +129,9 @@ Android App 复用同一面板。同机操作时点击「保存二维码」，�
 
 ### 内容与汇报管理
 
-管理面板的“内容记录”支持查看完整原文、摘要、感想和带时间的分块，并可编辑标题、作者、主题、摘要、感想与正文。只有 `ready` 内容允许编辑，避免后台任务覆盖人工修改。正文变化后会重新计算指纹和分块，后续追问使用修正后的正文；原字幕/转写时间戳会归零，只改其他字段则保留分块。删除内容会清理原文、分块、会话绑定和单项分享记录，但不会撤回已发送消息，也不会自动改写已生成的记忆或日记。
+“内容记录”可按收录日期和「宠物已读完」筛选、翻页。勾选记录后会列出待删条目和数量，确认后显示实际删除数和跳过原因。删除会清理原文、分块、全部会话绑定及单项分享，日报、记忆、日记和已发消息保留。正在处理、投递或勾选后已更新的记录会跳过。
+
+内容详情展示完整原文、摘要、感想和带时间的分块。已读完的内容可编辑标题、作者、主题、摘要、感想与正文。修改正文后会重新计算指纹和分块，新的分块从零计时。只改其他字段时保留原字幕或转写时间戳。
 
 “汇报记录”是用于投递、重试和审计的独立副本，不是 Agent 的阅读资料。可查看目标、状态、关联内容和完整文案，也可编辑或删除记录；编辑不改变投递状态，`sending` 中禁止并发修改。已发送记录不会重发，`unknown` 仍需人工确认后才能重试。
 
@@ -105,7 +146,9 @@ python -m pip install -r requirements-auth.txt
 python -m playwright install chromium
 ```
 
-然后用同一个虚拟环境启动主程序，并在 `.env` 设置：
+Compose 的基础 Dockerfile 已安装 QQ 凭据所需 cryptography，但未安装 Playwright/Chromium。容器启用站点授权前，需要构建包含浏览器依赖的镜像，并验证 UID 10001 的浏览器缓存和密钥权限；宿主机安装成功不代表容器已安装。ASR 的 ffmpeg、faster-whisper 和模型也需按实际镜像单独准备。
+
+使用安装了依赖的运行环境启动主程序，并在 `.env` 设置：
 
 ```ini
 CONTENT_AUTH_ENABLED=true
@@ -127,17 +170,21 @@ CONTENT_AUTH_HEADLESS=true
 | `bubblepost_pet/` | Python 包；入口为 `__main__.py` |
 | `bubblepost_pet/admin.py`、`bubblepost_pet/web/` | 管理面板路由、模板、CSS 和浏览器脚本 |
 | `android/` | Kotlin Android 客户端、Gradle 工程和 JVM 测试 |
-| `deploy/` | 统一 Compose 构建与配置渲染、Linux 初始化和脱敏诊断 |
+| `deploy/` | Compose 构建、配置渲染与启动入口 |
 | `docker-compose.yml` | NapCat+QQNT 与 BubblePost 单入口部署；不公开 NapCat/OneBot 端口 |
 | `tools/` | 冒烟测试和发布打包工具 |
-| `docs/family.example.md` | 可公开的家庭背景空白模板；其他使用与运维笔记不随仓库发布 |
+| [家庭背景模板](docs/family.example.md) | 可自行填写的家庭背景字段 |
 | `data/` | 本机数据库、个人设定、会话目标和图库；不进入 Git 或标准部署包 |
 
 ## 测试
 
 ```sh
+python -m pip install -r requirements-qq.txt
 python -m bubblepost_pet --selftest
 python tools/smoke_isolation.py
+python tools/smoke_memory_admin.py
+python tools/smoke_memory_compression.py
+python tools/smoke_memory_compression_admin.py
 python tools/smoke_onebot.py
 python tools/smoke_chunked.py
 python tools/smoke_group.py
@@ -148,14 +195,16 @@ python tools/smoke_content_admin.py
 python tools/smoke_napcat_client.py
 python tools/smoke_qq_channel.py
 python tools/smoke_qq_admin.py
+python tools/smoke_qq_password.py
 python tools/smoke_deploy.py
 python tools/smoke_build.py
 ```
 
-授权测试默认完全离线。安装了可选浏览器组件后，可以额外验证真实 Chromium 的截图、点击和 Cookie 导出闭环；页面由本地注入，不访问外部网站：
+安装可选的 Playwright 和 Chromium 后，可以离线验证两条浏览器流程。站点授权用例覆盖截图、点击和 Cookie 导出，QQ 登录用例覆盖人工验证弹窗、滑块和后续设备确认。两组测试均使用本地模拟页面。
 
 ```sh
 python tools/smoke_auth.py --worker-probe
+python tools/smoke_qq_password.py --browser
 ```
 
 `python tools/smoke_auth.py --browser-probe` 会打开真实哔哩哔哩官方登录页，但不登录、不保存凭据，仅用于确认部署网络能显示授权页面。

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -88,20 +89,27 @@ def main() -> int:
     pet = Pet(cfg, store, Brain(cfg), send)
     fake = FakeClient()
     channel = QQChannel(cfg, client=fake, onebot_probe=lambda: True)
-    AdminServer(cfg, store, pet, qq_channel=channel).start()
+    admin = AdminServer(cfg, store, pet, qq_channel=channel)
+    admin.start()
     time.sleep(0.2)
     base = f"http://127.0.0.1:{cfg.admin_port}"
     token = urllib.parse.urlencode({"token": ADMIN_TOKEN})
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(path: str, values: dict[str, str] | None = None):
         data = urllib.parse.urlencode(values or {}).encode() if values is not None else None
         req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET")
+        if data is not None:
+            req.add_header("Origin", base)
+            req.add_header("X-QQ-CSRF", admin.qq_csrf)
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with client.open(req, timeout=5) as response:
                 return response.status, dict(response.headers), response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers), exc.read().decode("utf-8")
 
+    status, _, _ = request("/qq")
+    check("QQ 管理页面未鉴权拒绝", status == 403)
     status, _, _ = request("/qq/status")
     check("状态接口未鉴权拒绝", status == 403)
     status, _, _ = request("/qq/action", {"action": "refresh"})
@@ -111,8 +119,28 @@ def main() -> int:
     check("QQ 页面与本地渲染资源", status == 200 and "QQ 通道" in page
           and "/assets/qq_qr.js" in page and "cdn" not in page.lower())
     check("页面无 NapCat token", NAPCAT_TOKEN not in page)
+    for path in ("/", "/memory", "/content", "/qq"):
+        status, _, view = request(path + "?" + token)
+        nav = view.split("<nav>")[1].split("</nav>")[0]
+        header = view.split('<header class="mobile-head">')[1].split("</header>")[0]
+        for name, section in (("侧栏", nav), ("页头", header)):
+            links = re.findall(r"<a\b[^>]*>", section)
+            qq_links = [link for link in links if re.search(rf"""href=['"]/qq\?{re.escape(token)}['"]""", link)]
+            check(f"{path} {name}直接进入鉴权 QQ 页", status == 200 and len(qq_links) == 1
+                  and ("aria-current='page'" in qq_links[0]) == (path == "/qq"))
+    check("浏览页面没有触发 QQ 操作", not fake.quick_calls and fake.refresh_calls == 0
+          and getattr(fake, "restarts", 0) == 0)
     status, _, settings = request("/settings?" + token)
     check("设置中心具有 QQ 入口", status == 200 and "/qq?" in settings and "扫码登录" in settings)
+
+    offline = Config()
+    offline.db_path = cfg.db_path
+    offline.napcat_managed = True
+    offline.napcat_webui_token = ""
+    admin.qq_channel = QQChannel(offline)
+    status, _, raw = request("/qq/status?" + token)
+    check("未配置时可查看 QQ 状态", status == 200 and json.loads(raw)["phase"] == "not_configured")
+    admin.qq_channel = channel
 
     status, headers, raw = request("/qq/status?" + token)
     payload = json.loads(raw)

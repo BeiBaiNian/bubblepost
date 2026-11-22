@@ -1,13 +1,18 @@
-/* BubblePost local QR renderer: QR Model 2, version 10, EC level L, mask 0.
+/* BubblePost local QR renderer: QR Model 2, EC level L, mask 0.
  * No network requests, third-party code, persistence or logging.
  */
 (function () {
   'use strict';
-  const VERSION = 10;
-  const SIZE = VERSION * 4 + 17;
-  const DATA_CODEWORDS = 274;
-  const EC_CODEWORDS = 18;
-  const MAX_BYTES = 271;
+  // Each block group is [number of blocks, data codewords per block].
+  const profiles = [
+    {version: 10, alignment: [6, 28, 50], groups: [[2, 68], [2, 69]], ec: 18},
+    {version: 20, alignment: [6, 34, 62, 90], groups: [[3, 107], [5, 108]], ec: 28},
+    {version: 30, alignment: [6, 26, 52, 78, 104, 130], groups: [[5, 115], [10, 116]], ec: 30},
+    {version: 40, alignment: [6, 30, 58, 86, 114, 142, 170], groups: [[19, 118], [6, 119]], ec: 30},
+  ];
+  profiles.forEach(profile => {
+    profile.dataCount = profile.groups.reduce((total, [count, length]) => total + count * length, 0);
+  });
   const EXP = new Uint8Array(512);
   const LOG = new Uint8Array(256);
   let x = 1;
@@ -24,9 +29,9 @@
     return EXP[LOG[a] + LOG[b]];
   }
 
-  function generatorPolynomial() {
+  function generatorPolynomial(ecCount) {
     let generator = [1];
-    for (let i = 0; i < EC_CODEWORDS; i += 1) {
+    for (let i = 0; i < ecCount; i += 1) {
       const next = new Array(generator.length + 1).fill(0);
       for (let j = 0; j < generator.length; j += 1) {
         next[j] ^= generator[j];
@@ -38,30 +43,29 @@
   }
 
   function errorCorrection(bytes, generator) {
-    const result = new Uint8Array(EC_CODEWORDS);
+    const ecCount = generator.length - 1;
+    const result = new Uint8Array(ecCount);
     bytes.forEach(function (value) {
       const factor = value ^ result[0];
       result.copyWithin(0, 1);
-      result[EC_CODEWORDS - 1] = 0;
+      result[ecCount - 1] = 0;
       if (!factor) return;
-      for (let i = 0; i < EC_CODEWORDS; i += 1) {
+      for (let i = 0; i < ecCount; i += 1) {
         result[i] ^= multiply(generator[i + 1], factor);
       }
     });
     return result;
   }
 
-  function dataCodewords(text) {
-    const bytes = new TextEncoder().encode(text);
-    if (bytes.length > MAX_BYTES) throw new Error('二维码内容超过本地渲染器容量');
+  function dataCodewords(bytes, dataCount) {
     const bits = [];
     function append(value, length) {
       for (let i = length - 1; i >= 0; i -= 1) bits.push((value >>> i) & 1);
     }
     append(4, 4); // Byte mode
-    append(bytes.length, 16); // Versions 10–26 use a 16-bit byte count.
+    append(bytes.length, 16); // Byte mode uses a 16-bit count in versions 10–40.
     bytes.forEach(function (value) { append(value, 8); });
-    const capacity = DATA_CODEWORDS * 8;
+    const capacity = dataCount * 8;
     append(0, Math.min(4, capacity - bits.length));
     while (bits.length % 8) bits.push(0);
     const output = [];
@@ -71,28 +75,29 @@
       output.push(value);
     }
     const pads = [0xec, 0x11];
-    for (let i = 0; output.length < DATA_CODEWORDS; i += 1) output.push(pads[i % 2]);
+    for (let i = 0; output.length < dataCount; i += 1) output.push(pads[i % 2]);
     return output;
   }
 
-  function finalCodewords(text) {
-    const data = dataCodewords(text);
-    const lengths = [68, 68, 69, 69];
+  function finalCodewords(bytes, profile) {
+    const data = dataCodewords(bytes, profile.dataCount);
     const blocks = [];
     let offset = 0;
-    lengths.forEach(function (length) {
-      blocks.push(data.slice(offset, offset + length));
-      offset += length;
+    profile.groups.forEach(function ([count, length]) {
+      for (let i = 0; i < count; i += 1) {
+        blocks.push(data.slice(offset, offset + length));
+        offset += length;
+      }
     });
-    const generator = generatorPolynomial();
+    const generator = generatorPolynomial(profile.ec);
     const corrections = blocks.map(function (block) {
       return Array.from(errorCorrection(block, generator));
     });
     const output = [];
-    for (let i = 0; i < 69; i += 1) {
+    for (let i = 0; i < blocks[blocks.length - 1].length; i += 1) {
       blocks.forEach(function (block) { if (i < block.length) output.push(block[i]); });
     }
-    for (let i = 0; i < EC_CODEWORDS; i += 1) {
+    for (let i = 0; i < profile.ec; i += 1) {
       corrections.forEach(function (block) { output.push(block[i]); });
     }
     return output;
@@ -108,6 +113,11 @@
   }
 
   function createMatrix(text) {
+    const bytes = new TextEncoder().encode(text);
+    const profile = profiles.find(item => bytes.length <= item.dataCount - 3);
+    if (!profile) throw new Error('二维码内容超过容量，请返回 QQ 通道重新获取。');
+    const VERSION = profile.version;
+    const SIZE = VERSION * 4 + 17;
     const modules = Array.from({ length: SIZE }, function () {
       return new Array(SIZE).fill(null);
     });
@@ -128,7 +138,7 @@
     finder(0, 0);
     finder(0, SIZE - 7);
     finder(SIZE - 7, 0);
-    const alignment = [6, 28, 50];
+    const alignment = profile.alignment;
     alignment.forEach(function (row) {
       alignment.forEach(function (col) {
         if (modules[row][col] !== null) return;
@@ -169,7 +179,7 @@
       modules[col][row] = bit;
     }
 
-    const data = finalCodewords(text);
+    const data = finalCodewords(bytes, profile);
     let byteIndex = 0;
     let bitIndex = 7;
     let direction = -1;
@@ -203,7 +213,7 @@
     const matrix = createMatrix(text);
     const quiet = 4;
     const scale = 5;
-    const dimension = (SIZE + quiet * 2) * scale;
+    const dimension = (matrix.length + quiet * 2) * scale;
     canvas.width = dimension;
     canvas.height = dimension;
     const context = canvas.getContext('2d', { alpha: false });
@@ -218,5 +228,5 @@
     return canvas;
   }
 
-  window.BubbleQR = { render: render, createMatrix: createMatrix, maxBytes: MAX_BYTES };
+  window.BubbleQR = { render: render, createMatrix: createMatrix, maxBytes: profiles[profiles.length - 1].dataCount - 3 };
 })();

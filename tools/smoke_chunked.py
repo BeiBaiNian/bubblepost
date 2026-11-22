@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -25,6 +27,7 @@ async def main() -> int:
     cfg.api_key = ""
     cfg.adapter = "onebot"
     cfg.onebot_listen_port = 5798
+    cfg.onebot_token = "smoke-chunked-token"
     cfg.db_path = os.path.join(tempfile.mkdtemp(prefix="bubblepost-pet-chunk-"), "t.db")
 
     store = Store(cfg.db_path)
@@ -46,13 +49,15 @@ async def main() -> int:
         "sender": {"user_id": 10001},
     }
     payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+    signature = hmac.new(cfg.onebot_token.encode(), payload, hashlib.sha1).hexdigest()
 
     # 关键：不设 Content-Length，让 http.client 走 chunked
     conn = http.client.HTTPConnection("127.0.0.1", 5798, timeout=5)
     conn.request(
         "POST", "/",
         body=iter([payload[:20], payload[20:]]),
-        headers={"Content-Type": "application/json", "x-self-id": "10003"},
+        headers={"Content-Type": "application/json", "x-self-id": "10003",
+                 "X-Signature": "sha1=" + signature},
         encode_chunked=True,
     )
     resp = conn.getresponse()

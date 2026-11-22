@@ -1,0 +1,2 @@
+# QQ 密码凭据加密；不需要 Playwright 或浏览器运行时。
+cryptography>=46.0.3,<51

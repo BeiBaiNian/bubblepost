@@ -37,6 +37,11 @@ class MainActivity : Activity() {
     @Volatile
     private var activeFileValidation: FileValidationRequest? = null
 
+    override fun onResume() {
+        super.onResume()
+        panelController?.onResume()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as BubblePostApp

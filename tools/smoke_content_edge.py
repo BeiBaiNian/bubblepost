@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import socket
+import sqlite3
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ from bubblepost_pet.content import (  # noqa: E402
     extract_content, is_allowed_url,
 )
 from bubblepost_pet.delivery import DeliveryUnknown  # noqa: E402
+from bubblepost_pet.content_store import item_version  # noqa: E402
 from bubblepost_pet.life import Pet  # noqa: E402
 from bubblepost_pet.store import Store  # noqa: E402
 
@@ -470,6 +472,78 @@ async def main() -> int:
         local_service = local_pet.content
         local_service.save_runtime({"auto_enabled": False})
         return local_pet, local_service, local_store, local_service.db
+
+    _, cleanup_service, cleanup_store, cleanup = isolated_content("cleanup")
+    item = cleanup.enqueue_auto_new("https://example.com/pending-notes")
+    item_id = item["id"]
+    claim = cleanup.claim_item()
+    check("抓取认领后跳过旧勾选", cleanup.delete_selected({item_id: item_version(item)}) ==
+          (0, {item_id: "正在处理"}))
+    fetched = cleanup.save_fetched(item_id, platform="web", title="测试", author="", text="正文",
+                                   content_kind="webpage", content_hash="hash", chunks=[ContentChunk(0, "正文")],
+                                   expected_generation=claim["generation"])
+    check("抓取交接给总结期间跳过删除", fetched["status"] == "summarizing" and not cleanup.delete(item_id))
+    cleanup.mark_ready(item_id, "摘要", "感想", [], claim["generation"])
+    stale_notes = cleanup.auto_notes_pending()
+    cleanup.update_item(item_id, title="改后标题", author="", summary="已纠正", reflection="感想",
+                        topics=[], text="正文")
+    with patch.object(cleanup, "auto_notes_pending", return_value=stale_notes):
+        check("旧摘要笔记批次不能写入修改后的版本", not cleanup_service._save_auto_notes())
+    check("删除跳过勾选后修改的记录", cleanup.delete_selected({item_id: item_version(stale_notes[0])}) ==
+          (0, {item_id: "自勾选后已更新"}))
+    stale_notes = cleanup.auto_notes_pending()
+    cleanup.delete(item_id)
+    with patch.object(cleanup, "auto_notes_pending", return_value=stale_notes):
+        check("删除后旧笔记和分享不会重建", not cleanup_service._save_auto_notes()
+              and all(cleanup_store.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+                      for table in ("memory", "diary", "content_report")))
+    try:
+        cleanup.save_fetched(item_id, platform="web", title="迟到抓取", author="", text="正文",
+                             content_kind="webpage", content_hash="hash", chunks=[ContentChunk(0, "正文")],
+                             expected_generation=claim["generation"])
+    except RuntimeError:
+        pass
+    cleanup.create_share_report(item_id, "迟到分享")
+    check("已删来源不能重建分块或单项分享", not cleanup.chunks(item_id) and not cleanup.list_reports())
+
+    userrow, _ = cleanup.enqueue("https://example.com/notify", "private:A")
+    user_id = userrow["id"]
+    cleanup.mark_ready(user_id, "摘要", "", [], userrow["generation"])
+    notification = cleanup.claim_notification()
+    check("正在投递的通知跳过删除", not cleanup.delete(user_id))
+    cleanup.finish_notification(user_id, "private:A", True,
+                                expected_request_generation=notification["request_generation"])
+    cleanup.create_share_report(user_id, "单项分享")
+    report = cleanup.claim_report(cleanup.list_reports()[0]["id"])
+    check("正在投递的分享跳过删除", not cleanup.delete(user_id))
+    cleanup.finish_report_unknown(report["id"], "测试")
+    check("未知分享结束后可主动清理", cleanup.delete(user_id) and not cleanup.list_reports())
+
+    race, _ = cleanup.enqueue("https://example.com/race", "private:A")
+    raced_claim, raced_delete = await asyncio.gather(
+        asyncio.to_thread(cleanup.claim_item),
+        asyncio.to_thread(cleanup.delete_selected, {race["id"]: item_version(race)}),
+    )
+    if raced_claim:
+        check("并发时认领先拿到任务则跳过删除", raced_delete[0] == 0
+              and cleanup.get(race["id"])["status"] == "fetching")
+    else:
+        check("并发时删除先完成则任务无法认领", raced_delete[0] == 1 and cleanup.get(race["id"]) is None)
+
+    first, _ = cleanup.enqueue("https://example.com/rollback-a", "private:A")
+    second, _ = cleanup.enqueue("https://example.com/rollback-b", "private:B")
+    with cleanup_store.db:
+        cleanup_store.db.execute(
+            f"CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON content_item WHEN OLD.id={int(second['id'])} "
+            "BEGIN SELECT RAISE(ABORT,'test deletion rollback'); END"
+        )
+    try:
+        cleanup.delete_selected({r["id"]: item_version(r) for r in (first, second)})
+    except sqlite3.IntegrityError:
+        pass
+    check("批次中途异常原条目和绑定一起回滚", cleanup.get(first["id"]) and cleanup.get(second["id"])
+          and cleanup_store.db.execute("SELECT COUNT(*) FROM content_binding WHERE item_id IN (?,?)",
+                                       (first["id"], second["id"])).fetchone()[0] == 2)
 
     # HTTP 429进入限流状态，前两次只退避，到期再认领，第三次才通知人工处理。
     rate_pet, rate_service, rate_store, rate_db = isolated_content("rate-limited")

@@ -10,10 +10,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "bubblepost-pet"
-ROOT_FILES = (".env.example", "README.md", "LICENSE", "requirements-auth.txt", "docker-compose.yml")
+REQUIRED_FILES = (
+    ".env.example", "README.md", "docs/family.example.md", "LICENSE",
+    "requirements-auth.txt", "requirements-qq.txt", "docker-compose.yml",
+)
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
-    "tools/*.py", "docs/*.md", "deploy/*.sh", "deploy/*.py", "deploy/Dockerfile",
+    "tools/*.py", "deploy/*.sh", "deploy/*.py", "deploy/Dockerfile",
 )
 VERSION_FILE = ROOT / "bubblepost_pet" / "__init__.py"
 _VERSION_RE = re.compile(r'^__version__ = "(\d+)\.(\d+)\.(\d+)"$', re.M)
@@ -54,7 +57,7 @@ def bump_patch() -> str:
 
 
 def build(out: Path, bump: bool = True) -> int:
-    files = {ROOT / filename for filename in ROOT_FILES}
+    files = {ROOT / filename for filename in REQUIRED_FILES}
     for pattern in PATTERNS:
         files.update(ROOT.glob(pattern))
     out.parent.mkdir(parents=True, exist_ok=True)

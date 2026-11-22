@@ -14,12 +14,32 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
 _URL_RE = re.compile(r"https?://[^\s,;，；]+", re.I)
 _SECRET_RE = re.compile(r"(?i)(bearer\s+|token[\"'\s:=]+)[A-Za-z0-9+/_.=-]+")
 _LONG_SECRET_RE = re.compile(r"\b[A-Za-z0-9+/_-]{48,}={0,2}\b")
+
+MANUAL_LOGIN_HINTS = {
+    "qrcode_expired": "登录二维码已过期，请点击“刷新二维码”获取新码。",
+    "verification_required": "请在手机 QQ 查看安全提示，按官方流程完成验证后回到 QQ 通道手动登录。",
+    "login_limited": "QQ 已限制本次登录。请按手机 QQ 的提示处理，限制解除后再手动登录。",
+    "quick_uncertain": "快速登录结果尚未确认。面板会继续查询状态，仍离线时可手动扫码。",
+}
+
+
+def login_intervention(message: Any) -> str:
+    """只有能识别的上游提示才映射为特定的人工操作，面板使用固定文案。"""
+    text = str(message or "").casefold()
+    if ("二维码" in text and ("过期" in text or "失效" in text)) or "qr code expired" in text:
+        return "qrcode_expired"
+    if any(word in text for word in ("频繁", "操作受限", "登录受限", "限制登录", "冻结", "封禁", "rate limit", "too many")):
+        return "login_limited"
+    if any(word in text for word in ("短信", "设备锁", "安全验证", "身份验证", "需要验证", "新设备验证", "验证码", "captcha", "verification required")):
+        return "verification_required"
+    return ""
 
 
 def safe_napcat_message(value: Any, fallback: str = "NapCat 操作失败") -> str:
@@ -63,6 +83,16 @@ class NapCatProtocolError(NapCatError):
 
 class NapCatAPIError(NapCatError):
     """NapCat 已响应，但业务操作失败。"""
+
+
+class NapCatUnsupported(NapCatError):
+    """目标版本未提供接口。"""
+
+
+@dataclass(frozen=True)
+class PasswordLoginResult:
+    state: str  # accepted / captcha / device / rejected / failed / unsupported
+    challenge: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class NapCatClient:
@@ -146,6 +176,8 @@ class NapCatClient:
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 raise NapCatAuthenticationError("NapCat 管理鉴权被拒绝") from None
+            if exc.code in (404, 405):
+                raise NapCatUnsupported("当前 NapCat 版本不支持该接口") from None
             raise NapCatUnavailable(f"NapCat HTTP {exc.code}") from None
         except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError) as exc:
             reason = getattr(exc, "reason", None)
@@ -161,7 +193,7 @@ class NapCatClient:
             raise NapCatProtocolError("NapCat 响应缺少 code 字段")
         return result
 
-    def _request(self, path: str, payload: dict[str, Any] | None = None) -> Any:
+    def _request(self, path: str, payload: dict[str, Any] | None = None, *, sensitive=False) -> Any:
         operation = path.rsplit("/", 1)[-1]
         self._authenticate()
         for retried in (False, True):
@@ -177,11 +209,18 @@ class NapCatClient:
             code = result.get("code")
             if code in (0, "0"):
                 return result.get("data")
-            message = safe_napcat_message(result.get("message"), "NapCat 业务操作失败")
+            raw_message = str(result.get("message") or "").strip()
+            message = safe_napcat_message(raw_message, "NapCat 业务操作失败")
             if message in ("NapCat 管理凭据已失效", "Unauthorized") and not retried:
                 self.invalidate_credential()
                 self._authenticate(force=True)
                 continue
+            if sensitive:
+                rejected = raw_message.lower() in {
+                    "密码错误", "密码不正确", "账号或密码错误", "帐号或密码错误",
+                    "账号或密码不正确", "帐号或密码不正确", "password incorrect", "incorrect password",
+                }
+                return PasswordLoginResult("rejected" if rejected else login_intervention(raw_message) or "failed")
             raise NapCatAPIError(message, operation=operation)
         raise NapCatAuthenticationError("NapCat 管理鉴权刷新失败", operation=operation)
 
@@ -236,6 +275,33 @@ class NapCatClient:
 
     def restart(self) -> None:
         self._request("/QQLogin/RestartNapCat")
+
+    def _password_request(self, operation: str, payload: dict[str, Any]) -> PasswordLoginResult:
+        try:
+            data = self._request("/QQLogin/" + operation, payload, sensitive=True)
+        except NapCatUnsupported:
+            return PasswordLoginResult("unsupported")
+        if isinstance(data, PasswordLoginResult):
+            return data
+        if data is None or data == {}:
+            return PasswordLoginResult("accepted")
+        if isinstance(data, dict):
+            for flag, field, stage in (("needCaptcha", "proofWaterUrl", "captcha"), ("needNewDevice", "jumpUrl", "device")):
+                if data.get(flag) is True:
+                    url = data.get(field)
+                    return PasswordLoginResult(stage, {"url": url if isinstance(url, str) else ""})
+        raise NapCatProtocolError("密码登录响应不兼容，未重复提交")
+
+    def password_login(self, uin: str, password_md5: str) -> PasswordLoginResult:
+        return self._password_request("PasswordLogin", {"uin": uin, "passwordMd5": password_md5})
+
+    def captcha_login(self, uin: str, password_md5: str, ticket: str, randstr: str, sid: str) -> PasswordLoginResult:
+        return self._password_request("CaptchaLogin", {"uin": uin, "passwordMd5": password_md5,
+                                      "ticket": ticket, "randstr": randstr, "sid": sid})
+
+    def new_device_login(self, uin: str, password_md5: str, token: str) -> PasswordLoginResult:
+        return self._password_request("NewDeviceLogin", {"uin": uin, "passwordMd5": password_md5,
+                                      "newDevicePullQrCodeSig": token})
 
     def new_device_qrcode(self, uin: str, jump_url: str) -> dict[str, Any]:
         """服务端转发官方验证参数；返回值仍须由调用方按字段白名单处理。"""

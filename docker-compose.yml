@@ -51,7 +51,7 @@ services:
     ports:
       - "${BUBBLEPOST_BIND:-127.0.0.1}:${ADMIN_PORT:-5800}:5800"
     volumes:
-      - bubblepost-data:/app/data
+      - ./data:/app/data
     networks:
       - qq_internal
       - egress
@@ -68,6 +68,3 @@ networks:
   qq_internal:
     internal: true
   egress:
-
-volumes:
-  bubblepost-data:

@@ -15,6 +15,32 @@ setTheme(localStorage.getItem("theme") === "light");
 function toggleAll(input) {
   for (const checkbox of document.querySelectorAll(".mem-cb")) checkbox.checked = input.checked;
 }
+
+const contentSelection = document.getElementById("content-selection");
+if (contentSelection) {
+  const all = document.getElementById("content-select-all");
+  const submit = contentSelection.querySelector("button");
+  const boxes = Array.from(document.querySelectorAll('input[form="content-selection"]'));
+  function updateSelection() {
+    const count = boxes.filter(box => box.checked).length;
+    all.checked = count > 0 && count === boxes.length;
+    all.indeterminate = count > 0 && count < boxes.length;
+    submit.disabled = count === 0;
+    submit.textContent = count ? `删除勾选内容（${count}）` : "删除勾选内容";
+  }
+  function clearSelection() {
+    for (const box of boxes) box.checked = false;
+    updateSelection();
+  }
+  all.addEventListener("change", () => {
+    for (const box of boxes) box.checked = all.checked;
+    updateSelection();
+  });
+  for (const box of boxes) box.addEventListener("change", updateSelection);
+  document.getElementById("content-filters").addEventListener("change", clearSelection);
+  window.addEventListener("pageshow", clearSelection);
+  updateSelection();
+}
 function openModal(id) {
   document.getElementById(id).classList.add("show");
   document.body.style.overflow = "hidden";
@@ -28,6 +54,11 @@ document.addEventListener("keydown", event => {
     for (const modal of document.querySelectorAll(".modal.show")) closeModal(modal.id);
   }
 });
+
+// 只刷新生成中的只读草稿页，避免刷新重复提交表单。
+if (document.querySelector("[data-compression-pending]")) {
+  window.setTimeout(() => window.location.reload(), 2500);
+}
 
 async function refreshQuota(summary) {
   try {
