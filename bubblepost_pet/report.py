@@ -187,8 +187,8 @@ def quota_text(rep: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def memory_text(store: Store, limit: int = 10) -> str:
-    scopes = store.memory_scopes()
+def memory_text(store: Store, limit: int = 10, conv: str = "") -> str:
+    scopes = store.memory_scopes(conv)
     lines = ["—— 记忆分布 ——"]
     if scopes:
         header = _row([("scope", 8, "left"), ("conv", 24, "left"),
@@ -205,7 +205,7 @@ def memory_text(store: Store, limit: int = 10) -> str:
     else:
         lines.append("（还没有记忆）")
 
-    rows = store.recent_memories(limit)
+    rows = store.recent_memories(limit, conv=conv)
     if rows:
         lines.append("")
         lines.append(f"最近 {len(rows)} 条：")

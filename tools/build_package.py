@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "bubblepost-pet"
 REQUIRED_FILES = (
     ".env.example", "README.md", "docs/family.example.md", "LICENSE",
-    "requirements-auth.txt", "requirements-qq.txt", "docker-compose.yml",
+    "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",

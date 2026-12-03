@@ -13,6 +13,7 @@ from typing import Any
 
 from .brain import Brain
 from .store import Store
+from . import article_dependencies as dependencies
 
 _FIELDS = ("id", "ts", "kind", "text", "weight", "scope", "conv")
 _TTL = 3600
@@ -106,28 +107,33 @@ class MemoryCompression:
         return getattr(getattr(self.brain, "cfg", None), "model", "") or ""
 
     def prepare(self, rows: Iterable[Any], context: dict[str, str]) -> str:
-        grouped = {}
-        for row in rows:
-            source = {key: row[key] for key in _FIELDS}
-            key = (source["scope"], source["conv"], source["kind"])
-            grouped.setdefault(key, []).append(source)
-        if not grouped:
+        sources = [{key: row[key] for key in _FIELDS} for row in rows]
+        if not sources:
             raise CompressionError("所选范围没有记忆")
-        groups = [
-            {"id": i, "scope": scope, "conv": conv, "kind": kind,
-             "sources": sorted(sources, key=lambda r: (r["ts"], r["id"])), "proposals": []}
-            for i, ((scope, conv, kind), sources) in enumerate(sorted(grouped.items()), 1)
-        ]
         draft_id = secrets.token_urlsafe(24)
-        payload = _json(groups)
         now = time.time()
-        with self.store._lock, self.store.db:
+        with self.store.atomic():
+            origins = dependencies.source_map(self.store.db, "memory", (r["id"] for r in sources))
+            grouped = {}
+            for row in sources:
+                items = tuple(sorted(origins.get(str(row["id"]), ())))
+                key = (row["scope"], row["conv"], row["kind"], items)
+                grouped.setdefault(key, []).append(row)
+            groups = [
+                {"id": i, "scope": scope, "conv": conv, "kind": kind,
+                 "sources": sorted(batch, key=lambda r: (r["ts"], r["id"])), "proposals": []}
+                for i, ((scope, conv, kind, _), batch) in enumerate(sorted(grouped.items()), 1)
+            ]
+            if not self._sources_match(groups):
+                raise CompressionError("来源记忆已修改或删除，请重新选择")
             self.store.db.execute("DELETE FROM memory_compression_draft WHERE expires_at<=?", (now,))
             self.store.db.execute(
                 "INSERT INTO memory_compression_draft(id,status,model,expires_at,context,groups_json)"
                 " VALUES(?,'prepared',?,?,?,?)",
-                (draft_id, self.model, now + _TTL, _json(context), payload),
+                (draft_id, self.model, now + _TTL, _json(context), _json(groups)),
             )
+            dependencies.link(self.store.db, "memory_compression_draft", draft_id,
+                              (item for items in origins.values() for item in items))
         return draft_id
 
     def get(self, draft_id: str) -> dict:
@@ -294,11 +300,13 @@ class MemoryCompression:
             sources = {r["id"]: r for r in group["sources"]}
             for proposal in group["proposals"]:
                 originals = [sources[i] for i in proposal["source_ids"]]
-                self.store.db.execute(
+                inserted_row = self.store.db.execute(
                     "INSERT INTO memory(ts,kind,text,weight,scope,conv) VALUES(?,?,?,?,?,?)",
                     (max(r["ts"] for r in originals), group["kind"], proposal["text"],
                      max(r["weight"] for r in originals), group["scope"], group["conv"]),
                 )
+                dependencies.link(self.store.db, "memory", inserted_row.lastrowid,
+                                  dependencies.source_ids(self.store.db, "memory", proposal["source_ids"]))
                 self.store.db.executemany("DELETE FROM memory WHERE id=?",
                                           [(r["id"],) for r in originals])
                 inserted += 1

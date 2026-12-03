@@ -677,7 +677,7 @@ class ContentAuthService:
         expires = float(cookie.get("expires") or 0)
         return expires <= 0 or expires > time.time()
 
-    def headers_for(self, url: str) -> dict[str, str]:
+    def headers_for(self, url: str, expected_credential: str = "") -> dict[str, str]:
         provider = self.provider_for_url(url)
         if provider is None:
             return {}
@@ -689,6 +689,8 @@ class ContentAuthService:
             self._remember_request_credential(provider.provider_id, "")
             return {}
         credential_id = str(account.get("credential_id") or "")
+        if expected_credential and credential_id != expected_credential:
+            raise ContentError("本次阅读所用的站点授权已经变更", "auth_required")
         self._remember_request_credential(
             provider.provider_id, credential_id if account.get("status") == "authorized" else "",
         )

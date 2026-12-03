@@ -397,7 +397,7 @@ async def main() -> int:
     db.finish_notification(int(user_item["id"]), "private:A", True,
                            expected_request_generation=int(notice["request_generation"]))
     binding = store.db.execute(
-        "SELECT notify_status,request_text FROM content_binding WHERE item_id=? AND conv='private:A'",
+        "SELECT status notify_status,request_text FROM content_request WHERE item_id=? AND conv='private:A' ORDER BY id DESC",
         (user_item["id"],),
     ).fetchone()
     check("旧通知不能吞掉新问题", binding["notify_status"] == "pending"
@@ -406,12 +406,12 @@ async def main() -> int:
     # 第三次尝试中崩溃：恢复后必须进入终态，而不是永久卡在不可认领状态。
     crashed, _ = db.enqueue("https://example.com/crashed", "private:A")
     store.db.execute("UPDATE content_item SET status='summarizing',text='x',attempts=3 WHERE id=?", (crashed["id"],))
-    store.db.execute("UPDATE content_binding SET notify_status='sending',notify_attempts=3 WHERE item_id=?", (crashed["id"],))
+    store.db.execute("UPDATE content_request SET status='sending',attempts=3 WHERE item_id=?", (crashed["id"],))
     store.db.commit()
     db.recover()
     recovered = db.get(int(crashed["id"]))
     recovered_notice = store.db.execute(
-        "SELECT notify_status FROM content_binding WHERE item_id=?", (crashed["id"],)
+        "SELECT status notify_status FROM content_request WHERE item_id=?", (crashed["id"],)
     ).fetchone()["notify_status"]
     check("第三次抓取崩溃恢复为失败", recovered["status"] == "failed")
     check("第三次通知崩溃恢复为未知且不自动重发", recovered_notice == "unknown")
@@ -427,7 +427,7 @@ async def main() -> int:
     report_item, _ = db.enqueue("https://example.com/report-backoff", "self", "auto")
     db.create_share_report(int(report_item["id"]), "汇报内容")
 
-    async def fail_report(_text: str, _kind: str = "share", _cap=None):
+    async def fail_report(_text: str, _kind: str = "share", _cap=None, *, target_conv: str):
         return False
 
     pet.deliver_content_report = fail_report  # type: ignore[method-assign]
@@ -441,7 +441,7 @@ async def main() -> int:
     unknown_item = db.enqueue_auto_new("https://example.com/report-unknown", "web")
     db.create_share_report(int(unknown_item["id"]), "可能已送达的内容")
 
-    async def unknown_report(_text: str, _kind: str = "share", _cap=None):
+    async def unknown_report(_text: str, _kind: str = "share", _cap=None, *, target_conv: str):
         raise DeliveryUnknown("对端已接收但回包丢失")
 
     pet.deliver_content_report = unknown_report  # type: ignore[method-assign]
@@ -636,8 +636,8 @@ async def main() -> int:
 
     def notification_binding():
         return _notify_store.db.execute(
-            "SELECT notify_status,notify_attempts,request_generation,request_text "
-            "FROM content_binding WHERE item_id=? AND conv=?",
+            "SELECT status notify_status,attempts notify_attempts,id request_generation,request_text "
+            "FROM content_request WHERE item_id=? AND conv=? ORDER BY id DESC",
             (notify_item["id"], notify_conv),
         ).fetchone()
 

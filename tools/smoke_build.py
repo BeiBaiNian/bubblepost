@@ -22,7 +22,7 @@ def main() -> int:
     shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
     for name in (
         ".env.example", "README.md", "docs/family.example.md", "LICENSE",
-        "requirements-auth.txt", "requirements-qq.txt", "docker-compose.yml",
+        "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")

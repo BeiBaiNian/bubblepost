@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import itertools
 import os
 import sys
 import tempfile
@@ -23,10 +24,11 @@ PORT = 5797
 BOT = "10003"
 OWNER = "10001"
 GROUP = "111222333"
+MESSAGE_IDS = itertools.count(1)
 
 
 def post(event: dict) -> int:
-    body = json.dumps(event, ensure_ascii=False).encode()
+    body = json.dumps({"message_id": next(MESSAGE_IDS), **event}, ensure_ascii=False).encode()
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     c.request("POST", "/", body=iter([body[:30], body[30:]]),
               headers={"Content-Type": "application/json"}, encode_chunked=True)
@@ -51,6 +53,8 @@ async def main() -> int:
 
     sent: list[tuple[str, dict]] = []
     def fake_api(action: str, payload: dict) -> dict:
+        if action == "get_login_info":
+            return {"status": "ok", "data": {"user_id": BOT}}
         if action.startswith("send_"):
             sent.append((action, payload))
         return {"status": "ok"}

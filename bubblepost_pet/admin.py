@@ -37,6 +37,7 @@ from .content_admin import ContentFilters, selected_versions
 from .content_store import CONTENT_PAGE_SIZE, item_version
 from .content_auth import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES, AuthError
 from .content_service import normalize_source
+from .conversation import chat_route
 from .memory_compression import CompressionError, MemoryCompression
 from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
@@ -294,7 +295,7 @@ class AdminServer:
                 # 保留同源 POST 的校验能力，同时避免将查询串中的管理 token 用作 Referer。
                 path = urllib.parse.urlsplit(self.path).path
                 self.send_header("Referrer-Policy", "strict-origin" if path == "/memory" or
-                                 path.startswith("/memory/compress") else "no-referrer")
+                                 path.startswith("/memory/compress") or path == "/content" else "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
                 if urllib.parse.urlsplit(self.path).path.startswith("/qq/verify"):
@@ -485,7 +486,7 @@ class AdminServer:
                 if not self._auth(params):
                     self._reject_unread_post("403")
                     return
-                if u.path.startswith("/memory/compress/"):
+                if u.path.startswith("/memory/compress/") or u.path == "/content/preview":
                     if not self._same_origin():
                         self._reject_unread_post("请求来源校验失败")
                         return
@@ -501,7 +502,10 @@ class AdminServer:
                     if not secrets.compare_digest(csrf, outer.panel_csrf.encode("ascii")):
                         self._send("表单校验失败，请刷新页面。", 403)
                         return
-                    self._compression(u.path.removeprefix("/memory/compress/"), params, form)
+                    if u.path == "/content/preview":
+                        self._content_preview(form)
+                    else:
+                        self._compression(u.path.removeprefix("/memory/compress/"), params, form)
                     return
                 if u.path == "/qq/action":
                     if not self._same_origin() or not secrets.compare_digest(self.headers.get("X-QQ-CSRF", "").encode("utf-8"), outer.qq_csrf.encode("ascii")):
@@ -1547,7 +1551,7 @@ class AdminServer:
 <p class="muted">这是投递副本，不是 Agent 的阅读资料。编辑文案不会修改原内容，也不会让汇报进入后续追问。</p>
 <div class="content-detail-toolbar"><div class="content-toolbar-group">{actions[0]}</div><div class="content-toolbar-group content-toolbar-main">{''.join(actions[1:])}</div></div></div>
 <div class="card"><div class="card-title">投递信息</div><div class="content-kv">
-<div><span>记录 ID</span><b>#{report_id}</b></div><div><span>目标会话</span><b>{_esc(report.get('conv'))}</b></div>
+<div><span>记录 ID</span><b>#{report_id}</b></div><div><span>目标会话</span><b>{_esc(report.get('target_conv') or '尚未核实')} · {_esc(report.get('route') or '未绑定')}</b></div>
 <div><span>尝试次数</span><b>{int(report.get('attempts') or 0)}</b></div><div><span>创建时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report.get('created_at') or 0)))}</b></div>
 <div><span>发送时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['sent_at']))) if float(report.get('sent_at') or 0) else '尚未确认发送'}</b></div>
 <div><span>下次重试</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['next_retry_at']))) if status == 'pending' and float(report.get('next_retry_at') or 0) else '无计划'}</b></div></div>
@@ -1585,6 +1589,21 @@ class AdminServer:
 <input type="hidden" name="id" value="{report_id}"><label>汇报文案<textarea name="text" required maxlength="60000" class="content-original-edit">{_esc(str(report.get('text') or ''))}</textarea></label>
 <div class="content-form-actions"><button type="submit">保存文案</button><a class="btn btn-outline" href="/content/report/view?id={report_id}&{q}">取消</a></div></form></div>"""
                 self._send(self._page("编辑汇报", body))
+
+            def _content_preview(self, form):
+                conv = (form.get("conv") or [""])[0].strip()
+                question = (form.get("question") or [""])[0].strip()
+                if not (chat_route(conv) or re.fullmatch(r"(?:private|group):[^\s:]{1,128}", conv)) or not 0 < len(question) <= 2000:
+                    self._send("请输入完整会话标识和 1 至 2000 字的问题。", 400)
+                    return
+                service = outer.pet.content
+                result = service.select_evidence(question, conv, touch=False)
+                evidence = result.direct or result.context or "本轮没有选取文章资料。"
+                if not service.still_visible(result, conv):
+                    evidence, result.citation = "资料已更新，请重新预览。", ""
+                body = (f"<div class='card'><h2>检索预览</h2><p>{_esc(conv)}</p>"
+                        f"<pre class='content-fulltext'>{_esc(evidence)}</pre><p>{_esc(result.citation)}</p></div>")
+                self._send(self._page("检索预览", body))
 
             def _content_get(self, flash: str = "", params=None):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
@@ -1688,6 +1707,11 @@ class AdminServer:
 <div class="card"><div class="card-title">站点授权</div>
 <p class="muted">需要登录或人工验证时，任务会暂停并提示。由本人在官方登录页完成操作，凭据加密保存，不会进入聊天或模型。</p>
 <p><a class="btn btn-outline" href="/content/auth?{q}">管理站点授权 →</a></p></div>
+<div class="card"><div class="card-title">会话检索预览</div>
+<form method="post" action="/content/preview?{q}" class="content-form">
+<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
+<label>会话<input name="conv" placeholder="private:onebot:机器人QQ:对方QQ" required></label>
+<label>问题<input name="question" maxlength="2000" required></label><button>预览原文与出处</button></form></div>
 <div class="card"><div class="card-title">允许来源</div>
 <form method="post" action="/content/source/add?{q}" class="content-add">
 <select name="kind"><option value="url">精确链接</option><option value="prefix">链接前缀</option><option value="domain">网站域名</option></select>
@@ -1922,7 +1946,7 @@ class AdminServer:
                         entries.append(f"<li>#{item_id} {_esc(title)}</li>")
                         hidden.append(f"<input type='hidden' name='selected' value='{item_id}:{version}'>")
                     body = f"""<div class="card"><div class="card-title">确认删除 {len(selected)} 条内容</div>
-<ul>{''.join(entries)}</ul><p>将移除每条内容的原文、分块、所有会话绑定和单项分享。记忆、日记、日报原稿和已发送的消息保留。</p>
+<ul>{''.join(entries)}</ul><p>将删除所选版本的原文、分块、所有会话绑定及关联的问答、记忆、日记、压缩草稿和汇报。含有该文的混合摘要会整条删除，待发回复会取消。已送达的 QQ 消息由客户端保存。</p>
 <form method="post" action="/content/item/delete?{q}" class="content-actions">{''.join(hidden)}
 <a class="btn btn-outline" href="/content?{q}#content-records">取消</a><button class="btn btn-danger-ghost">确认删除</button></form></div>"""
                     self._send(self._page("内容", body))

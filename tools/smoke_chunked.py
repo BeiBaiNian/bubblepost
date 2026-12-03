@@ -36,12 +36,14 @@ async def main() -> int:
     pet.send = adapter.send
 
     sent: list[tuple[str, dict]] = []
-    adapter._api = lambda a, p: (sent.append((a, p)) or {"status": "ok"})  # type: ignore[assignment]
+    adapter._api = lambda a, p: ({"data": {"user_id": 10003}} if a == "get_login_info" else
+                                 sent.append((a, p)) or {"status": "ok"})  # type: ignore[assignment]
 
     task = asyncio.create_task(adapter.run(pet))
     await asyncio.sleep(0.6)
 
     event = {
+        "self_id": 10003, "message_id": 1,
         "post_type": "message",
         "message_type": "private",
         "user_id": 10001,

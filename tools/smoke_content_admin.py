@@ -74,6 +74,24 @@ def main() -> int:
 
     item_id = int(item["id"])
     page = get(f"/content?{token}")
+    preview_csrf = re.search(r'action="/content/preview[^"]*"[^>]*>\s*'
+                             r'<input type="hidden" name="csrf" value="([^"]+)"', page)[1]
+    def preview(conv, csrf):
+        values = urllib.parse.urlencode({"conv": conv, "question": "原始标题第一段", "csrf": csrf})
+        req = urllib.request.Request(f"{base}/content/preview?{token}", data=values.encode(), headers={"Origin": base})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            check("预览使用 no-store", response.headers.get("Cache-Control") == "no-store")
+            return response.read().decode()
+
+    visible = preview("private:A", preview_csrf)
+    check("预览显示本会话分块与出处", "原始正文第一段" in visible and "原文分块 1" in visible)
+    check("另一会话的预览没有原文", "原始正文第一段" not in preview("group:B", preview_csrf))
+    try:
+        preview("private:A", "invalid")
+    except urllib.error.HTTPError as exc:
+        check("预览拒绝无效表单凭据", exc.code == 403)
+    else:
+        check("预览拒绝无效表单凭据", False)
     check("列表具有内容查看编辑入口", f"/content/item/view?id={item_id}" in page
           and f"/content/item/edit?id={item_id}" in page)
     check("列表具有汇报查看编辑入口", f"/content/report/view?id={report_id}" in page
@@ -192,9 +210,7 @@ def main() -> int:
     check("清理多个绑定和单项分享", not store.db.execute(
         "SELECT 1 FROM content_binding WHERE item_id IN (?,?)", early[1:3]).fetchone()
         and not store.db.execute("SELECT 1 FROM content_report WHERE kind='share'").fetchone())
-    daily = db.list_reports()[0]
-    check("日报保留原稿并说明内容已删除", "内容已删除" in get(f"/content/report/view?id={daily['id']}&{token}")
-          and daily["text"] == "日报原稿")
+    check("含已删文章的日报原稿一并清除", not db.list_reports())
     duplicate = post(f"/content/item/delete?{query}", {"selected": day_selected[:2]})
     check("重复提交显示实际零删除", "已删除 0 条，跳过 2 条" in duplicate)
     # 86 new items + 3 survivors = 89. Remove all 29 remaining on the last page.

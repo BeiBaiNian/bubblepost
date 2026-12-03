@@ -8,8 +8,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import faulthandler
+import json
 import os
 import signal
+import sqlite3
 import shutil
 import sys
 import tempfile
@@ -21,6 +23,8 @@ from .adapters import build_adapter
 from .brain import Brain, _format_ts, build_reply_messages, clean_reply
 from .config import Config
 from .life import Pet
+from .legacy_audit import (LegacyReviewRequired, archived_record, archived_records, audit_legacy_db,
+                           classify_archived, prepare_legacy_copy)
 from .quota import Quota
 from .report import memory_text, quota_text, stats_text
 from .store import STAGE_NAMES, Store
@@ -78,6 +82,10 @@ async def selftest() -> int:
     cfg.memory_isolation = True
     cfg.legacy_memory_recall = False
     store, brain, pet, outbox = _make(cfg)
+    async def deliver_fixture(text: str, conv: str) -> bool:
+        outbox.append(text)
+        return True
+    pet.conv_sender = deliver_fixture
     checks: list[tuple[str, bool, str]] = []
 
     def check(name: str, ok: bool, note: str = "") -> None:
@@ -536,6 +544,32 @@ async def main_async(args: argparse.Namespace) -> int:
         cfg.adapter = args.adapter
     store, brain, pet, outbox = _make(cfg)
 
+    if getattr(args, "legacy_list", None) is not None:
+        print(json.dumps(archived_records(store, args.legacy_list), ensure_ascii=False))
+        return 0
+    if getattr(args, "legacy_classify", None) is not None:
+        if not (args.source_article or args.no_article):
+            raise ValueError("请用 --source-article 指定来源，或用 --no-article 确认与文章无关")
+        print(json.dumps(classify_archived(store, args.legacy_classify, args.source_article or [])))
+        return 0
+    if getattr(args, "legacy_show", None) is not None or getattr(args, "legacy_release", None) is not None:
+        release = args.legacy_release is not None
+        record = archived_record(store, args.legacy_release if release else args.legacy_show,
+                                 release=release, route=args.legacy_account or "")
+        print(json.dumps(record, ensure_ascii=False))
+        return 0
+    if getattr(args, "ingress", ""):
+        print(json.dumps(pet.inbox.maintenance(args.ingress), ensure_ascii=False))
+        return 0
+    if getattr(args, "receipts_after", None) is not None:
+        print(json.dumps(pet.inbox.receipts(args.receipts_after), ensure_ascii=False))
+        return 0
+    if getattr(args, "reading_receipts_after", None) is not None:
+        print(json.dumps(pet.inbox.reading_receipts(args.reading_receipts_after), ensure_ascii=False))
+        return 0
+    if getattr(args, "retry_failed_message", None) is not None:
+        return 0 if pet.inbox.retry_failed(args.retry_failed_message) else 1
+
     if args.state:
         print(pet.describe())
         return 0
@@ -553,13 +587,24 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f"已清理超过 {cfg.stats_retention_days} 天的数据：{removed}")
         return 0
     if args.ask:
-        print(await pet.reply(args.ask, conv="private:cli"))
+        from uuid import uuid4
+        request_id = uuid4().hex
+        pet.content.delivery_route = lambda: "cli"
+
+        async def send_cli(text, conv):
+            if conv != "private:cli":
+                return False
+            outbox.append(text)
+            return True
+
+        pet.conv_sender = send_cli
+        print(await pet.reply(args.ask, conv="private:cli", request_id=request_id))
         # 单次 CLI 没有常驻 worker，链接任务在这里同步驱动到完成并打印通知。
         for _step in range(12):
-            if not pet.content.db.has_user_work("private:cli"):
+            if not pet.content.db.has_user_work("private:cli", request_id):
                 break
             before = len(outbox)
-            busy = await pet.content.run_once(pet)
+            busy = await pet.content.run_once(pet, request_id)
             for notice in outbox[before:]:
                 print(notice)
             if not busy:
@@ -574,12 +619,19 @@ async def main_async(args: argparse.Namespace) -> int:
         return 0
 
     adapter = build_adapter(cfg)
+    pet.content.delivery_route = adapter.delivery_route
     pet.send = adapter.send
     pet.image_sender = getattr(adapter, "send_image", None)
     pet.conv_sender = getattr(adapter, "send_to_conv", None)
     pet.image_conv_sender = getattr(adapter, "send_image_to_conv", None)
     if hasattr(adapter, "peek_target_conv"):
         pet.conv_provider = adapter.peek_target_conv  # type: ignore[assignment]
+    if adapter.name == "onebot" and (args.say or args.sticker or args.think):
+        if not await asyncio.to_thread(adapter._fetch_self):
+            print("无法确认在线的 QQ 账号，请检查 OneBot 登录状态。")
+            return 1
+        pet.owner_provider = adapter.owner_conv
+        pet.route_verifier = adapter.verify_route
 
     qq_channel = None
     if cfg.adapter == "onebot":
@@ -600,9 +652,9 @@ async def main_async(args: argparse.Namespace) -> int:
         if adapter.name in ("onebot", "qq") and not conv:
             print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
             return 1
-        await pet._say(args.say, conv=conv or "private:cli")
-        print("已以宠物身份发出")
-        return 0
+        ok = await pet._say(args.say, conv=conv or "private:cli")
+        print("已以宠物身份发出" if ok else "当前没有可投递的目标或通道确认失败。")
+        return 0 if ok else 1
     if args.sticker:
         conv = ""
         if hasattr(adapter, "peek_target_conv"):
@@ -611,8 +663,8 @@ async def main_async(args: argparse.Namespace) -> int:
             print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
             return 1
         ok = await pet.maybe_sticker(force=True, conv=conv or "private:cli")
-        print("已发送表情包" if ok else "表情包目录里没有图（data/stickers/）")
-        return 0
+        print("已发送表情包" if ok else "未能从图库向当前会话发送表情。")
+        return 0 if ok else 1
     if args.think:
         print(await pet.think_and_act())
         return 0
@@ -714,8 +766,28 @@ def main() -> int:
     p = argparse.ArgumentParser("python -m bubblepost_pet", description="电子宠物鱼")
     p.add_argument("--version", action="version", version=__version__, help="显示当前版本")
     p.add_argument("--selftest", action="store_true", help="离线自检，不需要 API Key")
+    p.add_argument("--check-pg", action="store_true", help="用临时表验证 PostgreSQL TLS、Transit 加密和会话隔离")
     p.add_argument("--adapter", choices=["console", "telegram", "onebot"], help="覆盖 ADAPTER")
     p.add_argument("--ask", type=str, help="对宠物说一句，打印回复")
+    legacy = p.add_mutually_exclusive_group()
+    legacy.add_argument("--audit-legacy-db", type=Path, metavar="SQLite路径", help="只读清点指定旧库的阅读来源与派生资料")
+    legacy.add_argument("--export-deletions", type=Path, nargs=2, metavar=("源库", "新清单"), help="导出文章删除的随机编号")
+    legacy.add_argument("--restore-reading-copy", type=Path, nargs=3, metavar=("备份", "最新清单", "新副本"),
+                        help="从同一份库的备份重放文章删除，成功后发布独立新副本")
+    legacy.add_argument("--prepare-legacy-copy", type=Path, nargs=2, metavar=("源库", "新副本"), help="在独立新副本隔离旧上下文")
+    legacy.add_argument("--legacy-list", type=int, metavar="起始序号", help="列出副本中待核对及已恢复的旧记录")
+    legacy.add_argument("--legacy-classify", type=int, metavar="序号", help="确认待复核存档的文章来源")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--source-article", type=int, action="append", help="关联的文章编号，可重复指定")
+    source.add_argument("--no-article", action="store_true", help="确认这条存档与文章无关")
+    legacy.add_argument("--legacy-show", type=int, metavar="序号", help="在管理终端查看一条旧记录的完整原文及原归属")
+    legacy.add_argument("--legacy-release", type=int, metavar="序号", help="将已核对的旧记录恢复到原会话和范围")
+    p.add_argument("--legacy-account", metavar="通道:机器人账号", help="恢复无账号归属的旧记录时指定已核实的账号")
+    p.add_argument("--ingress", choices=("pause", "status", "resume"),
+                   help="停收、查看受理序号与在途数量，或恢复接收 OneBot 消息")
+    p.add_argument("--receipts-after", type=int, help="按受理序号列出后续最多 200 条回执")
+    p.add_argument("--reading-receipts-after", type=int, help="按阅读请求序号列出后续最多 200 条投递状态")
+    p.add_argument("--retry-failed-message", type=int, help="重新发送明确失败的已保存回复")
     p.add_argument("--play", action="store_true", help="让它自己玩一局")
     p.add_argument("--diary", action="store_true", help="让它写一篇日记")
     p.add_argument("--state", action="store_true", help="打印当前状态")
@@ -731,9 +803,39 @@ def main() -> int:
     p.add_argument("--persona", nargs="?", const="", default=None,
                    help="不带值=列出人格模板；带名字=切换人格")
     args = p.parse_args()
-    if args.selftest:
-        return asyncio.run(selftest())
-    return asyncio.run(main_async(args))
+    if args.check_pg:
+        try:
+            from .pg_conversation import PrivateStoreError, check_configured_services
+        except ImportError:
+            p.exit(1, "请先安装 requirements-pg.txt 中的可选依赖。\n")
+        try:
+            print(json.dumps(check_configured_services(), ensure_ascii=False))
+        except PrivateStoreError as exc:
+            p.exit(1, f"PG 验证失败：{exc}\n")
+        return 0
+    try:
+        if args.export_deletions or args.restore_reading_copy:
+            from .restore_readings import export_erasures, restore_copy
+            result = export_erasures(*args.export_deletions) if args.export_deletions else restore_copy(*args.restore_reading_copy)
+            print(json.dumps(result))
+            return 0
+        if args.audit_legacy_db:
+            print(json.dumps(audit_legacy_db(args.audit_legacy_db), ensure_ascii=False))
+            return 0
+        if args.prepare_legacy_copy:
+            print(json.dumps(prepare_legacy_copy(*args.prepare_legacy_copy), ensure_ascii=False))
+            return 0
+        if args.selftest:
+            return asyncio.run(selftest())
+        return asyncio.run(main_async(args))
+    except LegacyReviewRequired as exc:
+        p.exit(2, f"{exc}\n")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if any(flag is not None for flag in (args.audit_legacy_db, args.prepare_legacy_copy, args.legacy_list,
+                                             args.legacy_show, args.legacy_release, args.legacy_classify,
+                                             args.export_deletions, args.restore_reading_copy)):
+            p.exit(1, f"旧库操作失败：{exc}\n")
+        raise
 
 
 if __name__ == "__main__":

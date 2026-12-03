@@ -17,7 +17,13 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
+
+from . import article_dependencies as dependencies
+from .legacy_audit import LegacyReviewRequired, isolate_context, needs_context_review
+from .conversation import chat_route, qualify_legacy, shared_scope
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state (
@@ -41,6 +47,7 @@ CREATE TABLE IF NOT EXISTS memory (
 CREATE TABLE IF NOT EXISTS diary (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     ts    REAL NOT NULL,
+    conv  TEXT NOT NULL DEFAULT 'journal',
     text  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memory_compression_draft (
@@ -100,9 +107,12 @@ CREATE TABLE IF NOT EXISTS quota_cache (
     value TEXT NOT NULL,
     ts    REAL NOT NULL
 );
+"""
+CONTENT_ITEM_SCHEMA = """
 CREATE TABLE IF NOT EXISTS content_item (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    canonical_url TEXT NOT NULL UNIQUE,
+    canonical_url TEXT NOT NULL,
+    source_scope  TEXT NOT NULL,
     platform      TEXT NOT NULL DEFAULT 'web',
     title         TEXT NOT NULL DEFAULT '',
     author        TEXT NOT NULL DEFAULT '',
@@ -120,8 +130,11 @@ CREATE TABLE IF NOT EXISTS content_item (
     created_at    REAL NOT NULL,
     updated_at    REAL NOT NULL,
     fetched_at    REAL NOT NULL DEFAULT 0,
-    summarized_at REAL NOT NULL DEFAULT 0
+    summarized_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(canonical_url, source_scope)
 );
+"""
+SCHEMA += CONTENT_ITEM_SCHEMA + """
 CREATE TABLE IF NOT EXISTS content_chunk (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id  INTEGER NOT NULL,
@@ -153,6 +166,8 @@ CREATE TABLE IF NOT EXISTS content_report (
     kind          TEXT NOT NULL,
     period        TEXT NOT NULL,
     conv          TEXT NOT NULL DEFAULT 'self',
+    route         TEXT NOT NULL DEFAULT 'unverified',
+    target_conv   TEXT NOT NULL DEFAULT '',
     item_ids_json TEXT NOT NULL DEFAULT '[]',
     text          TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'pending',
@@ -163,6 +178,43 @@ CREATE TABLE IF NOT EXISTS content_report (
     last_error    TEXT NOT NULL DEFAULT '',
     UNIQUE(kind, period, conv)
 );
+CREATE TABLE IF NOT EXISTS content_request (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id TEXT NOT NULL,
+    item_id INTEGER NOT NULL,
+    conv TEXT NOT NULL,
+    route TEXT NOT NULL,
+    request_text TEXT NOT NULL,
+    requested_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_notify_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    UNIQUE(parent_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_content_request_queue ON content_request(route,status,next_notify_at,id);
+CREATE INDEX IF NOT EXISTS idx_content_request_item ON content_request(item_id,conv,id);
+CREATE TABLE IF NOT EXISTS message_receipt (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    conv TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    work_attempts INTEGER NOT NULL DEFAULT 0,
+    next_try_at REAL NOT NULL DEFAULT 0,
+    reply TEXT NOT NULL DEFAULT '',
+    sticker TEXT NOT NULL DEFAULT '',
+    received_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(account,conv,upstream)
+);
+CREATE INDEX IF NOT EXISTS idx_message_receipt_queue ON message_receipt(account,status,id);
+CREATE TABLE IF NOT EXISTS ingress_control (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    paused INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO ingress_control(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS content_auth_account (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     provider           TEXT NOT NULL UNIQUE,
@@ -263,6 +315,21 @@ def scope_of(conv: str) -> str:
     return head if head in MEMORY_SCOPES else "self"
 
 
+class StoreConnection(sqlite3.Connection):
+    """Allow existing short writes to participate in a larger synchronous business transaction."""
+
+    atomic_depth = 0
+
+    def commit(self):
+        if self.atomic_depth == 0:
+            super().commit()
+
+    def __exit__(self, *exc):
+        if self.atomic_depth:
+            return False
+        return super().__exit__(*exc)
+
+
 class Store:
     def __init__(
         self,
@@ -271,6 +338,7 @@ class Store:
         isolation: bool = True,
         legacy_recall: bool = False,
         history_keep: int = 200,
+        isolate_old_context: bool = False,
     ) -> None:
         self.path = path
         self.isolation = bool(isolation)
@@ -279,14 +347,29 @@ class Store:
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self._reading_sources = ContextVar("reading_sources", default=())
+        self.db = sqlite3.connect(path, check_same_thread=False, factory=StoreConnection)
         self.db.row_factory = sqlite3.Row
         with self._lock:
+            review = needs_context_review(self.db)
+            if review and not isolate_old_context:
+                self.db.close()
+                raise LegacyReviewRequired(
+                    "旧阅读内容可能已进入聊天和共享记忆。请先用 --audit-legacy-db 只读清点，"
+                    "用 --prepare-legacy-copy 源库 新副本 在副本上隔离并复核旧资料。"
+                )
             self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.execute("PRAGMA synchronous=NORMAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA secure_delete=ON")
             self.db.executescript(SCHEMA)
-            self._migrate()
-            self.db.commit()
+            with self.atomic():
+                self._migrate()
+                if isolate_old_context:
+                    isolate_context(self.db)
+                dependencies.install(self.db)
+                if not self.db.execute("SELECT 1 FROM state WHERE key='account_conversations_v1'").fetchone():
+                    self._migrate_delivery_accounts()
+                    self.db.execute("INSERT INTO state(key,value) VALUES('account_conversations_v1','1')")
         self._seed()
 
     # ---------- 迁移 ----------
@@ -298,6 +381,8 @@ class Store:
         if "conv" not in mem_cols:
             self.db.execute("ALTER TABLE memory ADD COLUMN conv TEXT NOT NULL DEFAULT ''")
         his_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(history)")}
+        if "conv" not in {r["name"] for r in self.db.execute("PRAGMA table_info(diary)")}:
+            self.db.execute("ALTER TABLE diary ADD COLUMN conv TEXT NOT NULL DEFAULT 'journal'")
         if "conv" not in his_cols:
             self.db.execute("ALTER TABLE history ADD COLUMN conv TEXT NOT NULL DEFAULT ''")
         binding_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_binding)")}
@@ -308,7 +393,18 @@ class Store:
         item_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_item)")}
         if item_cols and "generation" not in item_cols:
             self.db.execute("ALTER TABLE content_item ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        if item_cols and "source_scope" not in item_cols:
+            self._migrate_article_sources()
         report_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(content_report)")}
+        receipt_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(message_receipt)")}
+        if "work_attempts" not in receipt_cols:
+            self.db.execute("ALTER TABLE message_receipt ADD COLUMN work_attempts INTEGER NOT NULL DEFAULT 0")
+        if "next_try_at" not in receipt_cols:
+            self.db.execute("ALTER TABLE message_receipt ADD COLUMN next_try_at REAL NOT NULL DEFAULT 0")
+        if "route" not in report_cols:
+            self.db.execute("ALTER TABLE content_report ADD COLUMN route TEXT NOT NULL DEFAULT 'unverified'")
+        if "target_conv" not in report_cols:
+            self.db.execute("ALTER TABLE content_report ADD COLUMN target_conv TEXT NOT NULL DEFAULT ''")
         if report_cols and "attempts" not in report_cols:
             self.db.execute("ALTER TABLE content_report ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         if report_cols and "next_retry_at" not in report_cols:
@@ -349,6 +445,87 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_history_conv ON history(conv, id)"
         )
 
+    def _migrate_article_sources(self) -> None:
+        # The original URL constraint must be replaced, so an anonymous reread can
+        # coexist with an older copy of unknown provenance, preserving its IDs.
+        with self.atomic():
+            sequence = self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='content_item'").fetchone()
+            self.db.execute("ALTER TABLE content_item RENAME TO content_item_legacy")
+            self.db.execute(CONTENT_ITEM_SCHEMA)
+            fields = ",".join(r["name"] for r in self.db.execute("PRAGMA table_info(content_item_legacy)"))
+            self.db.execute(
+                f"INSERT INTO content_item({fields},source_scope) SELECT {fields},"
+                "CASE WHEN status='queued' AND text='' AND fetched_at=0 THEN 'anonymous' ELSE 'legacy' END "
+                "FROM content_item_legacy"
+            )
+            self.db.execute("DROP TABLE content_item_legacy")
+            if sequence:
+                updated = self.db.execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='content_item'", (sequence[0],)
+                )
+                if not updated.rowcount:
+                    self.db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('content_item',?)", (sequence[0],))
+            self.db.execute("CREATE INDEX idx_content_item_status ON content_item(status,next_retry_at,id)")
+            self.db.execute("CREATE INDEX idx_content_item_created ON content_item(created_at,id)")
+            self.db.execute(
+                "INSERT INTO content_request(parent_id,item_id,conv,route,request_text,requested_at,status,attempts,"
+                "next_notify_at,last_error) SELECT 'legacy:'||item_id||':'||conv,item_id,conv,"
+                "CASE conv WHEN 'private:console' THEN 'console' WHEN 'private:cli' THEN 'cli' ELSE 'unverified' END,"
+                "request_text,requested_at,CASE notify_status WHEN 'sending' THEN 'unknown' ELSE notify_status END,"
+                "notify_attempts,next_notify_at,last_error FROM content_binding WHERE origin='user'"
+            )
+
+    def _migrate_delivery_accounts(self) -> None:
+        # An independently recorded delivery account can identify this request or
+        # receipt. It cannot establish ownership of other historical messages.
+        for account, old in self.db.execute("SELECT DISTINCT account,conv FROM message_receipt").fetchall():
+            new = qualify_legacy(old, "onebot:" + account)
+            if new and new != old:
+                self.db.execute("UPDATE message_receipt SET conv=? WHERE account=? AND conv=?", (new, account, old))
+        rows = self.db.execute("SELECT DISTINCT item_id,route,conv FROM content_request").fetchall()
+        for item_id, route, old in rows:
+            new = qualify_legacy(old, route)
+            if not new or new == old:
+                continue
+            self.db.execute(
+                "INSERT OR IGNORE INTO content_binding(item_id,conv,origin,requested_at,last_referenced_at,is_current) "
+                "SELECT item_id,?,origin,requested_at,last_referenced_at,0 FROM content_binding WHERE item_id=? AND conv=?",
+                (new, item_id, old),
+            )
+            self.db.execute("UPDATE content_request SET conv=? WHERE item_id=? AND route=? AND conv=?",
+                            (new, item_id, route, old))
+        for report_id, route, old in self.db.execute("SELECT id,route,target_conv FROM content_report").fetchall():
+            new = qualify_legacy(old, route)
+            if new and new != old:
+                self.db.execute("UPDATE content_report SET target_conv=?,conv=? WHERE id=?",
+                                (new, shared_scope(route), report_id))
+
+    @contextmanager
+    def atomic(self):
+        """A short, synchronous transaction. Nested callers share the outer commit."""
+        with self._lock:
+            with self.db:
+                if self.db.atomic_depth == 0 and not self.db.in_transaction:
+                    self.db.execute("BEGIN IMMEDIATE")
+                self.db.atomic_depth += 1
+                try:
+                    yield
+                finally:
+                    self.db.atomic_depth -= 1
+
+    @contextmanager
+    def reading_from(self, item_ids):
+        token = self._reading_sources.set(tuple(set(self._reading_sources.get()).union(item_ids)))
+        try:
+            yield
+        finally:
+            self._reading_sources.reset(token)
+
+    def link_reading(self, table, record_id):
+        item_ids = self._reading_sources.get()
+        if item_ids:
+            dependencies.link(self.db, table, record_id, item_ids)
+
     def _seed(self) -> None:
         with self._lock:
             for k, v in DEFAULT_STATE.items():
@@ -360,7 +537,9 @@ class Store:
     # ---------- 状态 ----------
     def state(self) -> dict[str, Any]:
         with self._lock:
-            rows = self.db.execute("SELECT key, value FROM state").fetchall()
+            rows = self.db.execute("SELECT key,value FROM state WHERE key NOT IN "
+                                   "('content_url_tag_key','content_database_identity','content_legacy_review_through',"
+                                   "'account_conversations_v1')").fetchall()
         out: dict[str, Any] = {}
         for r in rows:
             v = r["value"]
@@ -385,12 +564,12 @@ class Store:
         scope = scope_of(conv)
         if conv in ("self", "journal", "legacy"):
             scope = conv
-        with self._lock:
-            self.db.execute(
+        with self._lock, self.db:
+            row = self.db.execute(
                 "INSERT INTO memory(ts, kind, text, weight, scope, conv) VALUES(?,?,?,?,?,?)",
                 (time.time(), kind, text[:2000], weight, scope, conv),
             )
-            self.db.commit()
+            self.link_reading("memory", row.lastrowid)
 
     def recall(self, query: str, limit: int = 6, conv: str = "") -> list[str]:
         return [text for _ts, text in self._recall(query, limit, conv)]
@@ -410,10 +589,15 @@ class Store:
         conv = (conv or "").strip()
         q = set(_tokens(query))
         params: list[Any] = []
-        if not self.isolation:
-            where = "1=1"
+        route = chat_route(conv)
+        if route:
+            # Old global-recall settings cannot grant another bot's private text.
+            where = "(conv=? OR (scope='self' AND conv IN (?, 'self') AND (conv<>'self' OR kind IN ('play','study','sticker','feed','rest'))))"
+            params.extend((conv, shared_scope(route)))
+        elif not self.isolation:
+            where = "conv NOT GLOB '*:onebot:*' AND conv NOT GLOB '*:telegram:*'"
         else:
-            conds = ["scope='self'"]
+            conds = ["(scope='self' AND conv='self')"]
             if conv:
                 conds.append("conv=?")
                 params.append(conv)
@@ -422,7 +606,7 @@ class Store:
             where = "(" + " OR ".join(conds) + ")"
         with self._lock:
             rows = self.db.execute(
-                f"SELECT ts, text, weight FROM memory WHERE {where} "
+                f"SELECT ts, text, weight FROM memory WHERE ({where}) AND {dependencies.without_readings('memory')} "
                 "ORDER BY ts DESC LIMIT 400",
                 params,
             ).fetchall()
@@ -454,11 +638,11 @@ class Store:
         with self._lock:
             return int(self.db.execute(sql, params).fetchone()["c"])
 
-    def memory_scopes(self) -> list[dict[str, Any]]:
+    def memory_scopes(self, conv: str = "") -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
                 "SELECT scope, conv, COUNT(*) n, MAX(ts) last FROM memory "
-                "GROUP BY scope, conv ORDER BY n DESC"
+                "WHERE (?='' OR conv=?) GROUP BY scope, conv ORDER BY n DESC", (conv, conv)
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -468,12 +652,15 @@ class Store:
             self.db.commit()
             return cur.rowcount > 0
 
-    def recent_memories(self, limit: int = 10, scope: str | None = None) -> list[dict[str, Any]]:
+    def recent_memories(self, limit: int = 10, scope: str | None = None, conv: str = "") -> list[dict[str, Any]]:
         sql = "SELECT ts, kind, scope, conv, text FROM memory"
         params: list[Any] = []
         if scope:
             sql += " WHERE scope=?"
             params.append(scope)
+        if conv:
+            sql += (" AND " if scope else " WHERE ") + "conv=? AND " + dependencies.without_readings("memory")
+            params.append(conv)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(max(1, limit))
         with self._lock:
@@ -481,17 +668,19 @@ class Store:
         return [dict(r) for r in rows]
 
     # ---------- 日记 / 收藏 ----------
-    def add_diary(self, text: str) -> None:
-        with self._lock:
-            self.db.execute(
-                "INSERT INTO diary(ts, text) VALUES(?,?)", (time.time(), text[:4000])
+    def add_diary(self, text: str, conv: str = "journal") -> None:
+        with self._lock, self.db:
+            row = self.db.execute(
+                "INSERT INTO diary(ts,text,conv) VALUES(?,?,?)", (time.time(), text[:4000], conv)
             )
-            self.db.commit()
+            self.link_reading("diary", row.lastrowid)
 
-    def recent_diary(self, limit: int = 5) -> list[str]:
+    def recent_diary(self, limit: int = 5, conv: str = "journal") -> list[str]:
         with self._lock:
             rows = self.db.execute(
-                "SELECT ts, text FROM diary ORDER BY ts DESC LIMIT ?", (limit,)
+                f"SELECT text FROM diary WHERE conv IN (?,?) AND {dependencies.without_readings('diary')} "
+                "ORDER BY ts DESC LIMIT ?",
+                (conv, shared_scope(chat_route(conv)), limit),
             ).fetchall()
         return [r["text"] for r in rows]
 
@@ -515,32 +704,34 @@ class Store:
         self, role: str, text: str, conv: str = "legacy", ts: float | None = None
     ) -> None:
         conv = (conv or "legacy").strip() or "legacy"
-        with self._lock:
-            self.db.execute(
+        with self._lock, self.db:
+            row = self.db.execute(
                 "INSERT INTO history(ts, role, text, conv) VALUES(?,?,?,?)",
                 (time.time() if ts is None else float(ts), role, text[:4000], conv),
             )
+            self.link_reading("history", row.lastrowid)
             self.db.execute(
                 "DELETE FROM history WHERE conv=? AND id NOT IN "
                 "(SELECT id FROM history WHERE conv=? ORDER BY id DESC LIMIT ?)",
                 (conv, conv, self.history_keep),
             )
-            self.db.commit()
 
-    def history(self, turns: int = 12, conv: str = "") -> list[dict[str, Any]]:
+    def history(self, turns: int = 12, conv: str = "", *, for_model: bool = False) -> list[dict[str, Any]]:
         conv = (conv or "").strip()
         if not conv:
             return []
         n = max(1, turns) * 2
+        reading_filter = " AND " + dependencies.without_readings("history") if for_model else ""
         with self._lock:
-            if self.isolation:
+            if self.isolation or chat_route(conv):
                 rows = self.db.execute(
-                    "SELECT role, text, ts FROM history WHERE conv=? ORDER BY id DESC LIMIT ?",
+                    f"SELECT role, text, ts FROM history WHERE conv=?{reading_filter} ORDER BY id DESC LIMIT ?",
                     (conv, n),
                 ).fetchall()
             else:
                 rows = self.db.execute(
-                    "SELECT role, text, ts FROM history ORDER BY id DESC LIMIT ?", (n,)
+                    "SELECT role,text,ts FROM history WHERE conv NOT GLOB '*:onebot:*' "
+                    f"AND conv NOT GLOB '*:telegram:*'{reading_filter} ORDER BY id DESC LIMIT ?", (n,)
                 ).fetchall()
         return [
             {"role": r["role"], "content": r["text"], "ts": float(r["ts"])}
@@ -602,8 +793,8 @@ class Store:
         ts: float | None = None,
     ) -> None:
         now = float(ts or time.time())
-        with self._lock:
-            self.db.execute(
+        with self._lock, self.db:
+            row = self.db.execute(
                 "INSERT INTO event(ts, day, kind, conv, scene, chars, detail) "
                 "VALUES(?,?,?,?,?,?,?)",
                 (
@@ -616,7 +807,7 @@ class Store:
                     (detail or "")[:200],
                 ),
             )
-            self.db.commit()
+            self.link_reading("event", row.lastrowid)
 
     def event_summary(self, since: float) -> dict[str, Any]:
         with self._lock:

@@ -151,14 +151,18 @@ async def check(temp: str, logs: io.StringIO) -> None:
             first = await asyncio.to_thread(post, port, event)
             await asyncio.wait_for(started.wait(), 5)
             waiting = await asyncio.to_thread(post, port, lifecycle)
-            assert first != waiting and "stage=queued depth=1" in log_for(waiting)
-            assert "stage=dequeued" not in log_for(waiting)
+            assert first != waiting and "stage=queued" in log_for(waiting)
+            for _ in range(50):
+                if "reason=non_message" in log_for(waiting):
+                    break
+                await asyncio.sleep(0.01)
+            assert "reason=non_message" in log_for(waiting), "慢聊天阻塞独立通道事件"
             resume.set()
             await asyncio.wait_for(adapter.queue.join(), 5)
         assert "stage=skipped reason=non_message" in log_for(waiting)
         assert "stage=send_result action=send_private_msg outcome=ok" in log_for(first)
         row = store.db.execute("SELECT ts FROM history WHERE conv=? AND role='user' ORDER BY id DESC LIMIT 1",
-                               ("private:" + OWNER,)).fetchone()
+                               ("private:onebot:800000000002:" + OWNER,)).fetchone()
         assert row and abs(float(row["ts"]) - event_ts) < 0.001, "原始消息时间未保留"
 
         assert "reason=duplicate" in await deliver(event)

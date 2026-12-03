@@ -119,6 +119,10 @@ async def test_isolation(cfg: Config, tmp: str) -> None:
         sent.append(text)
 
     pet = Pet(cfg, store, brain, send)  # type: ignore[arg-type]
+    async def send_to_conv(text: str, conv: str) -> bool:
+        await send(text)
+        return True
+    pet.conv_sender = send_to_conv
     pet.conv_provider = lambda: "private:A"
 
     await pet.reply("私聊A暗号 alphamark", scene="private", conv="private:A")

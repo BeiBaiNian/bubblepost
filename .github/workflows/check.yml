@@ -29,6 +29,7 @@ jobs:
           python tools/smoke_group.py
           python tools/smoke_content.py
           python tools/smoke_content_edge.py
+          python tools/smoke_rag_transition.py
           python tools/smoke_auth.py
           python tools/smoke_content_admin.py
           python tools/smoke_napcat_client.py
@@ -39,6 +40,20 @@ jobs:
           python tools/smoke_build.py
       - name: Build the deployment archive without changing the version
         run: python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz --no-bump
+
+  pg-recovery:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore encrypted conversation records to a new PostgreSQL database
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16
+          python -m pip install -r requirements-pg.txt
+          PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_recovery.py
 
   android:
     runs-on: ubuntu-latest

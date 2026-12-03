@@ -372,12 +372,12 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
     )
     base += SCENE_HINT.get(scene, "")
     fam = getattr(cfg, "family", None) or {}
-    if fam:
-        who = "、".join(f"{name}（QQ {qq}）" for qq, name in fam.items())
-        base += f"\n你的家人：{who}。说到他们时用这个称呼，不要说 QQ 号。\n"
+    share_family = fam and (scene == "private" or getattr(cfg, "family_in_group", True))
+    if share_family:
+        base += "\n你的家人：" + "、".join(fam.values()) + "。说到他们时用这些称呼。\n"
     if speaker:
         base += f"\n现在正在跟你说话的是「{speaker}」。\n"
-    if fam and (scene == "private" or getattr(cfg, "family_in_group", True)):
+    if share_family:
         bg = read_text(getattr(cfg, "family_file", "") or "")
         if bg:
             base += "\n" + bg + "\n"
