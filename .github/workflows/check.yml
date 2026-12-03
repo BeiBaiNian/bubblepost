@@ -63,9 +63,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      # ubuntu-latest ships a complete Android SDK. setup-android used to reinstall it,
+      # but its default "tools" package no longer exists in the SDK repository, so the
+      # step failed before any code was compiled. Use the runner image sdkmanager.
       - name: Install Android SDK 35
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$manager" ]; then
+            echo "sdkmanager not found at $manager; the preinstalled SDK layout changed" >&2
+            exit 1
+          fi
+          yes | "$manager" --licenses > /dev/null || true
+          "$manager" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Test and build the Android app
         working-directory: android
         run: bash ./gradlew testDebugUnitTest assembleDebug
