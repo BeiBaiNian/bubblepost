@@ -15,7 +15,7 @@
 - 白名单内自主阅读、内容归纳、主人私聊分享与每日汇总。
 - 宠物数值、作息、主动行为、日记和自定义人格。
 - OpenCode Go 本地与官方额度统计。
-- 响应式管理面板支持按会话和记忆类型组合筛选。桌面侧栏、手机页头可直接打开 QQ 通道。
+- 记忆管理页可按会话和类型筛选长期记忆，打开详情，也可分页查看对话历史和日记。首页和记忆页显示当前存储后端。桌面侧栏和手机页头可直接打开 QQ 通道。
 - 在记忆页勾选记录，点「压缩记忆」核对范围与模型。也可选当前筛选的所有页。生成预览后可展开原文、跳过整组，再确认替换。草稿一小时内有效，期间来源被改动时须重新预览。
 - Kotlin Android 客户端：安全连接、Keystore 凭据、同源 WebView、系统文件选择与 QQ 登录桥接。
 - OneBot/NapCat、Telegram 与终端接入；NapCat 统一启动、面板扫码/快速登录和限频掉线恢复。
@@ -54,6 +54,25 @@ ADMIN_TOKEN=<自行生成的随机令牌>
 
 打开 `http://127.0.0.1:5800/?token=<你的令牌>`。公网部署应使用 HTTPS 或 SSH 隧道，不要直接暴露 NapCat WebUI、扫码页面或 OneBot 管理接口。
 
+### PostgreSQL 管理面板
+
+常规服务和独立面板都读取 `BP_STORAGE_BACKEND`。默认值 `sqlite` 使用 `DB_PATH`。已有加密 PG 导入库时，保留上面的面板设置，在 `.env` 填写连接信息和与导入数据匹配的 keyring 路径。
+
+```ini
+BP_STORAGE_BACKEND=postgres
+BP_PG_DSN_FILE=/path/to/postgres-dsn.txt
+BP_PG_KEYRING_FILE=/path/to/keyring.json
+```
+
+DSN 文件内是一行 libpq 连接参数，如 `host=127.0.0.1 port=5432 dbname=bubblepost user=应用角色`。也可直接设置 `BP_PG_DSN`。首次准备空库时，先建立 `bubblepost_v1` 表结构，再导入密钥编号和加密数据。已有导入库可以直接启动。[初始化 SQL](deploy/01_init.sql) · [配置示例](.env.example)
+
+```sh
+python -m pip install -r requirements-pg.txt
+python -m bubblepost_pet --panel-only
+```
+
+登录后，在「记忆管理」核对 PG 库名和 schema。旧记录标记为「待核对归属」时，管理员可以查看原文，常规聊天召回只读取已放行记录。编辑此类记忆的正文或会话字段会保留复核标记。要运行聊天适配器和后台任务，使用常规入口 `python -m bubblepost_pet`。
+
 ## NapCat 统一启动与 QQ 登录
 
 Windows 使用 NapCat.Shell 和官方 QQNT 时，先启动 NapCat，启用 OneBot HTTP 服务，并将事件上报地址指向 BubblePost 的监听端口。在 `.env` 中设置 `ADAPTER=onebot`，核对 `ONEBOT_API`、`ONEBOT_LISTEN_PORT` 和两端的 `ONEBOT_TOKEN`，然后运行 `python -m bubblepost_pet`。如需从面板管理 QQ 登录，再设置 `NAPCAT_MANAGED=true`、`NAPCAT_WEBUI_URL` 和 `NAPCAT_WEBUI_TOKEN_FILE`。字段示例见 [.env.example](.env.example)。
@@ -73,15 +92,15 @@ docker compose up -d --build bubblepost
 
 NapCat WebUI 与 OneBot 不发布主机端口；管理面板默认仅绑定 `127.0.0.1`，公网访问应通过 HTTPS 反向代理。QQ 数据、NapCat 配置与 BubblePost 数据均持久化。`NAPCAT_IMAGE` 可指定 NapCat 镜像，生产环境应在验证后固定版本或 digest，不要盲目追随 `latest`。
 
-应用容器工作目录是 `/app`，默认 `DB_PATH=data/bubblepost-pet.db` 解析为 `/app/data/bubblepost-pet.db`。`./data` 相对于 Compose 项目目录；BubblePost 使用 UID/GID `10001:10001`，已有数据库、授权密钥和私人资源需具备相应访问权限。NapCat 的 `data/napcat/qq`、`config`、`plugins` 单独绑定到其容器目录，不要把全部数据递归改成同一所有者。
+应用容器工作目录是 `/app`。SQLite 模式的默认库位于 `/app/data/bubblepost-pet.db`。PG 模式使用容器可达的数据库地址，DSN 文件和 keyring 须挂载到配置指定的容器内路径，并允许应用用户读取。Compose 保留 `./data:/app/data` 用于个人资源和库外凭据。BubblePost 的 UID/GID 为 `10001:10001`。NapCat 的 `qq`、`config`、`plugins` 各自挂载。
 
 源码升级必须构建包含新代码的镜像。仅重启现有镜像可用 `docker compose restart bubblepost`；修改 `.env` 后须用 `docker compose up -d bubblepost` 让环境重新注入。当前面板“重启应用”仍调用 systemd，Compose 部署请使用终端命令。
 
 迁移前使用 SQLite Backup API 或停写后的一致副本，保留尚未 checkpoint 的 WAL；运行中依次复制 `.db/-wal/-shm` 不能保证一致。标准升级保留 `.env` 和运行数据，不包含删卷、`down -v` 或恢复旧数据库。
 
-过渡版在 SQLite 提交 QQ 消息后确认受理，按机器人、会话和上游消息编号去重。维护时用 `python -m bubblepost_pet --ingress pause` 停收，`--ingress status` 查看最后受理序号和在途数，`--receipts-after 0` 分页核对回执。新消息在停收期间返回 HTTP 503。明确失败的回复可用 `--retry-failed-message 序号` 重新投递，结果未知的先核对 QQ 客户端。恢复接收使用 `--ingress resume`。
+应用在配置的业务库提交 QQ 消息后确认受理，按机器人、会话和上游消息编号去重。维护时用 `python -m bubblepost_pet --ingress pause` 停收，`--ingress status` 查看最后受理序号和在途数，`--receipts-after 0` 分页核对回执。新消息在停收期间返回 HTTP 503。明确失败的回复可用 `--retry-failed-message 序号` 重新投递，结果未知的先核对 QQ 客户端。恢复接收使用 `--ingress resume`。
 
-升级前可用 `python -m bubblepost_pet --audit-legacy-db /实际路径/旧库.db` 只读清点。旧版 QQ 记录可能缺少机器人编号，阅读摘要也可能留在聊天和共享记忆里。遇到需要复核的库，应用会在改写前停下。`--prepare-legacy-copy 源库 新副本` 生成独立副本。测试实例指向副本后，用 `--legacy-list 0` 列出存档，`--legacy-show 序号` 查原文。`--legacy-classify 序号 --source-article 文章编号` 登记来源，可重复指定文章。核实与任何文章均无关时使用 `--no-article`。核对会话归属后可用 `--legacy-release 序号 --legacy-account onebot:机器人QQ` 恢复聊天、记忆或日记。
+升级旧 SQLite 库前可用 `python -m bubblepost_pet --audit-legacy-db /实际路径/旧库.db` 只读清点。旧版 QQ 记录可能缺少机器人编号，阅读摘要也可能留在聊天和共享记忆里。遇到需要复核的库，应用会在改写前停下。`--prepare-legacy-copy 源库 新副本` 生成独立副本。测试实例指向副本后，用 `--legacy-list 0` 列出存档，`--legacy-show 序号` 查原文。`--legacy-classify 序号 --source-article 文章编号` 登记来源，可重复指定文章。核实与任何文章均无关时使用 `--no-article`。核对会话归属后可用 `--legacy-release 序号 --legacy-account onebot:机器人QQ` 恢复聊天、记忆或日记。
 
 在「设置 → QQ 通道」可查看 NapCat/OneBot 状态、展示或刷新二维码、取消本次扫码、选择历史会话快速登录、设置自动登录账号和受控重启。掉线后先等待 NapCat 自身重连，超过宽限期才按冷却时间和每小时上限执行恢复；快速登录失败才转入扫码。原始 WebUI token、签名凭据和二维码内容不进入业务数据库、诊断或日志。设备锁、新设备验证和短信验证仍由本人在官方流程中完成。
 
@@ -113,7 +132,7 @@ HTTP 不再禁用输入框或验证页，但 HTTP 传输本身未加密，数据
 
 每实例保存一个账号，改用另一账号前会要求明确确认。已有账号在线时不能验证新密码或自动切换；请本人在 NapCat/QQ 官方入口退出后再试。清除保存凭据需要确认，同时取消旧任务，但不退出 QQ、不删除 NapCat 历史票据。候选凭据最长保留 10 分钟；初始密码请求至少间隔 30 秒，连续 3 次明确密码拒绝后冷却 15 分钟，冷却跨服务重启保留。
 
-`DB_PATH` 指向的现有 SQLite 库新增 `qq_login_credential` 表，保存 AES-GCM 密文以及 revision/冷却状态，事务更新失败会保留旧值。QQ 号和可用于 NapCat 登录的密码摘要均在密文中，原始密码不落盘。随机主密钥单独位于数据库父目录 `qq-login-master.key`，不存入数据库；锁文件位于 `qq-login/`。Linux 密钥为 0600、锁目录为 0700，Windows 新文件使用当前用户专用 ACL。密钥缺失、损坏或写入失败不会生成替代密钥或明文降级。
+`qq_login_credential` 在配置的业务库保存 QQ 凭据信封和冷却状态。PG 模式通过同一加密存储读写，SQLite 模式使用 `DB_PATH`。QQ 号和可用于 NapCat 登录的密码摘要均在密文中，原始密码不落盘。QQ 凭据的独立主密钥位于 `DB_PATH` 的父目录，文件名为 `qq-login-master.key`，不存入数据库；锁文件位于 `qq-login/`。Linux 密钥为 0600、锁目录为 0700，Windows 新文件使用当前用户专用 ACL。密钥缺失、损坏或写入失败不会生成替代密钥或明文降级。
 
 上一版 `qq-login/account.enc` 与 `state.json` 会在首次登录操作时校验并事务导入当前数据库，原件保留；已有数据库记录后不会重新导入旧文件。清除凭据会同时移除这两份旧原件，保留密钥和冷却状态。升级先核验数据源并保存单次一致快照，恢复时数据库与密钥须配套；不改 `DB_PATH`、不替换数据卷、不新增定时备份。关闭功能保留密文，并仍允许管理员清除。
 
@@ -136,15 +155,15 @@ HTTP 不再禁用输入框或验证页，但 HTTP 传输本身未加密，数据
 
 ### 内容与汇报管理
 
+内容详情展示完整原文、摘要、感想和带时间的分块。已读完的内容可编辑标题、作者、主题、摘要、感想与正文。修改正文后会重新计算指纹和分块，新的分块从零计时。只改其他字段时保留原字幕或转写时间戳。
+
+“汇报记录”保存投递、重试和审计所用的独立副本。可查看目标、状态、关联内容及完整文案，也可编辑或删除。编辑保留投递状态，`sending` 期间禁止并发修改，已发送记录只供核对。
+
 ### 删除文章与恢复备份
 
 在“内容记录”按日期或阅读状态勾选文章。确认删除后，应用一次清除该版本的正文、分块、绑定、相关问答、记忆、日记、压缩草稿和汇报。含该文的混合日报会整条删除，待发回复取消，自主阅读跳过已删除的网址。已送达的消息由 QQ 等客户端保存。页面会列出因正在处理、正在投递、版本已变或旧存档来源未核清而跳过的记录。
 
 从先前的 SQLite 备份恢复时，先用 `python -m bubblepost_pet --export-deletions 当前库 新清单` 导出删除记录，在备份之外妥善保存最新清单。`--restore-reading-copy 备份 最新清单 新副本` 把删除记录应用到同库备份，校验后生成可启用的新副本。清单只有库标识、文章随机编号和用于防止自动重收的来源标记。只有来源可核实的最新清单才适合恢复。
-
-内容详情展示完整原文、摘要、感想和带时间的分块。已读完的内容可编辑标题、作者、主题、摘要、感想与正文。修改正文后会重新计算指纹和分块，新的分块从零计时。只改其他字段时保留原字幕或转写时间戳。
-
-“汇报记录”是用于投递、重试和审计的独立副本，不是 Agent 的阅读资料。可查看目标、状态、关联内容和完整文案，也可编辑或删除记录；编辑不改变投递状态，`sending` 中禁止并发修改。已发送记录不会重发，`unknown` 仍需人工确认后才能重试。
 
 ### 本人站点授权（可选）
 
@@ -181,7 +200,7 @@ CONTENT_AUTH_HEADLESS=true
 | `bubblepost_pet/` | Python 包；入口为 `__main__.py` |
 | `bubblepost_pet/admin.py`、`bubblepost_pet/web/` | 管理面板路由、模板、CSS 和浏览器脚本 |
 | `android/` | Kotlin Android 客户端、Gradle 工程和 JVM 测试 |
-| `deploy/` | Compose 构建、配置渲染与启动入口 |
+| `deploy/` | Compose 构建、配置渲染、启动入口和 PG 初始化表结构 |
 | `docker-compose.yml` | NapCat+QQNT 与 BubblePost 单入口部署；不公开 NapCat/OneBot 端口 |
 | `tools/` | 冒烟测试和发布打包工具 |
 | [家庭背景模板](docs/family.example.md) | 可自行填写的家庭背景字段 |
@@ -212,7 +231,9 @@ python tools/smoke_deploy.py
 python tools/smoke_build.py
 ```
 
-应用当前使用 SQLite。开发机具备 PostgreSQL 服务端工具后，安装 `requirements-pg.txt`，运行 `python tools/check_pg_recovery.py` 可在临时 TLS 数据库和模拟 Transit 服务上重跑加密、会话隔离、空库恢复和密钥轮换。接入自己的测试 PG 和 Vault 时，按 [.env.example](.env.example) 配置证书、凭据文件及独立索引密钥，再运行 `python -m bubblepost_pet --check-pg`。该命令使用临时表。测试镜像可用 `docker compose build --build-arg WITH_PG_CHECK=true bubblepost` 构建。
+**加密 PG 业务回归。** 安装 `requirements-pg.txt`，将 `BP_TEST_PG_ADMIN_DSN` 指向允许创建测试数据库的开发实例，运行 `python tools/smoke_pg_panel.py`。脚本创建独立临时库，加载仓库内的初始化 SQL，使用合成密钥验证面板增改删、重连、事务回滚与会话隔离，并在结束时清理该库。
+
+**TLS / Transit 恢复演练。** 开发机具备 PostgreSQL 服务端工具时，运行 `python tools/check_pg_recovery.py` 可复验临时 TLS 数据库、模拟 Transit 服务、空库恢复和密钥轮换。已有专用测试 PG 与 Vault 时，使用 `python -m bubblepost_pet --check-pg` 检查临时表链路。业务面板的启动与 keyring 配置见[PostgreSQL 管理面板](#postgresql-管理面板)。
 
 安装可选的 Playwright 和 Chromium 后，可以离线验证两条浏览器流程。站点授权用例覆盖截图、点击和 Cookie 导出，QQ 登录用例覆盖人工验证弹窗、滑块和后续设备确认。两组测试均使用本地模拟页面。
 
