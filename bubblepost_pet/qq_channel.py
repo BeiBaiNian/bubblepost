@@ -102,6 +102,7 @@ class QQChannel:
         self,
         cfg: Config,
         *,
+        store=None,
         client: Any | None = None,
         onebot_probe: Callable[[], Any] | None = None,
         process_probe: Callable[[], bool] | None = None,
@@ -109,6 +110,7 @@ class QQChannel:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg
+        self.store = store
         self.managed = bool(cfg.napcat_managed or client is not None)
         self.configured = self.managed and bool(cfg.napcat_webui_token or client is not None)
         self.client = client

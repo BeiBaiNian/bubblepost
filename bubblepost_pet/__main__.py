@@ -53,12 +53,15 @@ def _enable_stack_dump_signal() -> bool:
 
 
 def _make(cfg: Config, db: str | None = None) -> tuple[Store, Brain, Pet, list[str]]:
-    store = Store(
-        db or cfg.db_path,
-        isolation=cfg.memory_isolation,
-        legacy_recall=cfg.legacy_memory_recall,
-        history_keep=cfg.history_keep,
-    )
+    options = dict(isolation=cfg.memory_isolation, legacy_recall=cfg.legacy_memory_recall,
+                   history_keep=cfg.history_keep)
+    if db is not None or cfg.storage_backend == "sqlite":
+        store = Store(db or cfg.db_path, **options)
+    elif cfg.storage_backend in ("pg", "postgres", "postgresql"):
+        from .pg_store import PgStore
+        store = PgStore(cfg.pg_dsn, cfg.pg_keyring_file, **options)
+    else:
+        raise ValueError("未知 BP_STORAGE_BACKEND，请使用 postgres 或 sqlite")
     brain = Brain(cfg)
     outbox: list[str] = []
 
@@ -81,7 +84,7 @@ async def selftest() -> int:
     cfg.go_monthly_limit = 0.0
     cfg.memory_isolation = True
     cfg.legacy_memory_recall = False
-    store, brain, pet, outbox = _make(cfg)
+    store, brain, pet, outbox = _make(cfg, cfg.db_path)
     async def deliver_fixture(text: str, conv: str) -> bool:
         outbox.append(text)
         return True
@@ -618,7 +621,26 @@ async def main_async(args: argparse.Namespace) -> int:
         print(await pet.write_diary(conv="private:cli"))
         return 0
 
+    if getattr(args, "panel_only", False):
+        from .admin import AdminServer
+        panel = AdminServer(cfg, store, pet)
+        server = panel.start()
+        if server is None:
+            store.db.close()
+            return 1
+        print(f"[admin] 存储：{store.storage_label}", flush=True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            server.shutdown()
+            server.server_close()
+            panel.qq_channel.close()
+            store.db.close()
+        return 0
+
     adapter = build_adapter(cfg)
+    if adapter.name == "onebot":
+        adapter.pet = pet
     pet.content.delivery_route = adapter.delivery_route
     pet.send = adapter.send
     pet.image_sender = getattr(adapter, "send_image", None)
@@ -636,7 +658,7 @@ async def main_async(args: argparse.Namespace) -> int:
     qq_channel = None
     if cfg.adapter == "onebot":
         from .qq_channel import QQChannel
-        qq_channel = QQChannel(cfg)
+        qq_channel = QQChannel(cfg, store=store)
         if cfg.napcat_managed and not qq_channel.configured:
             print("[qq] NAPCAT_MANAGED=true，但未配置 WebUI token；QQ 面板将显示未配置", flush=True)
 
@@ -768,6 +790,7 @@ def main() -> int:
     p.add_argument("--selftest", action="store_true", help="离线自检，不需要 API Key")
     p.add_argument("--check-pg", action="store_true", help="用临时表验证 PostgreSQL TLS、Transit 加密和会话隔离")
     p.add_argument("--adapter", choices=["console", "telegram", "onebot"], help="覆盖 ADAPTER")
+    p.add_argument("--panel-only", action="store_true", help="仅运行现有管理面板，使用配置的业务数据库")
     p.add_argument("--ask", type=str, help="对宠物说一句，打印回复")
     legacy = p.add_mutually_exclusive_group()
     legacy.add_argument("--audit-legacy-db", type=Path, metavar="SQLite路径", help="只读清点指定旧库的阅读来源与派生资料")

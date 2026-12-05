@@ -48,7 +48,11 @@ class QQPasswordLogin:
         self.channel = channel
         self.cfg = channel.cfg
         self.lock = channel._lock
-        self.credentials = credentials or QQCredentials(Path(self.cfg.db_path), clock=clock)
+        use_pg = getattr(self.cfg, "storage_backend", "sqlite") != "sqlite"
+        store = getattr(channel, "store", None) if use_pg else None
+        if use_pg and store is None and credentials is None:
+            raise ValueError("PG 模式需要已连接的业务存储才能访问 QQ 凭据")
+        self.credentials = credentials or QQCredentials(Path(self.cfg.db_path), clock=clock, store=store)
         self.clock = clock
         self.task = None
         self.inflight = False

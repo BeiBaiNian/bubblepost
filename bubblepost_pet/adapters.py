@@ -373,14 +373,18 @@ class OneBotAdapter:
         self._targets_loaded = True
         if not self.self_id.isascii() or not self.self_id.isdigit():
             return
-        path = self._target_path()
-        if not os.path.isfile(path):
-            path = os.path.join(os.path.dirname(os.path.abspath(self.cfg.db_path)), "onebot_target.json")
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                t = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            return
+        if self.cfg.storage_backend != "sqlite":
+            saved = self.pet.store.get_cache("onebot_target:" + self.self_id) if self.pet else None
+            t = json.loads(saved[0]) if saved else {}
+        else:
+            path = self._target_path()
+            if not os.path.isfile(path):
+                path = os.path.join(os.path.dirname(os.path.abspath(self.cfg.db_path)), "onebot_target.json")
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    t = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return
         if not isinstance(t, dict):
             return
         if t.get("account") != self.self_id:
@@ -396,6 +400,18 @@ class OneBotAdapter:
     def _save_target(self) -> None:
         """保存前先合并磁盘上的旧值，避免把私聊目标写成空。"""
         if not self.self_id.isascii() or not self.self_id.isdigit():
+            return
+        if self.cfg.storage_backend != "sqlite":
+            if self.pet is None:
+                return
+            with self.pet.store.atomic():
+                key = "onebot_target:" + self.self_id
+                saved = self.pet.store.get_cache(key)
+                old = json.loads(saved[0]) if saved else {}
+                self.private_target = self.private_target or old.get("private", {})
+                self.group_targets = dict(old.get("groups", {}), **self.group_targets)
+                self.pet.store.set_cache(key, json.dumps({"account": self.self_id, "private": self.private_target,
+                                                          "groups": self.group_targets}, ensure_ascii=False))
             return
         path = self._target_path()
         old: dict[str, Any] = {}

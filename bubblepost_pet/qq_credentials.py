@@ -47,7 +47,8 @@ def _private(path: Path, *, directory: bool = False) -> None:
 
 
 class QQCredentials:
-    def __init__(self, db_path: Path, *, clock=time.time):
+    def __init__(self, db_path: Path, *, clock=time.time, store=None):
+        self.store = store
         self.db_path = Path(db_path).absolute()
         self.root = self.db_path.parent
         self.directory = self.root / "qq-login"
@@ -58,6 +59,8 @@ class QQCredentials:
         self.clock = clock
 
     def _connect(self, *, readonly=False):
+        if self.store is not None:
+            return self.store.db
         # 凭据模块绝不创建业务库或猜测数据源；建表由 Store 的正常迁移完成。
         if not self.db_path.is_file() or self.db_path.is_symlink():
             raise CredentialError("业务数据库不存在或路径是链接，请先核验数据绑定")
@@ -66,7 +69,7 @@ class QQCredentials:
         try:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qq_login_credential'").fetchone():
                 raise CredentialError("数据库尚未完成 QQ 凭据表升级，请重启更新后的应用")
-            return db
+            return contextlib.closing(db)
         except Exception:
             db.close()
             raise
@@ -107,7 +110,7 @@ class QQCredentials:
                         import fcntl
                         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     try:
-                        with contextlib.closing(self._connect()) as db:
+                        with self._connect() as db:
                             with db:
                                 db.execute("BEGIN IMMEDIATE")
                                 self._db = db
@@ -240,7 +243,7 @@ class QQCredentials:
             _aes()
             if not initialize:
                 # 普通状态轮询只读，不创建凭据目录或进行旧文件迁移。
-                with contextlib.closing(self._connect(readonly=True)) as db:
+                with self._connect(readonly=True) as db:
                     row = db.execute("SELECT state,envelope FROM qq_login_credential WHERE id=1").fetchone()
                 if row:
                     state = self._decode_state(row[0])

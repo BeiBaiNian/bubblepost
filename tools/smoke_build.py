@@ -23,9 +23,11 @@ def main() -> int:
     for name in (
         ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
+        "deploy/01_init.sql",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
+    (project / "deploy" / "private-dump.sql").write_text("-- test fixture\n", encoding="utf-8")
     version_file = project / "bubblepost_pet" / "__init__.py"
     version_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")
     script = project / "tools" / "build_package.py"
@@ -50,6 +52,8 @@ def main() -> int:
     checks.append(("首次正式打包成功", result.returncode == 0, result.stderr[-200:]))
     with tarfile.open(first, "r:gz") as archive:
         markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
+        sql = {name for name in archive.getnames() if name.lower().endswith(".sql")}
+    checks.append(("部署包只含初始化表结构 SQL", sql == {"bubblepost-pet/deploy/01_init.sql"}))
     checks.append(("部署包只含公开 Markdown", markdown == {
         "bubblepost-pet/README.md", "bubblepost-pet/docs/family.example.md",
     }))

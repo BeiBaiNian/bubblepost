@@ -17,7 +17,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
 
@@ -278,6 +278,7 @@ STAGE_NAMES = {1: "鱼苗", 2: "小鱼", 3: "肥鱼", 4: "大肥鱼"}
 STAGE_XP = {1: 0, 2: 120, 3: 450, 4: 1200}
 
 MEMORY_SCOPES = ("self", "journal", "private", "group", "legacy")
+CONTEXT_TABLES_FOR_PANEL = ("memory", "history", "diary")
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
 
@@ -331,6 +332,35 @@ class StoreConnection(sqlite3.Connection):
 
 
 class Store:
+    storage_label = "SQLite"
+
+    def admin_memories(self):
+        return nullcontext()
+
+    def admin_memory(self, mid):
+        with self._lock:
+            return self.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+
+    def admin_record_page(self, table, page, size):
+        if table not in CONTEXT_TABLES_FOR_PANEL:
+            raise ValueError("未知的记忆分类")
+        with self._lock:
+            total = self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            page = max(1, min(page, (total + size - 1) // size))
+            rows = self.db.execute(f"SELECT * FROM {table} ORDER BY id DESC LIMIT ? OFFSET ?",
+                                   (size, (page - 1) * size)).fetchall()
+            return total, page, rows
+
+    def admin_update_memory(self, mid, conv, scope, kind, weight, text):
+        with self._lock, self.db:
+            self.db.execute("UPDATE memory SET conv=?,scope=?,kind=?,weight=?,text=? WHERE id=?",
+                            (conv, scope, kind, weight, text[:2000], mid))
+
+    def admin_delete_memories(self, ids):
+        with self.atomic():
+            for mid in ids:
+                self.delete_memory(mid)
+
     def __init__(
         self,
         path: str,
@@ -587,7 +617,23 @@ class Store:
         if limit <= 0:
             return []
         conv = (conv or "").strip()
+        rows = self._recall_candidates(conv)
         q = set(_tokens(query))
+        now = time.time()
+        scored: list[tuple[float, float, str]] = []
+        for r in rows:
+            t = set(_tokens(r["text"]))
+            overlap = len(q & t)
+            age_days = max(0.0, (now - r["ts"]) / 86400.0)
+            recency = 1.0 / (1.0 + age_days * 0.35)
+            score = overlap * 1.2 + recency * float(r["weight"])
+            scored.append((score, float(r["ts"]), r["text"]))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        selected = scored[:limit]
+        selected.sort(key=lambda x: x[1])
+        return [(ts, text) for _score, ts, text in selected]
+
+    def _recall_candidates(self, conv):
         params: list[Any] = []
         route = chat_route(conv)
         if route:
@@ -605,24 +651,11 @@ class Store:
                 conds.append("scope='legacy'")
             where = "(" + " OR ".join(conds) + ")"
         with self._lock:
-            rows = self.db.execute(
+            return self.db.execute(
                 f"SELECT ts, text, weight FROM memory WHERE ({where}) AND {dependencies.without_readings('memory')} "
                 "ORDER BY ts DESC LIMIT 400",
                 params,
             ).fetchall()
-        now = time.time()
-        scored: list[tuple[float, float, str]] = []
-        for r in rows:
-            t = set(_tokens(r["text"]))
-            overlap = len(q & t)
-            age_days = max(0.0, (now - r["ts"]) / 86400.0)
-            recency = 1.0 / (1.0 + age_days * 0.35)
-            score = overlap * 1.2 + recency * float(r["weight"])
-            scored.append((score, float(r["ts"]), r["text"]))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        selected = scored[:limit]
-        selected.sort(key=lambda x: x[1])
-        return [(ts, text) for _score, ts, text in selected]
 
     def memory_count(self, scope: str | None = None, conv: str | None = None) -> int:
         sql = "SELECT COUNT(*) c FROM memory"

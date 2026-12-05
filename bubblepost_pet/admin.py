@@ -260,7 +260,7 @@ class AdminServer:
         self.pet = pet
         if qq_channel is None:
             from .qq_channel import QQChannel
-            qq_channel = QQChannel(cfg)
+            qq_channel = QQChannel(cfg, store=store)
         self.qq_channel = qq_channel
         self.qq_csrf = secrets.token_urlsafe(32)
         self.panel_csrf = secrets.token_urlsafe(32)
@@ -273,7 +273,7 @@ class AdminServer:
                 lambda conv: _conv_label(conv, cfg.family),
             )
 
-    def start(self) -> None:
+    def start(self) -> ThreadingHTTPServer | None:
         if not self.cfg.admin_enabled:
             return
         if not self.cfg.admin_token:
@@ -433,11 +433,15 @@ class AdminServer:
                 elif u.path == "/quota":
                     self._quota(params)
                 elif u.path == "/memory":
-                    self._memory(params)
+                    with outer.store.admin_memories():
+                        self._memory(params)
                 elif u.path == "/memory/detail":
                     self._memory_detail(params)
+                elif u.path == "/memory/records":
+                    self._memory_records(params)
                 elif u.path == "/memory/edit":
-                    self._memory_edit_form(params)
+                    with outer.store.admin_memories():
+                        self._memory_edit_form(params)
                 elif u.path == "/memory/compress":
                     self._compression("view", params, {})
                 elif u.path == "/settings":
@@ -628,7 +632,9 @@ class AdminServer:
                 fam = getattr(outer.cfg, "family", {}) or {}
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 total_mem = 0
-                for r in outer.store.memory_scopes():
+                with outer.store.admin_memories():
+                    scopes = outer.store.memory_scopes()
+                for r in scopes:
                     total_mem += r["n"]
                     label = _conv_label(r["conv"], fam)
                     link = f"/memory?conv={urllib.parse.quote(r['conv'])}&{q}"
@@ -673,6 +679,7 @@ class AdminServer:
 <div class="card"><div class="card-title">OpenCode Go 额度<a href='/quota?{q}' class='muted'>详情 / 刷新官方 →</a></div>
 <div{quota_url}>{quota_summary}</div></div>
 <div class="card"><div class="card-title">记忆分布</div>
+<p class="muted">存储位置：{_esc(outer.store.storage_label)}</p>
 <p class="muted" style="margin-bottom:10px">点击会话名称查看明细</p>
 <table><tr><th>会话</th><th>域</th><th>条数</th><th>最近更新</th></tr>{''.join(rows) or '<tr><td colspan=4 class=muted>暂无数据</td></tr>'}</table></div>
 <div class="card"><div class="card-title">系统操作</div>
@@ -937,6 +944,38 @@ class AdminServer:
                     return [r["kind"] for r in outer.store.db.execute(
                         "SELECT DISTINCT kind FROM memory ORDER BY kind")]
 
+            def _record_links(self):
+                q = _esc(urllib.parse.urlencode({"token": outer.cfg.admin_token}))
+                return (f"<p><a href='/memory?{q}'>长期记忆</a> · "
+                        f"<a href='/memory/records?source=history&amp;{q}'>对话历史</a> · "
+                        f"<a href='/memory/records?source=diary&amp;{q}'>日记</a></p>")
+
+            def _memory_records(self, params):
+                table = params.get("source", [""])[0]
+                titles = {"history": "对话历史", "diary": "日记"}
+                if table not in titles:
+                    self._send("404", 404)
+                    return
+                total, page, rows = outer.store.admin_record_page(table, _memory_page(params), PAGE_SIZE)
+                pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                body = [f"<div class='card'><div class='card-title'>{titles[table]}</div>",
+                        f"<p class='muted'>存储位置：{_esc(outer.store.storage_label)}</p>", self._record_links(),
+                        f"<p>共 {total} 条 · 第 {page}/{pages} 页</p>"]
+                for row in rows:
+                    record = dict(row)
+                    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["ts"]))
+                    role = _esc(record.get("role", ""))
+                    default_conv = "journal" if table == "diary" else "legacy"
+                    conv = _esc(_conv_label(record.get("conv", default_conv), outer.cfg.family))
+                    review = " · 待核对归属" if record.get("pg_visibility") == "review" else ""
+                    body.append(f"<details><summary>#{record['id']} · {when} · {conv} {role}{review}</summary>"
+                                f"<pre class='memory-detail-text'>{_esc(record['text'])}</pre></details>")
+                for label, target in (("上一页", page-1), ("下一页", page+1)):
+                    if 1 <= target <= pages:
+                        q = urllib.parse.urlencode(dict(source=table, page=target, token=outer.cfg.admin_token))
+                        body.append(f" <a class='btn btn-outline' href='/memory/records?{_esc(q)}'>{label}</a>")
+                self._send(self._page(titles[table], "".join(body) + "</div>"))
+
             def _memory(self, params):
                 fam = getattr(outer.cfg, "family", {}) or {}
                 filters = read_memory_filters(params)
@@ -944,13 +983,16 @@ class AdminServer:
                 kind = filters.get("kind", "")
                 where, args = memory_where(filters)
                 with outer.store._lock:
-                    total = outer.store.db.execute("SELECT count(*) FROM memory" + where, args).fetchone()[0]
+                    if not filters:
+                        total, page, rows = outer.store.admin_record_page("memory", _memory_page(params), PAGE_SIZE)
+                    else:
+                        total = outer.store.db.execute("SELECT count(*) FROM memory" + where, args).fetchone()[0]
+                        page = min(_memory_page(params), max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE))
+                        rows = outer.store.db.execute(
+                            "SELECT * FROM memory" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                            [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                        ).fetchall()
                     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-                    page = min(_memory_page(params), total_pages)
-                    rows = outer.store.db.execute(
-                        "SELECT * FROM memory" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
-                        [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
-                    ).fetchall()
                     scopes = outer.store.memory_scopes()
                     kinds = self._memory_kinds()
                 q = _esc(self._memory_qs(params, page))
@@ -985,6 +1027,8 @@ class AdminServer:
 
                 body = f"""
 {flash_html}<div class="card"><div class="card-title">记忆管理</div>
+<p class="muted">存储位置：{_esc(outer.store.storage_label)}</p>
+{self._record_links()}
 <button type="button" class="btn-outline filter-toggle" aria-expanded="false" aria-controls="memory-filters" onclick="const f=document.getElementById('memory-filters');f.classList.toggle('show');this.setAttribute('aria-expanded',f.classList.contains('show'))">筛选与搜索</button>
 <form method="get" action="/memory" class="filter-bar" id="memory-filters">
 <input type="hidden" name="token" value="{_esc(outer.cfg.admin_token)}">
@@ -1029,8 +1073,7 @@ class AdminServer:
             def _memory_detail(self, params):
                 mid = int((params.get("id") or ["0"])[0] or 0)
                 q = _esc(self._memory_qs(params))
-                with outer.store._lock:
-                    row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+                row = outer.store.admin_memory(mid)
                 if not row:
                     body = f"<div class='card'><div class='card-title'>记忆详情</div><p class='muted'>记忆不存在或已删除。</p><p><a href='/memory?{q}' class='btn btn-outline'>返回记忆列表</a></p></div>"
                     self._send(self._page("记忆详情", body))
@@ -1038,6 +1081,8 @@ class AdminServer:
                 fam = getattr(outer.cfg, "family", {}) or {}
                 when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
                 edit_link = f"/memory/edit?id={mid}&amp;{q}"
+                review = ("<div><span class='memory-meta-label muted'>聊天召回</span><b>待核对归属</b></div>"
+                          if "pg_visibility" in row.keys() and row["pg_visibility"] == "review" else "")
                 body = f"""
 <div class="card">
   <div class="card-title">记忆详情 #{mid}</div>
@@ -1046,6 +1091,7 @@ class AdminServer:
     <div><span class="memory-meta-label muted">会话</span><b>{_esc(_conv_label(row['conv'], fam))}</b></div>
     <div><span class="memory-meta-label muted">记忆类型</span><b>{_esc(memory_kind_label(row['kind']))}</b></div>
     <div><span class="memory-meta-label muted">权重</span><b>{float(row['weight']):g}</b></div>
+    {review}
   </div>
   <pre class="memory-detail-text">{_esc(row['text'])}</pre>
   <div class="memory-detail-actions">
@@ -1058,8 +1104,7 @@ class AdminServer:
             def _memory_edit_form(self, params):
                 mid = int((params.get("id") or ["0"])[0] or 0)
                 q = _esc(self._memory_qs(params))
-                with outer.store._lock:
-                    row = outer.store.db.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+                row = outer.store.admin_memory(mid)
                 if not row:
                     self._send(self._page("编辑", f"<div class='card'><p class='muted'>记忆不存在</p><p><a href='/memory?{q}' class='btn btn-outline'>返回</a></p></div>"))
                     return
@@ -1096,22 +1141,19 @@ class AdminServer:
                 text = (form.get("text") or [""])[0].strip()
                 if mid > 0 and text:
                     scope = conv if conv in ("self", "journal", "legacy") else ("private" if conv.startswith("private:") else "group" if conv.startswith("group:") else "other")
-                    with outer.store._lock, outer.store.db:
-                        outer.store.db.execute(
-                            "UPDATE memory SET conv=?, scope=?, kind=?, weight=?, text=? WHERE id=?",
-                            (conv, scope, kind, weight, text[:2000], mid)
-                        )
+                    outer.store.admin_update_memory(mid, conv, scope, kind, weight, text)
                 self._memory_redirect(params)
 
             def _memory_batch_delete(self, form, params):
-                ids = form.get("ids") or []
-                for raw_id in ids:
+                ids = []
+                for raw_id in form.get("ids") or []:
                     try:
                         mid = int(raw_id)
                         if mid > 0:
-                            outer.store.delete_memory(mid)
+                            ids.append(mid)
                     except (TypeError, ValueError):
                         continue
+                outer.store.admin_delete_memories(ids)
                 self._memory_redirect(params)
 
             def _memory_redirect(self, params):
@@ -2122,6 +2164,7 @@ class AdminServer:
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         print(f"[admin] 管理面板 http://{self.cfg.admin_host}:{self.cfg.admin_port}/?token=***", flush=True)
+        return srv
 
     def _get_custom_commands(self) -> list[dict[str, Any]]:
         row = self.store.db.execute("SELECT value FROM state WHERE key='custom_commands'").fetchone()

@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai
 
 WORKDIR /app
-ARG WITH_PG_CHECK=false
+ARG WITH_PG_CHECK=true
 COPY requirements-qq.txt requirements-pg.txt ./
 RUN if [ "$WITH_PG_CHECK" = true ]; then pip install --no-cache-dir -r requirements-pg.txt; \
     else pip install --no-cache-dir -r requirements-qq.txt; fi
