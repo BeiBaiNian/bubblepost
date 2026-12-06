@@ -428,4 +428,57 @@ BEGIN
   INSERT INTO bubblepost_v1.schema_info (format) VALUES ('bp-pg-rows-v1');
 END
 $bp_ddl$;
+
+-- Run these additive upgrades for both new databases and existing v1 imports.
+CREATE TABLE IF NOT EXISTS bubblepost_v1.context_review (
+  memory_id bigint UNIQUE REFERENCES bubblepost_v1.memory(id) ON DELETE CASCADE,
+  history_id bigint UNIQUE REFERENCES bubblepost_v1.history(id) ON DELETE CASCADE,
+  diary_id bigint UNIQUE REFERENCES bubblepost_v1.diary(id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(memory_id,history_id,diary_id)=1),
+  object_id uuid PRIMARY KEY, row_version bigint NOT NULL CHECK (row_version>0),
+  key_id uuid NOT NULL REFERENCES bubblepost_v1.crypto_key(key_id),
+  wrapped_dek bytea NOT NULL CHECK (octet_length(wrapped_dek)=40),
+  nonce bytea NOT NULL CHECK (octet_length(nonce)=12), ciphertext bytea NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bubblepost_v1.article_index (
+  item_id bigint PRIMARY KEY REFERENCES bubblepost_v1.content_item(id) ON DELETE CASCADE,
+  revision bigint NOT NULL,
+  profile text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','building','ready','failed')),
+  lease uuid, retry_at double precision NOT NULL DEFAULT 0,
+  UNIQUE (item_id,revision),
+  FOREIGN KEY (item_id,revision) REFERENCES bubblepost_v1.content_version(item_id,revision)
+    DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE IF NOT EXISTS bubblepost_v1.article_vector (
+  item_id bigint NOT NULL, revision bigint NOT NULL, profile text NOT NULL,
+  seq integer NOT NULL CHECK (seq>=0), start_char integer NOT NULL CHECK (start_char>=0),
+  end_char integer NOT NULL CHECK (end_char>start_char),
+  PRIMARY KEY (item_id,revision,seq,start_char),
+  FOREIGN KEY (item_id,revision) REFERENCES bubblepost_v1.article_index(item_id,revision) ON DELETE CASCADE,
+  object_id uuid NOT NULL UNIQUE, row_version bigint NOT NULL CHECK (row_version>0),
+  key_id uuid NOT NULL REFERENCES bubblepost_v1.crypto_key(key_id),
+  wrapped_dek bytea NOT NULL CHECK (octet_length(wrapped_dek)=40),
+  nonce bytea NOT NULL CHECK (octet_length(nonce)=12), ciphertext bytea NOT NULL
+);
+CREATE OR REPLACE FUNCTION bubblepost_v1.queue_article_index() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $bp_index$
+BEGIN
+  IF NEW.status='ready' AND NEW.source_class='anonymous' THEN
+    DELETE FROM bubblepost_v1.article_index WHERE item_id=NEW.id AND revision<>NEW.current_revision;
+    INSERT INTO bubblepost_v1.article_index(item_id,revision) VALUES(NEW.id,NEW.current_revision)
+      ON CONFLICT (item_id) DO NOTHING;
+  ELSE
+    DELETE FROM bubblepost_v1.article_index WHERE item_id=NEW.id;
+  END IF;
+  RETURN NULL;
+END
+$bp_index$;
+CREATE OR REPLACE TRIGGER queue_article_index
+  AFTER INSERT OR UPDATE OF current_revision,status,source_class ON bubblepost_v1.content_item
+  FOR EACH ROW EXECUTE FUNCTION bubblepost_v1.queue_article_index();
+INSERT INTO bubblepost_v1.article_index(item_id,revision)
+  SELECT id,current_revision FROM bubblepost_v1.content_item WHERE status='ready' AND source_class='anonymous'
+  ON CONFLICT (item_id) DO NOTHING;
 COMMIT;

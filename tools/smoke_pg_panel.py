@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -9,19 +10,29 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
-from urllib.request import build_opener, ProxyHandler
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, ProxyHandler
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bubblepost_pet.__main__ import _make
 from bubblepost_pet.admin import AdminServer
 from bubblepost_pet.config import Config
+from bubblepost_pet.content import ContentChunk
 from bubblepost_pet.pg_store import PgStore
+from bubblepost_pet.memory_compression import MemoryCompression
+from bubblepost_pet.qq_credentials import QQCredentials
+from smoke_auth import FakeWorker
+from smoke_memory_compression import Model
+from smoke_rag_transition import ready
 
 
 @contextmanager
@@ -60,7 +71,9 @@ def exercise(cfg):
 
     def page(path, form=None, **params):
         url = base + path + "?" + urlencode(dict(params, token=cfg.admin_token))
-        with client.open(url, data=urlencode(form, doseq=True).encode() if form else None, timeout=10) as response:
+        request = Request(url, data=urlencode(form, doseq=True).encode() if form else None,
+                          headers={"Origin": base} if form else {})
+        with client.open(request, timeout=10) as response:
             assert response.status == 200
             return html.unescape(response.read().decode("utf-8"))
 
@@ -68,7 +81,14 @@ def exercise(cfg):
         page("/memory/add", dict(conv="group:1", text="held memory", kind="chat", weight=1))
         held = store.admin_record_page("memory", 1, 10)[2][0]
         assert held["pg_visibility"] == "review" and "held memory" in page("/memory/detail", id=held["id"])
-        page("/memory/update", dict(id=held["id"], conv=first, text="edited held memory", kind="chat", weight=2))
+        edit = dict(id=held["id"], conv=held["conv"], text="edited held memory", kind="chat", weight=2)
+        page("/memory/update", edit)
+        try:
+            page("/memory/update", dict(edit, conv=first))
+        except HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("ordinary edit changed original ownership")
         assert store.admin_memory(held["id"])["pg_visibility"] == "review"
         page("/memory/add", dict(conv=first, text="fresh <memory>", kind="chat", weight=1))
         total, _, entries = store.admin_record_page("memory", 1, 10)
@@ -139,6 +159,7 @@ def exercise(cfg):
         assert "revision" in server.qq_channel.password.credentials.status(initialize=True)
         page("/memory/batch-delete", {"ids": [mid, held["id"]]})
         assert store.admin_record_page("memory", 1, 10)[0] == 0
+        exercise_review(store, server, page, cfg)
         assert not Path(cfg.db_path).exists()
         wrong = Path(cfg.pg_keyring_file).with_name("wrong-index.json")
         keys = json.loads(Path(cfg.pg_keyring_file).read_text(encoding="utf-8"))
@@ -157,21 +178,158 @@ def exercise(cfg):
         store.db.close()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("schema", type=Path, nargs="?",
-                        default=Path(__file__).resolve().parents[1] / "deploy" / "01_init.sql",
-                        help="encrypted schema DDL (defaults to the packaged deploy/01_init.sql)")
-    args = parser.parse_args()
+def exercise_review(store, server, page, cfg):
+    group, other = "group:onebot:10:42", "group:onebot:20:42"
+    store.add_memory("chat", "review fixture", conv="group:42")
+    row = store.admin_record_page("memory", 1, 1)[2][0]
+    mid = row["id"]
+    detail = page("/memory/detail", id=mid)
+    assert "确认归属并放行" in detail
+    csrf = re.search(r'name="csrf" value="([^"]+)"', detail)[1]
+    form = dict(source="memory", id=mid, version=row["pg_version"], csrf=csrf, action="release", destination=group)
+    for bad, status in ((dict(csrf="wrong"), 403), (dict(destination="group:onebot:10:999"), 409),
+                        (dict(version=20), 409)):
+        try:
+            page("/memory/review", dict(form, **bad))
+        except HTTPError as error:
+            assert error.code == status
+        else:
+            raise AssertionError("invalid review was accepted")
+    assert "撤销放行" in page("/memory/review", form)
+    page("/memory/review", form)
+    assert "review fixture" in store.recall("", conv=group) and "review fixture" not in store.recall("", conv=other)
+    released = store.admin_memory(mid)
+    assert released["pg_version"] == row["pg_version"] + 1
+    draft = server.compression.prepare([released], {"selection": "测试"})
+    second = PgStore(cfg.pg_dsn, cfg.pg_keyring_file)
+    try:
+        assert "review fixture" in second.recall("", conv=group)
+        revoke = dict(form, action="revoke", version=released["pg_version"], destination="")
+        page("/memory/review", revoke)
+        page("/memory/review", revoke)
+        assert "review fixture" not in second.recall("", conv=group)
+        assert second.admin_memory(mid)["conv"] == "group:42"
+        assert server.compression.get(draft)["status"] == "conflict"
+        # Correct a bot assignment only after revocation, using the original peer.
+        page("/memory/review", dict(form, version=second.admin_memory(mid)["pg_version"], destination=other))
+        assert "review fixture" in second.recall("", conv=other) and "review fixture" not in second.recall("", conv=group)
+        store.add_memory("chat", "second review fixture", conv=other)
+        sources = [r for r in store.admin_record_page("memory", 1, 10)[2] if r["conv"] == other]
+        model = Model()
+        model.respond = lambda rows: {"proposals": [{"source_ids": [r["id"] for r in rows], "text": "合并后的复核记忆"}]}
+        compression = MemoryCompression(store, model)
+        merged_draft = compression.prepare(sources, {"selection": "合成测试"})
+        compression.start(merged_draft)
+        deadline = time.monotonic() + 8
+        while (details := compression.get(merged_draft))["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert details["status"] == "ready", details["error"]
+        assert compression.confirm(merged_draft, [details["groups"][0]["id"]]) == {"removed": 2, "inserted": 1}
+        merged = second.admin_record_page("memory", 1, 1)[2][0]
+        assert merged["pg_reviewable"] and "合并后的复核记忆" in second.recall("", conv=other)
+        assert not second.admin_memory(mid) and "合并后的复核记忆" not in second.recall("", conv=group)
+        page("/memory/review", dict(form, id=merged["id"], version=merged["pg_version"], action="revoke"))
+        assert "合并后的复核记忆" not in second.recall("", conv=other)
+        store.add_history("user", "review history", "private:91")
+        store.add_diary("review journal", "legacy")
+        # Earlier SQLite diary exports had no conv field at all.
+        with store.db:
+            raw, = store.db.query("SELECT * FROM bubblepost_v1.diary ORDER BY id DESC LIMIT 1")
+            legacy = store.db.keys.open("diary", raw)
+            legacy.pop("conv")
+            store.db._save("diary", legacy, raw)
+        for table, dest, marker in (("history", "private:onebot:10:91", "review history"),
+                                    ("diary", "journal:onebot:10", "review journal")):
+            old = store.admin_record_page(table, 1, 1)[2][0]
+            assert marker in page("/memory/records", source=table)
+            fields = dict(form, source=table, id=old["id"], version=old["pg_version"], destination=dest)
+            page("/memory/review", fields)
+            values = second.history(conv=dest) if table == "history" else second.recent_diary(conv=dest)
+            assert marker in str(values)
+            page("/memory/review", dict(fields, action="revoke", version=old["pg_version"] + 1))
+            values = second.history(conv=dest) if table == "history" else second.recent_diary(conv=dest)
+            assert marker not in str(values)
+            if table == "diary":
+                assert "conv" not in second.admin_record_page("diary", 1, 1)[2][0]
+    finally:
+        second.db.close()
+    print("PASS: ownership review, stale forms, idempotency, draft invalidation and revocation after confirmed compression")
+
+
+@contextmanager
+def fixture_config(schema, model_dir=""):
     with TemporaryDirectory(prefix="bp-panel-test-") as tmp:
         key_id = str(uuid4())
         keyring = Path(tmp) / "keyring.json"
         keyring.write_text(json.dumps(dict(format="bubblepost-local-keyring/v1", key_id=key_id,
             wrapping_key_base64=base64.b64encode(secrets.token_bytes(32)).decode(),
             index_key_base64=base64.b64encode(secrets.token_bytes(32)).decode())), encoding="utf-8")
-        with database(args.schema, key_id) as dsn:
-            cfg = Config(storage_backend="postgres", pg_dsn=dsn, pg_keyring_file=str(keyring),
+        with database(schema, key_id) as dsn:
+            yield Config(storage_backend="postgres", pg_dsn=dsn, pg_keyring_file=str(keyring),
                          db_path=str(Path(tmp) / "unused.db"), go_usage_probe=False, admin_enabled=True,
-                         admin_host="127.0.0.1", admin_port=0, admin_token="synthetic-panel-token")
-            exercise(cfg)
+                         admin_host="127.0.0.1", admin_port=0, admin_token="synthetic-panel-token",
+                         article_model_dir=model_dir)
+
+
+def restart_services(cfg):
+    cfg.content_auth_enabled = True
+    cfg.content_auth_key_file = str(Path(cfg.db_path).with_name("site-master.key"))
+    group, parent = "group:onebot:700:42", "synthetic-restart"
+    url = "https://www.bilibili.com/video/BVfixture"
+    cookies = [dict(name="SESSDATA", value="synthetic-cookie", domain=".bilibili.com", path="/",
+                    secure=True, expires=time.time() + 3600)]
+    store, _, pet, _ = _make(cfg)
+    with closing(store.db):
+        qq = QQCredentials(Path(cfg.db_path), store=store)
+        qq.save("10001", "a" * 32, expected_revision=qq.status(initialize=True)["revision"])
+        auth = pet.content.auth
+        auth.worker_factory = FakeWorker
+        with patch.object(auth, "availability", return_value=(True, "")):
+            session = auth.start("bilibili")
+        auth.session_succeeded(session["id"], cookies)
+        cred_id = auth.db.account("bilibili")["credential_id"]
+        saved = Path(auth.secrets.root) / (cred_id + ".bin")
+        assert b"synthetic-cookie" not in saved.read_bytes()
+        ready(pet.content.db, "https://example.invalid/restart", group, "延迟回执",
+              [ContentChunk(0, "合成投递")], parent=parent)
+        assert pet.content.db.claim_notification("onebot:700", parent, prepare=True)["binding_conv"] == group
+    store, _, pet, _ = _make(cfg)
+    with closing(store.db):
+        qq = QQCredentials(Path(cfg.db_path), store=store)
+        assert qq.read()["password_md5"] == "a" * 32 and qq.status()["uin"] == "10001"
+        qq.forget()
+        auth = pet.content.auth
+        assert "synthetic-cookie" in auth.headers_for(url)["Cookie"]
+        auth.revoke("bilibili")
+        auth.session_succeeded(session["id"], cookies)
+        assert not saved.exists() and auth.db.account("bilibili")["status"] == "revoked"
+        pet.content.db.recover()
+        pet.conv_sender = AsyncMock(return_value=True)
+        pet.content.delivery_route = lambda: "onebot:701"
+        assert not asyncio.run(pet.content.run_once(pet, parent))
+        pet.conv_sender.assert_not_awaited()
+        pet.content.delivery_route = lambda: "onebot:700"
+        with patch.object(pet.content, "render_notification", return_value="原会话测试回执"):
+            assert asyncio.run(pet.content.run_once(pet, parent))
+        assert not asyncio.run(pet.content.run_once(pet, parent))
+        pet.conv_sender.assert_awaited_once_with("原会话测试回执", group)
+    store, _, pet, _ = _make(cfg)
+    with closing(store.db):
+        assert not QQCredentials(Path(cfg.db_path), store=store).status()["saved"]
+        assert not pet.content.auth.headers_for(url) and pet.content.auth.db.account("bilibili")["status"] == "revoked"
+        assert not pet.content.db.claim_notification("onebot:700", parent)
+        assert not Path(cfg.db_path).exists()
+    print("PASS: synthetic QQ credential reuse/forget, site revoke and late callback, restart delivery once to original group")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("schema", type=Path, nargs="?",
+                        default=Path(__file__).resolve().parents[1] / "deploy" / "01_init.sql",
+                        help="encrypted schema DDL (defaults to the packaged deploy/01_init.sql)")
+    args = parser.parse_args()
+    with fixture_config(args.schema) as cfg:
+        exercise(cfg)
+    with fixture_config(args.schema) as cfg:
+        restart_services(cfg)
     print("PASS: PG panel CRUD, ciphertext, reconnect, rollback, concurrent IDs, account isolation and source deletion")

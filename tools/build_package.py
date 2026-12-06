@@ -13,7 +13,7 @@ ARCHIVE_ROOT = "bubblepost-pet"
 REQUIRED_FILES = (
     ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-    "deploy/01_init.sql",
+    "deploy/01_init.sql", "requirements-rag.txt",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",

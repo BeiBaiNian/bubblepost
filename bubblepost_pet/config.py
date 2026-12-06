@@ -179,6 +179,7 @@ class Config:
     storage_backend: str = "sqlite"
     pg_dsn: str = ""
     pg_keyring_file: str = ""
+    article_model_dir: str = ""
     history_turns: int = 12                # 上下文保留轮数
     history_keep: int = 200                # 每个会话最多留多少条历史
     memory_recall: int = 6                 # 每次召回记忆条数
@@ -307,6 +308,7 @@ class Config:
             storage_backend=os.environ.get("BP_STORAGE_BACKEND", "sqlite").strip().lower(),
             pg_dsn=_secret("BP_PG_DSN", "BP_PG_DSN_FILE"),
             pg_keyring_file=os.environ.get("BP_PG_KEYRING_FILE", "").strip(),
+            article_model_dir=os.environ.get("BP_ARTICLE_MODEL_DIR", "").strip(),
             history_turns=max(2, _int("HISTORY_TURNS", 12)),
             history_keep=max(20, _int("HISTORY_KEEP", 200)),
             memory_recall=max(0, _int("MEMORY_RECALL", 6)),

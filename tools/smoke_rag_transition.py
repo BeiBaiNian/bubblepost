@@ -29,8 +29,8 @@ from bubblepost_pet.restore_readings import export_erasures, restore_copy
 from bubblepost_pet.store import Store
 
 
-def ready(db, url, conv, title, chunks, *, kind="webpage", route="onebot:700", parent=""):
-    item, _ = db.enqueue(url, conv, route=route, parent_id=parent)
+def ready(db, url, conv, title, chunks, *, kind="webpage", route="onebot:700", parent="", source_scope="anonymous"):
+    item, _ = db.enqueue(url, conv, route=route, parent_id=parent, source_scope=source_scope)
     task = db.claim_item(parent)
     assert task["id"] == item["id"]
     db.save_fetched(item["id"], platform="web", title=title, author="", text="\n".join(c.text for c in chunks),

@@ -490,7 +490,7 @@ class AdminServer:
                 if not self._auth(params):
                     self._reject_unread_post("403")
                     return
-                if u.path.startswith("/memory/compress/") or u.path == "/content/preview":
+                if u.path.startswith("/memory/compress/") or u.path in ("/content/preview", "/memory/review"):
                     if not self._same_origin():
                         self._reject_unread_post("请求来源校验失败")
                         return
@@ -508,6 +508,8 @@ class AdminServer:
                         return
                     if u.path == "/content/preview":
                         self._content_preview(form)
+                    elif u.path == "/memory/review":
+                        self._review_context(form)
                     else:
                         self._compression(u.path.removeprefix("/memory/compress/"), params, form)
                     return
@@ -950,6 +952,53 @@ class AdminServer:
                         f"<a href='/memory/records?source=history&amp;{q}'>对话历史</a> · "
                         f"<a href='/memory/records?source=diary&amp;{q}'>日记</a></p>")
 
+            def _review_form(self, table, record):
+                if not record.get("pg_reviewable"):
+                    return ""
+                pending = record["pg_visibility"] == "review"
+                action = "release" if pending else "revoke"
+                label = "确认归属并放行" if pending else "撤销放行"
+                q = _esc(urllib.parse.urlencode({"token": outer.cfg.admin_token}))
+                target = ""
+                if pending:
+                    scope = record.get("scope") or str(record.get("conv") or "").partition(":")[0]
+                    if table == "diary" or scope == "journal" or record.get("kind") == "diary":
+                        example = "journal:onebot:机器人QQ"
+                    else:
+                        example = {"private": "private:onebot:机器人QQ:对方QQ", "self": "self:onebot:机器人QQ"}.get(
+                            scope, "group:onebot:机器人QQ:群号")
+                    target = (f'<label>已核实的目标范围 <input name="destination" required maxlength="64" '
+                              f'placeholder="{example}"></label>')
+                return (f'<form method="post" action="/memory/review?{q}">'
+                        f'<p>记录中的会话标识　<code>{_esc(record.get("conv") or "归属未记录")}</code></p>'
+                        f'<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">'
+                        f'<input type="hidden" name="source" value="{table}">'
+                        f'<input type="hidden" name="id" value="{record["id"]}">'
+                        f'<input type="hidden" name="version" value="{record["pg_version"]}">'
+                        f'<input type="hidden" name="action" value="{action}">'
+                        f'{target} <button type="submit">{label}</button></form>')
+
+            def _review_context(self, form):
+                review = getattr(outer.store, "review_context", None)
+                if review is None:
+                    self._send("当前存储没有 PG 旧记录", 404)
+                    return
+                try:
+                    table = form.get("source", [""])[0]
+                    mid = int(form.get("id", ["0"])[0])
+                    version = int(form.get("version", ["0"])[0])
+                    if not (0 < mid < 2**63 and 0 < version < 2**63):
+                        raise ValueError("记录编号或版本无效")
+                    review(table, mid, version, form.get("action", [""])[0], form.get("destination", [""])[0])
+                except ValueError as error:
+                    self._send(self._page("归属复核", f"<p>{_esc(str(error))}</p>"), 409)
+                    return
+                path = "/memory/detail" if table == "memory" else "/memory/records"
+                q = urllib.parse.urlencode(dict(token=outer.cfg.admin_token, source=table, id=mid))
+                self.send_response(303)
+                self.send_header("Location", f"{path}?{q}")
+                self.end_headers()
+
             def _memory_records(self, params):
                 table = params.get("source", [""])[0]
                 titles = {"history": "对话历史", "diary": "日记"}
@@ -969,7 +1018,8 @@ class AdminServer:
                     conv = _esc(_conv_label(record.get("conv", default_conv), outer.cfg.family))
                     review = " · 待核对归属" if record.get("pg_visibility") == "review" else ""
                     body.append(f"<details><summary>#{record['id']} · {when} · {conv} {role}{review}</summary>"
-                                f"<pre class='memory-detail-text'>{_esc(record['text'])}</pre></details>")
+                                f"<pre class='memory-detail-text'>{_esc(record['text'])}</pre>"
+                                f"{self._review_form(table, record)}</details>")
                 for label, target in (("上一页", page-1), ("下一页", page+1)):
                     if 1 <= target <= pages:
                         q = urllib.parse.urlencode(dict(source=table, page=target, token=outer.cfg.admin_token))
@@ -1094,6 +1144,7 @@ class AdminServer:
     {review}
   </div>
   <pre class="memory-detail-text">{_esc(row['text'])}</pre>
+  {self._review_form("memory", dict(row))}
   <div class="memory-detail-actions">
     <a href="{edit_link}" class="btn">编辑记忆</a>
     <a href="/memory?{q}" class="btn btn-outline">返回列表</a>
@@ -1112,6 +1163,8 @@ class AdminServer:
                 scopes = outer.store.memory_scopes()
                 conv_options = [("", "其他"), (row["conv"], _conv_label(row["conv"], fam))] + [(r["conv"], _conv_label(r["conv"], fam)) for r in scopes if r["conv"] != row["conv"]]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==row['conv'] else ''}>{_esc(l)}</option>" for v, l in conv_options)
+                if "pg_reviewable" in row.keys() and row["pg_reviewable"]:
+                    conv_opts = f"<option selected value='{_esc(row['conv'])}'>{_esc(row['conv'])}（在详情页复核）</option>"
                 body = f"""
 <div class="card"><div class="card-title">编辑记忆 #{mid}</div>
 <form method="post" action="/memory/update?{q}">
@@ -1141,7 +1194,11 @@ class AdminServer:
                 text = (form.get("text") or [""])[0].strip()
                 if mid > 0 and text:
                     scope = conv if conv in ("self", "journal", "legacy") else ("private" if conv.startswith("private:") else "group" if conv.startswith("group:") else "other")
-                    outer.store.admin_update_memory(mid, conv, scope, kind, weight, text)
+                    try:
+                        outer.store.admin_update_memory(mid, conv, scope, kind, weight, text)
+                    except ValueError as error:
+                        self._send(self._page("编辑记忆", f"<p>{_esc(str(error))}</p>"), 409)
+                        return
                 self._memory_redirect(params)
 
             def _memory_batch_delete(self, form, params):
@@ -1477,6 +1534,9 @@ class AdminServer:
                 reflection = str(item.get("reflection") or "")
                 status = str(item.get("status") or "")
                 chunks = outer.pet.content.db.chunks(item_id)
+                index = getattr(outer.pet.content, "article_index", None)
+                index_line = (f"<div><span>文章语义索引</span><b>{_esc(index.status(item_id))}</b></div>"
+                              if index else "")
 
                 def media_time(ms: int) -> str:
                     seconds = max(0, int(ms)) // 1000
@@ -1506,6 +1566,7 @@ class AdminServer:
 <form method="post" action="/content/item/delete-preview?{q}"><input type="hidden" name="selected" value="{item_id}:{item_version(item)}"><button class="btn btn-danger-ghost btn-sm">删除内容</button></form></div></div></div>
 <div class="card"><div class="card-title">内容信息</div><div class="content-kv">
 <div><span>作者</span><b>{_esc(str(item.get('author') or '未知'))}</b></div>
+{index_line}
 <div><span>保存文本</span><b>{len(text)} 字 / {len(chunks)} 个分块</b></div>
 <div><span>创建时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(item.get('created_at') or 0)))}</b></div>
 <div><span>最近更新</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(item.get('updated_at') or 0)))}</b></div></div>

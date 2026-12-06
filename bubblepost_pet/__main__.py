@@ -542,6 +542,34 @@ def _seed_stickers(directory: str) -> None:
 
 async def main_async(args: argparse.Namespace) -> int:
     cfg = Config.from_env()
+    if getattr(args, "index_articles", False):
+        from contextlib import closing
+        from .article_encoder import ArticleEncoder, ModelUnavailable
+        from .pg_article_index import PgArticleIndex
+        from .pg_records import RecordKeys
+        from .pg_store import PgConnection
+        if cfg.storage_backend not in ("postgres", "postgresql", "pg") or not cfg.article_model_dir:
+            print("请先配置 PG 后端和 BP_ARTICLE_MODEL_DIR", file=sys.stderr)
+            return 1
+        encoder = ArticleEncoder(cfg.article_model_dir)
+        try:
+            encoder.load()
+        except ModelUnavailable as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        with closing(PgConnection(cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file))) as db:
+            if not {"article_index", "article_vector"} <= db.columns.keys():
+                print("请先应用 deploy/01_init.sql 升级 PG 表结构", file=sys.stderr)
+                return 1
+            index = PgArticleIndex(db, encoder)
+            while index.build_one():
+                pass
+            counts = index.queue_counts()
+        if not counts:
+            print("当前没有已绑定且可建索引的公开文章。")
+            return 0
+        print("有会话绑定的文章索引", json.dumps(counts, sort_keys=True))
+        return int(any(count for status, count in counts.items() if status != "ready"))
     _seed_stickers(cfg.sticker_dir)
     if args.adapter:
         cfg.adapter = args.adapter
@@ -791,6 +819,7 @@ def main() -> int:
     p.add_argument("--check-pg", action="store_true", help="用临时表验证 PostgreSQL TLS、Transit 加密和会话隔离")
     p.add_argument("--adapter", choices=["console", "telegram", "onebot"], help="覆盖 ADAPTER")
     p.add_argument("--panel-only", action="store_true", help="仅运行现有管理面板，使用配置的业务数据库")
+    p.add_argument("--index-articles", action="store_true", help="处理当前 PG 的文章索引队列并退出")
     p.add_argument("--ask", type=str, help="对宠物说一句，打印回复")
     legacy = p.add_mutually_exclusive_group()
     legacy.add_argument("--audit-legacy-db", type=Path, metavar="SQLite路径", help="只读清点指定旧库的阅读来源与派生资料")

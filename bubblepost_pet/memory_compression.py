@@ -307,6 +307,9 @@ class MemoryCompression:
                 )
                 dependencies.link(self.store.db, "memory", inserted_row.lastrowid,
                                   dependencies.source_ids(self.store.db, "memory", proposal["source_ids"]))
+                inherit_review = getattr(self.store, "inherit_memory_review", None)
+                if inherit_review:
+                    inherit_review(inserted_row.lastrowid, proposal["source_ids"])
                 self.store.db.executemany("DELETE FROM memory WHERE id=?",
                                           [(r["id"],) for r in originals])
                 inserted += 1

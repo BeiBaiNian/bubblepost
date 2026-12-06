@@ -28,6 +28,8 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile
+      args:
+        WITH_ARTICLE_RAG: "${WITH_ARTICLE_RAG:-false}"
     restart: unless-stopped
     depends_on:
       napcat:

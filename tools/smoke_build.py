@@ -23,7 +23,7 @@ def main() -> int:
     for name in (
         ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-        "deploy/01_init.sql",
+        "deploy/01_init.sql", "requirements-rag.txt",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")

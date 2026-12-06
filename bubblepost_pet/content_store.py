@@ -405,16 +405,26 @@ class ContentStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def search_chunks(self, item_id: int, query: str, limit: int = 3) -> list[dict[str, Any]]:
+    def _pg_article_reads(self):
+        check = getattr(self.db, "can_read_persisted_articles", None)
+        return check is not None and check()
+
+    def search_chunks(self, item_id: int, query: str, limit: int = 3, *, conv: str = "") -> list[dict[str, Any]]:
         q = set(_tokens(query))
         def scores():
             after = -1
             while True:
-                with self._lock:
-                    rows = self.db.execute(
-                        "SELECT * FROM content_chunk WHERE item_id=? AND seq>? ORDER BY seq LIMIT 128",
-                        (item_id, after),
-                    ).fetchall()
+                if conv and self._pg_article_reads():
+                    from .pg_article_index import visible_chunks
+                    rows = visible_chunks(self.db, conv, item_id, after)
+                else:
+                    with self._lock:
+                        if conv and not self.visible_item(item_id, conv):
+                            return
+                        rows = self.db.execute(
+                            "SELECT * FROM content_chunk WHERE item_id=? AND seq>? ORDER BY seq LIMIT 128",
+                            (item_id, after),
+                        ).fetchall()
                 if not rows:
                     return
                 for row in rows:
@@ -426,8 +436,13 @@ class ContentStore:
         selected.sort(key=lambda pair: pair[1]["seq"])
         return [row for _score, row in selected]
 
-    def summary_chunks(self, item_id: int) -> list[dict]:
+    def summary_chunks(self, item_id: int, *, conv: str = "") -> list[dict]:
+        if conv and self._pg_article_reads():
+            from .pg_article_index import visible_chunks
+            return visible_chunks(self.db, conv, item_id, ends=True)
         with self._lock:
+            if conv and not self.visible_item(item_id, conv):
+                return []
             rows = self.db.execute(
                 "SELECT * FROM content_chunk WHERE item_id=? AND seq IN "
                 "((SELECT MIN(seq) FROM content_chunk WHERE item_id=?),"
@@ -447,6 +462,13 @@ class ContentStore:
 
     def visible_titles(self, conv: str):
         after = 0
+        if self._pg_article_reads():
+            from .pg_article_index import visible_articles
+            while rows := visible_articles(self.db, conv, after):
+                for row in rows:
+                    yield {k: row[k] for k in ("id", "title", "generation")}
+                after = rows[-1]["id"]
+            return
         while True:
             with self._lock:
                 rows = self.db.execute(
@@ -461,6 +483,10 @@ class ContentStore:
             after = rows[-1]["id"]
 
     def visible_item(self, item_id: int, conv: str) -> dict[str, Any] | None:
+        if self._pg_article_reads():
+            from .pg_article_index import visible_articles
+            rows = visible_articles(self.db, conv, item_id=item_id)
+            return rows[0] if rows else None
         with self._lock:
             row = self.db.execute(
                 "SELECT i.* FROM content_item i WHERE i.id=? AND i.status='ready' AND i.source_scope='anonymous' "
@@ -470,6 +496,9 @@ class ContentStore:
         return self._row(row)
 
     def visible_version(self, item_id: int, conv: str, generation: int) -> bool:
+        if self._pg_article_reads():
+            item = self.visible_item(item_id, conv)
+            return item is not None and item["generation"] == generation
         with self._lock:
             return self.db.execute(
                 "SELECT 1 FROM content_item i WHERE i.id=? AND i.generation=? AND i.status='ready' "

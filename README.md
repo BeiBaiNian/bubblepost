@@ -71,7 +71,13 @@ python -m pip install -r requirements-pg.txt
 python -m bubblepost_pet --panel-only
 ```
 
-登录后，在「记忆管理」核对 PG 库名和 schema。旧记录标记为「待核对归属」时，管理员可以查看原文，常规聊天召回只读取已放行记录。编辑此类记忆的正文或会话字段会保留复核标记。要运行聊天适配器和后台任务，使用常规入口 `python -m bubblepost_pet`。
+登录后，在「记忆管理」核对 PG 库名和 schema。旧记录标记为「待核对归属」时，管理员可以查看原文。核实机器人账号和原聊天对象后，在记忆详情或历史、日记列表逐条放行。该页面也可撤销放行。含已放行来源的记忆经过压缩后，可在合并记录的详情撤销。要运行聊天适配器和后台任务，使用 `python -m bubblepost_pet`。
+
+已有导入库使用新版复核或语义检索前，请在该库执行一次随版本提供的增量 SQL，再重启应用。脚本会补建复核、索引和向量表，可以重复执行，原有业务数据和导入批次继续使用。以下命令读取当前 `psql` 连接配置，请先核对库名。[初始化与升级 SQL](deploy/01_init.sql)
+
+```sh
+psql -d bubblepost -v ON_ERROR_STOP=1 -f deploy/01_init.sql
+```
 
 ## NapCat 统一启动与 QQ 登录
 
@@ -139,6 +145,19 @@ HTTP 不再禁用输入框或验证页，但 HTTP 传输本身未加密，数据
 ## 内容阅读与自主访问
 
 在 QQ 发送公开网页、哔哩哔哩或抖音链接，宠物会先确认接收，再把摘要或问题的答案发回原会话。同一链接的两次提问分别处理。可说“刚才这篇”续问，也可点名本会话读过的旧标题。回复附原文分块编号，有字幕时间时一并显示。同名文章可按回复里的编号选取。
+
+**可选的本地语义检索。** 已升级的 PG 可以按问题查找本会话有权读取的公开文章和字幕。启用时安装 `requirements-rag.txt`，将下列同一模型修订的两个文件放在 `data/models/bge-small-zh-v1.5/` 下，保留文件名 `tokenizer.json` 和 `model_quantized.onnx`。加载时自动核验 SHA-256，编码在本机 CPU 完成。[分词器](https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/75c43b069aac4d136ba6bc1122f995fedcfd2781/tokenizer.json) · [量化模型](https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/75c43b069aac4d136ba6bc1122f995fedcfd2781/onnx/model_quantized.onnx)
+
+```ini
+BP_ARTICLE_MODEL_DIR=data/models/bge-small-zh-v1.5
+```
+
+```sh
+python -m pip install -r requirements-rag.txt
+python -m bubblepost_pet --index-articles
+```
+
+正常服务会在阅读队列空闲时建索引。独立面板可以使用上述命令处理队列，再在「设置 → 内容」预览出处。Compose 用户在 `.env` 另设 `WITH_ARTICLE_RAG=true` 并重建应用镜像。清空模型目录配置并重启可关闭语义检索，标题与原文关键词查询仍可用。
 
 管理面板的“设置 → 内容”提供以下能力：
 

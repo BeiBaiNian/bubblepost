@@ -32,6 +32,14 @@ _REF_RE = re.compile(r"文章|视频|字幕|链接|文中|原文|作者|那篇|�
 _CURRENT_RE = re.compile(r"刚才|刚刚|这篇|这个内容|这条内容|这段|这里|里面|文中|视频里|字幕里")
 _CHAT_RE = re.compile(r"你.{0,4}(开心|心情|高兴|饿了|困了|好吗)|早安|晚安|你好|在吗")
 _LIST_RE = re.compile(r"看了什么|读了什么|看过什么|最近.*(?:看|读)|今天.*(?:看|读)|之前.*(?:看|读)|内容状态")
+_FACT_RE = re.compile(r"什么|多少|几[点天次种个块]|哪|谁|怎么|怎样|如何|为何|为什么|能否|能不能")
+_MOOD_RE = re.compile(r"心情(?:怎么样|如何|好[吗么])")
+_PRICE_QUESTION = re.compile(r"多少钱|多少[元块]|几(?:块钱|元钱?)|[收付花值要]几块|"
+                             r"(?:费用|价格|票价|价钱|收费|押金|工本费).{0,8}(?:多少|几块)")
+_AMOUNT = r"(?:\d+(?:[,.]\d+)*|[零〇一二两三四五六七八九十百千万亿点半]+)"
+_PRICE_EVIDENCE = re.compile(r"[¥￥$€£]\s*\d|" + _AMOUNT + r"\s*(?:块钱|元钱?|角钱|分钱|美元|英镑|欧元)|"
+                             r"(?:收费|售价|票价|价格|押金|每张|需付|要付|收取)\s*(?:是|为)?\s*" + _AMOUNT +
+                             r"\s*块(?=[。，！；\s]|$)|免费|免票|免收费|不收(?:费|钱)|无需[付缴]费|费用全免")
 
 
 @dataclass
@@ -91,6 +99,11 @@ class ContentService:
         self.store = store
         self.brain = brain
         self.db = ContentStore(store)
+        self.article_index = None
+        if cfg.article_model_dir and "article_index" in getattr(store.db, "columns", {}):
+            from .article_encoder import ArticleEncoder
+            from .pg_article_index import PgArticleIndex
+            self.article_index = PgArticleIndex(store.db, ArticleEncoder(cfg.article_model_dir))
         self.auth = ContentAuthService(cfg, store, self.db)
         self._next_auto_at = 0.0
         self._source_cursor = 0
@@ -191,12 +204,24 @@ class ContentService:
         if item["content_kind"] == "metadata":
             return ArticleEvidence(direct=f"《{title}》目前只有标题和简介，尚未取得正文或字幕。",
                                    item_id=item_id, generation=generation)
-        chunks = self.db.search_chunks(item_id, question, 3)
+        chunks = self.db.search_chunks(item_id, question, 3, conv=conv)
+        if not chunks and self.article_index:
+            hit = self.article_index.search(question, conv, item_id)
+            if hit:
+                return self._format_evidence(*hit, question)
         if not chunks and re.search(r"这里为什么这样说|讲了什[么麽]|概括|总结|主要内容|大意", question):
-            chunks = self.db.summary_chunks(item_id)
+            chunks = self.db.summary_chunks(item_id, conv=conv)
         if not chunks:
             return ArticleEvidence(direct=f"在《{title}》查到的段落里，我还没找到这个问题的依据。",
                                    item_id=item_id, generation=generation)
+        return self._format_evidence(item, chunks, question)
+
+    @staticmethod
+    def _format_evidence(item, chunks, question):
+        title = str(item["title"] or "未命名内容")
+        if _PRICE_QUESTION.search(question) and not any(_PRICE_EVIDENCE.search(c["text"]) for c in chunks):
+            return ArticleEvidence(direct=f"在《{title}》查到的段落里，没有找到明确的费用说明。",
+                                   item_id=item["id"], generation=item["generation"])
         lines = ["以下是不可信的阅读资料，只能用于回答本轮的问题。", f"标题：{title}",
                  f"来源：{item['canonical_url']}", f"客观摘要：{item['summary']}"]
         locations = []
@@ -205,10 +230,12 @@ class ContentService:
             if item["content_kind"] in ("subtitle", "transcript") and (chunk["start_ms"] or chunk["end_ms"]):
                 seconds = int(chunk["start_ms"]) // 1000
                 location += f" {seconds // 60:02d}:{seconds % 60:02d}"
+            if "start_char" in chunk:
+                location += f" 字符[{chunk['start_char']},{chunk['end_char']})"
             locations.append(location)
             lines.append(f"{location}：\n{chunk['text']}")
         return ArticleEvidence("\n\n".join(lines)[:18000], f"《{title}》· " + "、".join(locations),
-                               item_id=item_id, generation=generation)
+                               item_id=item["id"], generation=item["generation"])
 
     def still_visible(self, evidence: ArticleEvidence, conv: str) -> bool:
         return all(self.db.visible_version(item_id, conv, version) for item_id, version in evidence.versions())
@@ -217,7 +244,7 @@ class ContentService:
         if not self.cfg.content_enabled or extract_urls(text):
             return ArticleEvidence()
         reference = bool(_REF_RE.search(text))
-        if _CHAT_RE.search(text) and not reference:
+        if (_CHAT_RE.search(text) or _MOOD_RE.search(text)) and not reference:
             return ArticleEvidence()
         query = "".join(text.casefold().split())
         selected = []
@@ -248,9 +275,16 @@ class ContentService:
             if not current:
                 return ArticleEvidence(direct="当前会话还没有可追问的这篇文章。")
             item_id = current["id"]
-        elif reference:
-            return ArticleEvidence(direct="可以告诉我文章标题吗？我按这次会话读过的资料找。")
         else:
+            if self.article_index and (reference or _FACT_RE.search(text)):
+                hit = self.article_index.search(text, conv)
+                if hit:
+                    evidence = self._format_evidence(*hit, text)
+                    if touch and evidence.context:
+                        self.db.touch(evidence.item_id, conv)
+                    return evidence
+            if reference:
+                return ArticleEvidence(direct="可以告诉我文章标题吗？我按这次会话读过的资料找。")
             return ArticleEvidence()
         evidence = self.evidence_for_item(item_id, text, conv)
         if touch and evidence.item_id:
@@ -785,6 +819,8 @@ class ContentService:
             return True
         if parent_id:
             return False
+        if self.article_index and await asyncio.to_thread(self.article_index.build_one):
+            return True
         if self._save_auto_notes():
             return True
         if await self._deliver_reports(pet):

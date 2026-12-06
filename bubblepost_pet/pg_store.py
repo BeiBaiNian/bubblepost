@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import re
 import secrets
 import sqlite3
@@ -17,8 +18,8 @@ import time
 from uuid import UUID, uuid4
 
 from . import article_dependencies
-from .conversation import chat_route, shared_scope
-from .pg_records import CONTEXT, ENVELOPE, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, projection
+from .conversation import chat_route, qualify_legacy, shared_scope, target_peer
+from .pg_records import CONTEXT, ENVELOPE, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, projection, visibility
 from .store import SCHEMA as LOGICAL_SCHEMA, Store, scope_of
 
 
@@ -137,6 +138,7 @@ class PgConnection:
                 self.query("SELECT pg_advisory_xact_lock(426184021, 1)")
                 self.original = {}
                 self.touched = defaultdict(set)
+                self.inherited_reviews = set()
                 self.local = None
                 self.loading = self.failed = False
             self.depth += 1
@@ -170,6 +172,7 @@ class PgConnection:
                     self.local = None
                 self.original.clear()
                 self.touched.clear()
+                self.inherited_reviews.clear()
         finally:
             self.mutex.release()
 
@@ -278,6 +281,15 @@ class PgConnection:
         if not changed:
             raise RuntimeError("数据已被其他事务更新，请重新读取")
 
+    def remember_review_origin(self, table, record_id, origin):
+        refs = {name + "_id": record_id if name == table else None for name in CONTEXT}
+        self._write_envelope("context_review", origin, refs, None)
+
+    def can_read_persisted_articles(self):
+        with self.mutex:
+            return not self.depth or not any(self.touched.get(t) for t in
+                                             ("content_item", "content_binding", "content_chunk"))
+
     def _delete(self, table, previous):
         if table == "content_dependency":
             fields = ("item_id", "target_table", "target_object")
@@ -333,6 +345,8 @@ class PgConnection:
                                      and previous["revision"] else parent["current_revision"])
         cols = projection(self.keys, table, row, self.columns[table], previous, **overrides)
         self._write_envelope(table, row, cols, previous)
+        if table == "memory" and row["id"] in self.inherited_reviews:
+            self.remember_review_origin(table, row["id"], {k: row[k] for k in ("conv", "scope")})
         if version:
             self._write_envelope("content_version", *version, None)
             # Title/author-only edits also advance the input version; authenticate existing chunks against it.
@@ -363,6 +377,25 @@ class PgConnection:
                 seq = f"{SCHEMA}.{table}_id_seq"
                 self.query(f"SELECT setval(%s,%s,true) FROM {seq} WHERE last_value<%s OR NOT is_called",
                            (seq, highest, highest))
+
+
+def _check_review_destination(table, origin, destination, kind):
+    old = str(origin.get("conv") or "")
+    prior_scope = origin.get("scope") or old.partition(":")[0]
+    route = chat_route(destination)
+    scope = visibility(destination)
+    if len(destination) > 64 or not route:
+        raise ValueError("请填写含通道、机器人账号和对应范围的完整标识")
+    if table == "diary" or prior_scope == "journal" or (table == "memory" and kind == "diary"):
+        allowed = scope == "journal"
+    elif table == "memory" and prior_scope == "self":
+        allowed = scope == "self"
+    else:
+        allowed = target_peer(destination, route) is not None
+    if not allowed or (chat_route(old) and old != destination):
+        raise ValueError("目标与记录的原有用途或账号不符")
+    if old.startswith(("group:", "private:")) and qualify_legacy(old, route) != destination:
+        raise ValueError("目标与原记录的私聊或群聊编号不符")
 
 
 class PgStore(Store):
@@ -396,11 +429,21 @@ class PgStore(Store):
 
     def admin_memory(self, mid):
         with self.db:
-            records = self.db.query(f"SELECT * FROM {SCHEMA}.memory WHERE id=%s", (mid,))
-            if not records:
-                return None
-            record = records[0]
-            return dict(self.db.keys.open("memory", record), pg_visibility=record["visibility"])
+            rows = self._admin_context_rows("memory", "WHERE r.id=%s", (mid,))
+            return rows[0] if rows else None
+
+    def _admin_context_rows(self, table, clause, args):
+        installed = "context_review" in self.db.columns
+        managed = (f"EXISTS (SELECT 1 FROM {SCHEMA}.context_review v WHERE v.{table}_id=r.id)"
+                   if installed else "false")
+        records = self.db.query(f"SELECT r.*, {managed} AS managed FROM {SCHEMA}.{table} r {clause}", args)
+        rows = []
+        for record in records:
+            tracked = record.pop("managed")
+            rows.append(dict(self.db.keys.open(table, record), pg_visibility=record["visibility"],
+                             pg_version=record["row_version"],
+                             pg_reviewable=installed and (tracked or record["visibility"] == "review")))
+        return rows
 
     def admin_record_page(self, table, page, size):
         if table not in CONTEXT:
@@ -408,10 +451,63 @@ class PgStore(Store):
         with self.db:
             total = self.db.query(f"SELECT count(*) AS n FROM {SCHEMA}.{table}")[0]["n"]
             page = max(1, min(page, (total + size - 1) // size))
-            records = self.db.query(f"SELECT * FROM {SCHEMA}.{table} ORDER BY id DESC LIMIT %s OFFSET %s",
-                                    (size, (page - 1) * size))
-            rows = [dict(self.db.keys.open(table, r), pg_visibility=r["visibility"]) for r in records]
+            rows = self._admin_context_rows(table, "ORDER BY r.id DESC LIMIT %s OFFSET %s", (size, (page - 1) * size))
             return total, page, rows
+
+    def review_context(self, table, record_id, version, action, destination=""):
+        if table not in CONTEXT or action not in ("release", "revoke"):
+            raise ValueError("请选择有效的记录和复核操作")
+        if "context_review" not in self.db.columns:
+            raise ValueError("请先应用项目的 PG 建表升级并重启面板")
+        with self.db:
+            rows = self.db.query(f"SELECT * FROM {SCHEMA}.{table} WHERE id=%s FOR UPDATE", (record_id,))
+            if not rows:
+                raise ValueError("记录已删除，请刷新列表")
+            previous = rows[0]
+            data = self.db.keys.open(table, previous)
+            reviews = self.db.query(f"SELECT * FROM {SCHEMA}.context_review WHERE {table}_id=%s", (record_id,))
+            origin = (self.db.keys.open("context_review", reviews[0]) if reviews else
+                      {key: data[key] for key in ("conv", "scope") if key in data})
+            destination = destination.strip()
+            released = previous["visibility"] != "review"
+            if reviews and ((action == "release" and released and data.get("conv") == destination)
+                            or (action == "revoke" and not released)):
+                if previous["row_version"] in (version, version + 1):
+                    return
+            if previous["row_version"] != version or released != (action == "revoke") or (released and not reviews):
+                raise ValueError("记录归属已变动，请刷新后核对")
+            if action == "release":
+                _check_review_destination(table, origin, destination, data.get("kind", ""))
+                if not reviews:
+                    self.db.remember_review_origin(table, record_id, origin)
+                data["conv"] = destination
+                if table == "memory":
+                    data["scope"] = scope_of(destination)
+                overrides = {}
+            else:
+                for key in ("conv", "scope"):
+                    data.pop(key, None)
+                data.update(origin)
+                overrides = dict(visibility="review", conv_tag=None)
+            columns = projection(self.db.keys, table, data, self.db.columns[table], **overrides)
+            self.db._write_envelope(table, data, columns, previous)
+            if table == "memory" and action == "revoke":
+                drafts = self.db.execute("SELECT id,groups_json FROM memory_compression_draft "
+                                         "WHERE status IN ('prepared','running','ready','failed')").fetchall()
+                for draft in drafts:
+                    groups = json.loads(draft["groups_json"])
+                    if any(s["id"] == record_id for group in groups for s in group["sources"]):
+                        self.db.execute("UPDATE memory_compression_draft SET status='conflict',groups_json='[]',"
+                                        "error='来源记忆已撤销放行，请重新预览' WHERE id=?", (draft["id"],))
+            self.record_event("pg_review_" + action, conv=destination if action == "release" else "",
+                              detail=f"{table} #{record_id} v{version}")
+
+    def inherit_memory_review(self, merged_id, source_ids):
+        # _replace runs in one transaction. The original FK rows still exist until _flush.
+        if "context_review" in self.db.columns and self.db.query(
+            f"SELECT 1 FROM {SCHEMA}.context_review WHERE memory_id=ANY(%s::bigint[]) LIMIT 1", (source_ids,)
+        ):
+            self.db.inherited_reviews.add(merged_id)
 
     def admin_update_memory(self, mid, conv, scope, kind, weight, text):
         with self.db:
@@ -419,6 +515,11 @@ class PgStore(Store):
             if records:
                 previous = records[0]
                 row = self.db.keys.open("memory", previous)
+                if "context_review" in self.db.columns and (previous["visibility"] == "review" or
+                        self.db.query(f"SELECT 1 FROM {SCHEMA}.context_review WHERE memory_id=%s", (mid,))):
+                    if conv != row.get("conv"):
+                        raise ValueError("请在记忆详情复核会话归属")
+                    scope = row.get("scope") or scope_of(conv)
                 row.update(conv=conv, scope=scope, kind=kind, weight=weight, text=text[:2000])
                 self.db._save("memory", row, previous)
 

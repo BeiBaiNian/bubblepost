@@ -41,6 +41,29 @@ jobs:
       - name: Build the deployment archive without changing the version
         run: python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz --no-bump
 
+  pg-business:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: synthetic-ci-password
+        ports:
+          - 5432/tcp
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify business data, ownership review and the encrypted article index
+        env:
+          BP_TEST_PG_ADMIN_DSN: host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} dbname=postgres user=postgres password=synthetic-ci-password
+        run: |
+          python -m pip install -r requirements-pg.txt
+          python tools/smoke_pg_panel.py
+          python tools/smoke_pg_articles.py
+
   pg-recovery:
     runs-on: ubuntu-24.04
     steps:

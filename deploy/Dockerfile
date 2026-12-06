@@ -7,8 +7,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 ARG WITH_PG_CHECK=true
-COPY requirements-qq.txt requirements-pg.txt ./
-RUN if [ "$WITH_PG_CHECK" = true ]; then pip install --no-cache-dir -r requirements-pg.txt; \
+ARG WITH_ARTICLE_RAG=false
+COPY requirements-qq.txt requirements-pg.txt requirements-rag.txt ./
+RUN if [ "$WITH_ARTICLE_RAG" = true ]; then pip install --no-cache-dir -r requirements-rag.txt; \
+    elif [ "$WITH_PG_CHECK" = true ]; then pip install --no-cache-dir -r requirements-pg.txt; \
     else pip install --no-cache-dir -r requirements-qq.txt; fi
 COPY bubblepost_pet/ ./bubblepost_pet/
 RUN groupadd --gid 10001 bubblepost \
