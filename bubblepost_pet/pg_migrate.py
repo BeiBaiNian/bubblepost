@@ -19,6 +19,7 @@ from .conversation import chat_route
 from .legacy_audit import needs_context_review
 from .pg_records import CONTEXT, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, packed, projection
 from .pg_store import PgConnection, _empty_schema, pg_driver
+from .pg_tls import connect_verified
 from .qq_credentials import _private
 
 
@@ -95,10 +96,10 @@ def inventory(source, keys):
     return counts, digests, sequences, fingerprint, defaults
 
 
-def begin_import(dsn, keys, fingerprint):
+def begin_import(dsn, keys, fingerprint, *, ca_file=""):
     """Publish the incomplete marker before committing any business row, including across restarts."""
-    with closing(pg_driver().connect(dsn, connect_timeout=5)) as raw, raw.cursor() as cur:
-        raw.autocommit = True
+    conn = connect_verified(dsn, ca_file, driver=pg_driver(), application_name="bubblepost-migrate")
+    with closing(conn) as raw, raw.cursor() as cur:
         cur.execute("SELECT to_regnamespace(%s)", (SCHEMA,))
         if cur.fetchone()[0] is None:
             cur.execute(DDL.read_text(encoding="utf-8-sig"))
@@ -187,17 +188,17 @@ def verify_rows(db, counts, digests):
             raise ValueError(f"{table} 主键或业务行对账不符")
 
 
-def migrate(source_path, dsn, keys, *, verify_only=False):
+def migrate(source_path, dsn, keys, *, ca_file="", verify_only=False):
     uri = Path(source_path).resolve(strict=True).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as source:
         source.row_factory = sqlite3.Row
         source.execute("PRAGMA query_only=ON")
         source.execute("BEGIN")
         counts, digests, sequences, fingerprint, defaults = inventory(source, keys)
-        if not verify_only and begin_import(dsn, keys, fingerprint) is not None:
-            with closing(PgConnection(dsn, keys)):
+        if not verify_only and begin_import(dsn, keys, fingerprint, ca_file=ca_file) is not None:
+            with closing(PgConnection(dsn, keys, ca_file=ca_file)):
                 return {"status": "already_imported", "tables": counts, "rows": sum(counts.values())}
-        with closing(PgConnection(dsn, keys, importing=not verify_only)) as db:
+        with closing(PgConnection(dsn, keys, ca_file=ca_file, importing=not verify_only)) as db:
             if not verify_only:
                 modern = source.execute("SELECT 1 FROM state WHERE key='account_conversations_v1'").fetchone()
                 for table, count in counts.items():
@@ -236,7 +237,7 @@ def main():
     if cfg.storage_backend not in ("pg", "postgres", "postgresql") or not cfg.pg_dsn or not cfg.pg_keyring_file:
         raise ValueError("请配置目标 PG 后端、DSN 和 keyring")
     print(json.dumps(migrate(args.path, cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file),
-                             verify_only=args.action == "verify"), ensure_ascii=False))
+                             ca_file=cfg.pg_ca_file, verify_only=args.action == "verify"), ensure_ascii=False))
 
 
 if __name__ == "__main__":

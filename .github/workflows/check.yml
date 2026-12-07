@@ -42,27 +42,18 @@ jobs:
         run: python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz --no-bump
 
   pg-business:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: synthetic-ci-password
-        ports:
-          - 5432/tcp
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify business data, ownership review and the encrypted article index
-        env:
-          BP_TEST_PG_ADMIN_DSN: host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} dbname=postgres user=postgres password=synthetic-ci-password
+      - name: Verify TLS, application grants, encrypted business data and recovery
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16
           python -m pip install -r requirements-pg.txt
-          python tools/smoke_pg_panel.py
-          python tools/smoke_pg_articles.py
+          PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_business_recovery.py --smokes
 
   pg-recovery:
     runs-on: ubuntu-24.04
@@ -77,7 +68,6 @@ jobs:
           sudo apt-get install -y postgresql-16
           python -m pip install -r requirements-pg.txt
           PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_recovery.py
-          PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_business_recovery.py
 
   android:
     runs-on: ubuntu-latest

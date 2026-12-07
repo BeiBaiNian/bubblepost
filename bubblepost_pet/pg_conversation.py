@@ -17,9 +17,9 @@ import psycopg
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict
 
 from .conversation import chat_route, target_peer
+from .pg_tls import connect_verified as connect_pg_verified
 
 
 class PrivateStoreError(RuntimeError):
@@ -78,20 +78,11 @@ class TransitKeys:
 
 
 def connect_verified(dsn: str, ca_file: Path):
-    options = conninfo_to_dict(dsn)
-    host = options.get("host", "")
-    if not host or host.startswith(("/", "@")) or "," in host:
-        raise PrivateStoreError("需要单一可校验的 PostgreSQL 主机名")
-    conn = psycopg.connect(dsn, sslrootcert=str(ca_file), sslmode="verify-full", gssencmode="disable",
-                           connect_timeout=8, application_name="bubblepost-storage-check", autocommit=True)
     try:
-        row = conn.execute("SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()").fetchone()
-        if not row or not row[0]:
-            raise PrivateStoreError("PostgreSQL 连接未使用 TLS")
-        return conn
-    except BaseException:
-        conn.close()
-        raise
+        return connect_pg_verified(dsn, ca_file, driver=psycopg, connect_timeout=8,
+                                   application_name="bubblepost-storage-check")
+    except ValueError as error:
+        raise PrivateStoreError(str(error)) from None
 
 
 class ConversationTurns:

@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 from . import article_dependencies
 from .conversation import chat_route, qualify_legacy, shared_scope, target_peer
 from .pg_records import CONTEXT, ENVELOPE, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, projection, visibility
+from .pg_tls import connect_verified
 from .store import SCHEMA as LOGICAL_SCHEMA, Store, scope_of
 
 
@@ -79,9 +80,9 @@ def pg_driver():
 
 
 class PgConnection:
-    def __init__(self, dsn, keys, *, importing=False):
+    def __init__(self, dsn, keys, *, ca_file="", importing=False):
         driver = pg_driver()
-        self._connect = lambda: driver.connect(dsn, connect_timeout=5, application_name="bubblepost-pet")
+        self._connect = lambda: connect_verified(dsn, ca_file, driver=driver, application_name="bubblepost-pet")
         self.binary_results = driver.__name__ == "psycopg"
         self.disconnect_errors = (driver.InterfaceError, driver.OperationalError)
         self.importing = importing
@@ -143,7 +144,6 @@ class PgConnection:
                         self.raw.close()
                 if self.raw is None or self.raw.closed:
                     self.raw = self._connect()
-                    self.raw.autocommit = True
                     self.query("BEGIN")
                 self.query("SELECT pg_advisory_xact_lock(426184021, 1)")
                 if hasattr(self, "columns") and not self.importing and self.query(
@@ -425,14 +425,14 @@ def _check_review_destination(table, origin, destination, kind):
 
 
 class PgStore(Store):
-    def __init__(self, dsn, keyring, *, isolation=True, legacy_recall=False, history_keep=200):
+    def __init__(self, dsn, keyring, *, ca_file="", isolation=True, legacy_recall=False, history_keep=200):
         if not dsn or not keyring:
             raise ValueError("PG 模式需要 BP_PG_DSN 或 BP_PG_DSN_FILE，以及 BP_PG_KEYRING_FILE")
         self.isolation = bool(isolation)
         self.legacy_recall = bool(legacy_recall)
         self.history_keep = max(20, int(history_keep))
         self._reading_sources = ContextVar("reading_sources", default=())
-        self.db = self._lock = PgConnection(dsn, RecordKeys(keyring))
+        self.db = self._lock = PgConnection(dsn, RecordKeys(keyring), ca_file=ca_file)
         self.path = self.storage_label = f"PostgreSQL · {self.db.database} / {SCHEMA}"
         with self.atomic():
             self._seed()

@@ -15,45 +15,53 @@ sealed interface CredentialLoadResult {
     data object Invalid : CredentialLoadResult
 }
 
+internal fun loadStoredConnection(
+    scheme: String?,
+    host: String?,
+    port: Int?,
+    encrypted: String?,
+    iv: String?,
+    decrypt: (String, String) -> String,
+): CredentialLoadResult {
+    if (scheme == null && host == null && port == null && encrypted == null && iv == null) {
+        return CredentialLoadResult.Missing
+    }
+    if (scheme == null || host == null || port == null || port !in 1..65535 || encrypted == null || iv == null) {
+        return CredentialLoadResult.Invalid
+    }
+    val config = ConnectionConfig.parse(scheme, host, port.toString(), decrypt(encrypted, iv)).config
+    return config?.let { CredentialLoadResult.Found(it) } ?: CredentialLoadResult.Invalid
+}
+
 /** SharedPreferences 只保存密文；明文 token 不写入磁盘、备份或日志。 */
 class CredentialStore(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): CredentialLoadResult {
-        val scheme = preferences.getString(KEY_SCHEME, null)
-        val host = preferences.getString(KEY_HOST, null)
-        val port = preferences.getInt(KEY_PORT, 0)
-        val encrypted = preferences.getString(KEY_TOKEN, null)
-        val iv = preferences.getString(KEY_IV, null)
-        if (scheme == null && host == null && encrypted == null && iv == null) {
-            return CredentialLoadResult.Missing
-        }
-        if (scheme == null || host == null || encrypted == null || iv == null || port !in 1..65535) {
-            clear()
-            return CredentialLoadResult.Invalid
-        }
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                requireNotNull(secretKey()),
-                GCMParameterSpec(GCM_TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
+        val result = try {
+            loadStoredConnection(
+                preferences.getString(KEY_SCHEME, null),
+                preferences.getString(KEY_HOST, null),
+                if (preferences.contains(KEY_PORT)) preferences.getInt(KEY_PORT, 0) else null,
+                preferences.getString(KEY_TOKEN, null),
+                preferences.getString(KEY_IV, null),
+                ::decryptToken,
             )
-            val token = String(
-                cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)),
-                Charsets.UTF_8,
-            )
-            val parsed = ConnectionConfig.parse(scheme, host, port.toString(), token)
-            if (parsed.config == null) {
-                clear()
-                CredentialLoadResult.Invalid
-            } else {
-                CredentialLoadResult.Found(parsed.config)
-            }
         } catch (_: Exception) {
-            clear()
             CredentialLoadResult.Invalid
         }
+        if (result == CredentialLoadResult.Invalid) clear()
+        return result
+    }
+
+    private fun decryptToken(encrypted: String, iv: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            requireNotNull(secretKey()),
+            GCMParameterSpec(GCM_TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
+        )
+        return String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), Charsets.UTF_8)
     }
 
     fun save(config: ConnectionConfig): Boolean = try {

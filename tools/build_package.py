@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
+import json
 import os
 import re
+import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
@@ -14,7 +17,7 @@ ARCHIVE_ROOT = "bubblepost-pet"
 REQUIRED_FILES = (
     ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-    "deploy/01_init.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
+    "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
@@ -59,6 +62,7 @@ def bump_patch() -> str:
 
 
 def build(out: Path, bump: bool = True) -> int:
+    build_info = package_build_info()
     files = {ROOT / filename for filename in REQUIRED_FILES}
     for pattern in PATTERNS:
         files.update(ROOT.glob(pattern))
@@ -69,6 +73,10 @@ def build(out: Path, bump: bool = True) -> int:
     try:
         with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as output:
             with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT, encoding="utf-8") as tar:
+                info = tarfile.TarInfo(ARCHIVE_ROOT + "/BUILD-INFO.json")
+                info.size = len(build_info)
+                tar.addfile(release_owner(info), io.BytesIO(build_info))
+                names.add(info.name)
                 for path in sorted(files, key=lambda p: p.relative_to(ROOT).as_posix()):
                     if path.is_symlink() or not path.is_file():
                         raise ValueError(f"预期发布文件为普通文件：{path}")
@@ -84,6 +92,22 @@ def build(out: Path, bump: bool = True) -> int:
     finally:
         archive.unlink(missing_ok=True)
     return len(names)
+
+
+def package_build_info() -> bytes:
+    metadata = {"version": current_version(), "source_commit": None, "dirty": None}
+    if (ROOT / ".git").exists():
+        git = ["git", "--no-optional-locks", "-C", str(ROOT)]
+        try:
+            head = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD"], stderr=subprocess.DEVNULL)
+            status = subprocess.check_output([*git, "status", "--porcelain=v1", "--untracked-files=normal"],
+                                             stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        else:
+            metadata["source_commit"] = head.decode("ascii").strip()
+            metadata["dirty"] = bool(status)
+    return (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
 def release_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:

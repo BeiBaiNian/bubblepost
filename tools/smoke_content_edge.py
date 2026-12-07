@@ -642,6 +642,9 @@ async def main() -> int:
         ).fetchone()
 
     initial_request_generation = int(notification_binding()["request_generation"])
+    ingress = notify_pet.inbox.maintenance("status")
+    check("普通待发阅读通知计入在途", ingress["reading_requests_in_flight"] == 1
+          and ingress["reading_requests_to_reconcile"] == 0)
     notify_calls: list[tuple[str, str]] = []
 
     async def raise_delivery(text: str, conv: str) -> bool:
@@ -658,9 +661,26 @@ async def main() -> int:
     unknown_after = notification_binding()
     check("内容通知未知不自动重发", len(notify_calls) == 1
           and unknown_after["notify_status"] == "unknown")
+    ingress = notify_pet.inbox.maintenance("status")
+    check("未知阅读通知计入待核对", ingress["reading_requests_in_flight"] == 0
+          and ingress["reading_requests_to_reconcile"] == 1)
+    reconciled = notify_pet.inbox.reconcile_delivery("reading", initial_request_generation, "sent", "原会话已见通知")
+    check("确认已送达的阅读通知终结且不重发", reconciled == "sent" and notification_binding()["notify_status"] == "sent"
+          and not await notify_service.run_once(notify_pet) and len(notify_calls) == 1
+          and notify_pet.inbox.reconcile_delivery("reading", initial_request_generation, "not_sent", "重复结案") is None)
 
     notify_db.enqueue(notify_url, notify_conv, "user", "web", "第二次请求")
     second_request_generation = int(notification_binding()["request_generation"])
+    await notify_service.run_once(notify_pet)
+    check("第二条阅读通知独立进入待核对", notification_binding()["notify_status"] == "unknown")
+    reconciled = notify_pet.inbox.reconcile_delivery("reading", second_request_generation, "not_sent", "原会话未见通知")
+    pending = notification_binding()
+    audit = _notify_store.db.execute("SELECT detail FROM event WHERE kind='delivery_reconciled' ORDER BY id").fetchall()
+    check("确认未送达的阅读通知清空重试计数并记录审计", reconciled == "pending" and pending["notify_status"] == "pending"
+          and int(pending["notify_attempts"]) == 0 and [r["detail"] for r in audit] == [
+              f"reading {initial_request_generation} sent 原会话已见通知",
+              f"reading {second_request_generation} not_sent 原会话未见通知",
+          ])
 
     async def new_request_then_raise(text: str, conv: str) -> bool:
         notify_calls.append((conv, text))

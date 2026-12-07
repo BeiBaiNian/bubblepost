@@ -7,6 +7,7 @@ services:
       BP_PG_DSN: ""
       BP_PG_DSN_FILE: /run/bubblepost-pg/dsn
       BP_PG_KEYRING_FILE: /run/bubblepost-pg/keyring.json
+      BP_PG_CA_FILE: /run/bubblepost-pg/ca.pem
       BP_ARTICLE_MODEL_DIR: ${BP_DEPLOY_MODEL_DIR:-}
     volumes:
       - type: bind

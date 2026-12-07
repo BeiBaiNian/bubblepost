@@ -133,9 +133,45 @@ class MessageInbox:
             if not self._transition(receipt, "sending", status) or status != "sent":
                 return
             row = self.db.execute("SELECT conv,reply FROM message_receipt WHERE id=?", (receipt,)).fetchone()
-            self.store.record_event("msg_out", conv=row["conv"], scene=row["conv"].partition(":")[0],
-                                    chars=len(row["reply"]))
-            self.db.execute("UPDATE message_receipt SET payload='{}',reply='',sticker='' WHERE id=?", (receipt,))
+            self._record_sent(receipt, row)
+
+    def _record_sent(self, receipt: int, row) -> None:
+        self.store.record_event("msg_out", conv=row["conv"], scene=row["conv"].partition(":")[0],
+                                chars=len(row["reply"]))
+        self.db.execute("UPDATE message_receipt SET payload='{}',reply='',sticker='' WHERE id=?", (receipt,))
+
+    def reconcile_delivery(self, kind: str, receipt: int, outcome: str, reason: str) -> str | None:
+        if kind not in ("message", "reading") or outcome not in ("sent", "not_sent"):
+            raise ValueError("请指定 message 或 reading，以及 sent 或 not_sent")
+        if not 0 < receipt < 2**63:
+            raise ValueError("请填写有效的回执序号")
+        reason = reason.strip()
+        detail = f"{kind} {receipt} {outcome} {reason}"
+        if not reason or len(reason) > 150:
+            raise ValueError("请填写核对说明（最多 150 字）")
+        with self.store.atomic():
+            if kind == "reading":
+                resolved = self.articles.reconcile_unknown_notification(receipt, outcome)
+                if resolved is None:
+                    return None
+                status, conv = resolved
+            else:
+                row = self.db.execute("SELECT conv,reply FROM message_receipt WHERE id=? AND status='unknown'",
+                                      (receipt,)).fetchone()
+                if row is None:
+                    return None
+                conv = row["conv"]
+                if outcome == "sent":
+                    status = "sent"
+                    self._transition(receipt, "unknown", status)
+                    self._record_sent(receipt, row)
+                else:
+                    # Article erasure can leave an unknown receipt with no reply to retry.
+                    status = "prepared" if row["reply"] else "ignored"
+                    self.db.execute("UPDATE message_receipt SET status=?,next_try_at=0,updated_at=? WHERE id=?",
+                                    (status, time.time(), receipt))
+            self.store.record_event("delivery_reconciled", conv=conv, detail=detail)
+            return status
 
     def _transition(self, receipt: int, previous: str, status: str) -> bool:
         with self.store.atomic():
@@ -149,14 +185,13 @@ class MessageInbox:
             if action in ("pause", "resume"):
                 self.db.execute("UPDATE ingress_control SET paused=? WHERE id=1", (int(action == "pause"),))
             counts = dict(self.db.execute("SELECT status,count(*) FROM message_receipt GROUP BY status"))
-            pending = self.db.execute(
-                "SELECT count(*) FROM content_request WHERE status IN ('pending','preparing','sending','unknown','failed')"
-            ).fetchone()[0]
+            reading = dict(self.db.execute("SELECT status,count(*) FROM content_request GROUP BY status"))
             paused = bool(self.db.execute("SELECT paused FROM ingress_control WHERE id=1").fetchone()[0])
             last = self.db.execute("SELECT COALESCE(MAX(id),0) FROM message_receipt").fetchone()[0]
             return {"paused": paused, "last_accepted": last, "receipts": counts,
                     "in_flight": sum(counts.get(s, 0) for s in ("queued", "processing", "prepared", "sending")),
-                    "reading_requests_to_reconcile": pending}
+                    "reading_requests_in_flight": sum(reading.get(s, 0) for s in ("pending", "preparing", "sending")),
+                    "reading_requests_to_reconcile": reading.get("unknown", 0) + reading.get("failed", 0)}
 
     def receipts(self, after: int) -> list[dict]:
         with self.store._lock:

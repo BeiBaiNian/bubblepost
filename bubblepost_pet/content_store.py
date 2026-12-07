@@ -616,18 +616,30 @@ class ContentStore:
                 return
             attempts = int(row["attempts"])
             if ok:
-                self.db.execute(
-                    "UPDATE content_request SET status='sent',last_error='' WHERE id=?", (expected_request_generation,),
-                )
-                self.db.execute(
-                    "UPDATE content_binding SET last_referenced_at=? WHERE item_id=? AND conv=?", (now, item_id, conv),
-                )
+                self._record_notification_sent(expected_request_generation, item_id, conv, now)
             else:
                 status = "failed" if attempts >= 3 else "pending"
                 self.db.execute(
                     "UPDATE content_request SET status=?,last_error=?,next_notify_at=? WHERE id=?",
                     (status, error[:500], now + min(300, 20 * max(1, attempts)), expected_request_generation),
                 )
+
+    def _record_notification_sent(self, request_id: int, item_id: int, conv: str, now: float) -> None:
+        self.db.execute("UPDATE content_request SET status='sent',last_error='' WHERE id=?", (request_id,))
+        self.db.execute("UPDATE content_binding SET last_referenced_at=? WHERE item_id=? AND conv=?", (now, item_id, conv))
+
+    def reconcile_unknown_notification(self, request_id: int, outcome: str) -> tuple[str, str] | None:
+        with self.store.atomic():
+            row = self.db.execute("SELECT item_id,conv FROM content_request WHERE id=? AND status='unknown'",
+                                  (request_id,)).fetchone()
+            if row is None:
+                return None
+            if outcome == "sent":
+                self._record_notification_sent(request_id, row["item_id"], row["conv"], time.time())
+                return "sent", row["conv"]
+            self.db.execute("UPDATE content_request SET status='pending',attempts=0,next_notify_at=0,last_error='' "
+                            "WHERE id=?", (request_id,))
+            return "pending", row["conv"]
 
     def finish_notification_unknown(self, item_id: int, conv: str, error: str,
                                     expected_request_generation: int) -> None:

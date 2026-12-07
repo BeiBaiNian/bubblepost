@@ -59,7 +59,7 @@ def _make(cfg: Config, db: str | None = None) -> tuple[Store, Brain, Pet, list[s
         store = Store(db or cfg.db_path, **options)
     elif cfg.storage_backend in ("pg", "postgres", "postgresql"):
         from .pg_store import PgStore
-        store = PgStore(cfg.pg_dsn, cfg.pg_keyring_file, **options)
+        store = PgStore(cfg.pg_dsn, cfg.pg_keyring_file, ca_file=cfg.pg_ca_file, **options)
     else:
         raise ValueError("未知 BP_STORAGE_BACKEND，请使用 postgres 或 sqlite")
     brain = Brain(cfg)
@@ -557,7 +557,7 @@ async def main_async(args: argparse.Namespace) -> int:
         except ModelUnavailable as error:
             print(str(error), file=sys.stderr)
             return 1
-        with closing(PgConnection(cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file))) as db:
+        with closing(PgConnection(cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file), ca_file=cfg.pg_ca_file)) as db:
             if not {"article_index", "article_vector"} <= db.columns.keys():
                 print("请先应用 deploy/01_init.sql 升级 PG 表结构", file=sys.stderr)
                 return 1
@@ -597,6 +597,18 @@ async def main_async(args: argparse.Namespace) -> int:
         return 0
     if getattr(args, "reading_receipts_after", None) is not None:
         print(json.dumps(pet.inbox.reading_receipts(args.reading_receipts_after), ensure_ascii=False))
+        return 0
+    if getattr(args, "reconcile_delivery", None):
+        kind, receipt, outcome = args.reconcile_delivery
+        try:
+            status = pet.inbox.reconcile_delivery(kind, int(receipt), outcome, args.reason)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if status is None:
+            print("未找到处于 unknown 状态的指定回执", file=sys.stderr)
+            return 1
+        print(json.dumps({"kind": kind, "id": int(receipt), "status": status}))
         return 0
     if getattr(args, "retry_failed_message", None) is not None:
         return 0 if pet.inbox.retry_failed(args.retry_failed_message) else 1
@@ -839,6 +851,9 @@ def main() -> int:
                    help="停收、查看受理序号与在途数量，或恢复接收 OneBot 消息")
     p.add_argument("--receipts-after", type=int, help="按受理序号列出后续最多 200 条回执")
     p.add_argument("--reading-receipts-after", type=int, help="按阅读请求序号列出后续最多 200 条投递状态")
+    p.add_argument("--reconcile-delivery", nargs=3, metavar=("message|reading", "序号", "sent|not_sent"),
+                   help="人工结案一条 unknown 回执，需同时提供 --reason")
+    p.add_argument("--reason", help="人工结案的核对说明")
     p.add_argument("--retry-failed-message", type=int, help="重新发送明确失败的已保存回复")
     p.add_argument("--play", action="store_true", help="让它自己玩一局")
     p.add_argument("--diary", action="store_true", help="让它写一篇日记")
@@ -855,6 +870,10 @@ def main() -> int:
     p.add_argument("--persona", nargs="?", const="", default=None,
                    help="不带值=列出人格模板；带名字=切换人格")
     args = p.parse_args()
+    if args.reconcile_delivery and not (args.reason or "").strip():
+        p.error("--reconcile-delivery 需要 --reason 填写核对说明")
+    if args.reason is not None and not args.reconcile_delivery:
+        p.error("--reason 需与 --reconcile-delivery 一同使用")
     if args.check_pg:
         try:
             from .pg_conversation import PrivateStoreError, check_configured_services

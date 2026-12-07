@@ -1,6 +1,7 @@
 """部署包版本递增的离线测试：在临时副本中构建，绝不修改真实版本。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ def main() -> int:
     for name in (
         ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-        "deploy/01_init.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
+        "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
@@ -53,11 +54,17 @@ def main() -> int:
     with tarfile.open(first, "r:gz") as archive:
         markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
         sql = {name for name in archive.getnames() if name.lower().endswith(".sql")}
-    checks.append(("部署包只含初始化表结构 SQL", sql == {"bubblepost-pet/deploy/01_init.sql"}))
+        build_info = json.load(archive.extractfile("bubblepost-pet/BUILD-INFO.json"))
+    checks.append(("部署包只含公开的初始化和授权 SQL", sql == {
+        "bubblepost-pet/deploy/01_init.sql", "bubblepost-pet/deploy/grants.sql",
+    }))
     checks.append(("部署包只含公开 Markdown", markdown == {
         "bubblepost-pet/README.md", "bubblepost-pet/docs/family.example.md",
     }))
     checks.append(("首包使用0.1.0", packaged_version(first) == '__version__ = "0.1.0"'))
+    checks.append(("没有 Git 的源码包不推测提交号或工作区状态", build_info == {
+        "version": "0.1.0", "source_commit": None, "dirty": None,
+    }))
     checks.append(("成功后源码进入0.1.1", '0.1.1' in version_file.read_text(encoding="utf-8")))
 
     second = project / "dist" / "second.tar.gz"

@@ -17,13 +17,17 @@ import tempfile
 import time
 from unittest.mock import AsyncMock, patch
 
+from psycopg import OperationalError, errors, sql
+from psycopg.conninfo import make_conninfo
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from bubblepost_pet.__main__ import _make
 from bubblepost_pet.config import Config
 from bubblepost_pet.content import ContentChunk
 from bubblepost_pet.pg_records import RecordKeys
-from bubblepost_pet.pg_store import PgConnection, pg_driver
+from bubblepost_pet.pg_store import PgConnection, PgStore, pg_driver
+from check_pg_recovery import certificate
 from smoke_rag_transition import ready
 
 GROUP = "group:onebot:700:42"
@@ -47,13 +51,16 @@ class LocalPostgres:
         self.bin = Path(os.environ.get("PG_BIN") or Path(shutil.which("pg_ctl")).parent)
         self.port = free_port()
         self.password = secrets.token_urlsafe()
+        certificate(root)
+        self.ca = root / "cert.pem"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "BP_TEST_"))}
         self.env.update(PGHOST="127.0.0.1", PGPORT=str(self.port), PGUSER="bp_fixture",
-                        PGPASSWORD=self.password, PGDATABASE="postgres", PGSSLMODE="disable")
+                        PGPASSWORD=self.password, PGDATABASE="postgres", PGSSLMODE="verify-full",
+                        PGSSLROOTCERT=str(self.ca))
 
     def dsn(self, database="postgres", port=None):
-        return (f"host=127.0.0.1 port={port or self.port} dbname={database} user=bp_fixture "
-                f"password={self.password} sslmode=disable")
+        return make_conninfo(host="127.0.0.1", port=port or self.port, dbname=database, user="bp_fixture",
+                             password=self.password, sslmode="verify-full", sslrootcert=str(self.ca))
 
     def run(self, utility, *args):
         with tempfile.TemporaryFile(dir=self.root) as output:
@@ -70,16 +77,20 @@ class LocalPostgres:
         pwfile.write_text(self.password, encoding="ascii")
         self.run("initdb", "-D", directory, "-U", "bp_fixture", "-A", "scram-sha-256", "--pwfile", pwfile,
                  "--no-locale", "--encoding=UTF8", "--wal-segsize=1")
+        shutil.copyfile(self.ca, directory / "server.crt")
+        shutil.copyfile(self.root / "key.pem", directory / "server.key")
+        (directory / "server.key").chmod(0o600)
         with (directory / "postgresql.conf").open("a", encoding="utf-8") as config:
             config.write(f"\nlisten_addresses='127.0.0.1'\nport={self.port}\nunix_socket_directories=''\n"
-                         f"archive_mode=on\narchive_library='basic_archive'\nbasic_archive.archive_directory="
+                         f"ssl=on\narchive_mode=on\narchive_library='basic_archive'\nbasic_archive.archive_directory="
                          f"{setting(archive)}\n")
 
     @contextmanager
-    def running(self, directory):
+    def running(self, directory, *, tls=True):
         log = self.root / (directory.name + ".log")
         try:
-            self.run("pg_ctl", "-D", directory, "-l", log, "-w", "-t", "40", "start")
+            extra = () if tls else ("-o", "-c ssl=off")
+            self.run("pg_ctl", "-D", directory, "-l", log, "-w", "-t", "40", *extra, "start")
             yield
         except Exception:
             if log.exists():
@@ -159,6 +170,89 @@ def migrate_fixture(source, dsn, keys):
           "idempotency, row and sequence reconciliation")
 
 
+def reject_pg(dsn, keys, expected_error, expected_message, *, ca_file=""):
+    try:
+        PgConnection(dsn, keys, ca_file=ca_file).close()
+    except expected_error as exc:
+        assert expected_message in str(exc), str(exc)
+    else:
+        raise AssertionError("unexpected PostgreSQL connection")
+
+
+def verify_tls(root, cfg, keys):
+    dsn = make_conninfo(cfg.pg_dsn, sslrootcert="")
+    with closing(PgConnection(dsn, keys, ca_file=cfg.pg_ca_file)) as db, db:
+        assert db.query("SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()")[0]["ssl"]
+    reject_pg(dsn, keys, ValueError, "BP_PG_CA_FILE")
+    reject_pg(make_conninfo(dsn, sslmode="disable"), keys, ValueError, "verify-full", ca_file=cfg.pg_ca_file)
+    untrusted = root / "untrusted"
+    untrusted.mkdir()
+    certificate(untrusted)
+    reject_pg(dsn, keys, OperationalError, "certificate verify failed", ca_file=untrusted / "cert.pem")
+    misnamed = make_conninfo(dsn, host="different.invalid", hostaddr="127.0.0.1")
+    reject_pg(misnamed, keys, OperationalError, "does not match host name", ca_file=cfg.pg_ca_file)
+    print("PASS: runtime PG requires TLS, correct CA and matching host; downgrade and wrong CA refused")
+
+
+def verify_application_role(pg, cfg):
+    role = "bp_runtime_fixture"
+    pg.sql(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(pg.password)))
+    app_dsn = make_conninfo(cfg.pg_dsn, user=role)
+
+    def grant():
+        pg.run("psql", "-X", "-d", "bp_business", "-v", f"app_role={role}", "-f", ROOT / "deploy/grants.sql")
+
+    driver = pg_driver()
+    with closing(driver.connect(cfg.pg_dsn, autocommit=True)) as owner:
+        owner.execute("GRANT USAGE ON SCHEMA bubblepost_v1 TO bp_runtime_fixture")
+        with closing(driver.connect(app_dsn, autocommit=True)) as app:
+            try:
+                app.execute("SELECT 1 FROM bubblepost_v1.article_index")
+            except errors.InsufficientPrivilege:
+                pass
+            else:
+                raise AssertionError("ungranted upgrade table was readable")
+
+        grant()
+        for privileges in ("SELECT, UPDATE", "UPDATE"):
+            owner.execute(sql.SQL("REVOKE {} ON SEQUENCE bubblepost_v1.event_id_seq FROM bp_runtime_fixture")
+                          .format(sql.SQL(privileges)))
+            with closing(PgStore(app_dsn, cfg.pg_keyring_file).db) as db:
+                try:
+                    with db:
+                        db.execute("INSERT INTO event(ts,day,kind) VALUES(0,'1970-01-01','grant_fixture')")
+                except errors.InsufficientPrivilege as exc:
+                    assert "event_id_seq" in str(exc)
+                else:
+                    raise AssertionError("PgStore wrote with insufficient sequence privileges")
+            grant()
+
+        owner.execute("CREATE TABLE bubblepost_v1.grant_fixture (id bigint GENERATED BY DEFAULT AS IDENTITY)")
+        with closing(driver.connect(app_dsn, autocommit=True)) as app:
+            assert app.execute("INSERT INTO bubblepost_v1.grant_fixture DEFAULT VALUES RETURNING id").fetchone() == (1,)
+            assert app.execute("SELECT setval('bubblepost_v1.grant_fixture_id_seq',2)").fetchone() == (2,)
+            for table in ("context_review", "article_index", "article_vector"):
+                privileges = app.execute("SELECT has_table_privilege(%s,'SELECT') AND has_table_privilege(%s,'INSERT') "
+                                         "AND has_table_privilege(%s,'UPDATE') AND has_table_privilege(%s,'DELETE')",
+                                         (f"bubblepost_v1.{table}",) * 4).fetchone()
+                assert privileges == (True,), table
+            for ddl in ("CREATE SCHEMA should_fail", "CREATE TABLE bubblepost_v1.should_fail(id integer)",
+                        "ALTER TABLE bubblepost_v1.state ADD COLUMN should_fail integer"):
+                try:
+                    app.execute(ddl)
+                except errors.InsufficientPrivilege:
+                    pass
+                else:
+                    raise AssertionError(f"runtime role executed DDL: {ddl}")
+    store = PgStore(app_dsn, cfg.pg_keyring_file)
+    with closing(store.db):
+        assert not store.db.execute("SELECT 1 FROM event WHERE kind='grant_fixture'").fetchone()
+        store.record_event("grant_fixture")
+        assert store.db.execute("SELECT 1 FROM event WHERE kind='grant_fixture'").fetchone()
+    print("PASS: PgStore sequence permissions, upgrade and future grants, runtime DDL denied")
+    return app_dsn
+
+
 def run_app(cfg, mid, article, *, before_backup):
     store, _, pet, _ = _make(cfg)
     with closing(store.db):
@@ -177,10 +271,17 @@ def run_app(cfg, mid, article, *, before_backup):
         pet.content.auth.revoke("bilibili")
         ready(pet.content.db, "https://example.invalid/after", GROUP, "备份后收录",
               [ContentChunk(0, "原群资料")], parent="after")
+        notice = pet.content.db.claim_notification("onebot:700", "after")
+        request = notice["request_generation"]
+        pet.content.db.finish_notification_unknown(notice["id"], GROUP, "fixture", request)
+        assert pet.inbox.reconcile_delivery("reading", request, "not_sent", "原群未收到通知") == "pending"
         stale, fresh = pet.inbox.accept("700", GROUP, "old-version", {})
         assert fresh and pet.inbox.start(stale)
         with patch.object(pet.brain, "chat", return_value="原群资料"):
             asyncio.run(pet.reply("备份后收录讲了什么", "group", conv=GROUP, receipt=stale))
+        assert pet.inbox.claim_send(stale, "700") is not None
+        pet.inbox.finish(stale, "unknown")
+        assert pet.inbox.reconcile_delivery("message", stale, "not_sent", "原群未收到回复") == "prepared"
         item = next(pet.content.db.visible_titles(GROUP))["id"]
         pet.content.db.update_item(item, title="备份后收录", author="", summary="修订", reflection="", topics=[],
                                    text="修订资料", chunks=[ContentChunk(0, "修订资料")])
@@ -235,7 +336,9 @@ def rehearsal(root, args):
     new_keyring(keyring)
     keys = RecordKeys(keyring)
     cfg = Config(storage_backend="postgres", pg_keyring_file=str(keyring),
-                 pg_dsn=pg.dsn("bp_business"), db_path=str(root / "unused.db"), go_usage_probe=False)
+                 pg_ca_file=str(pg.ca), pg_dsn=pg.dsn("bp_business"), db_path=str(root / "unused.db"), go_usage_probe=False)
+    with pg.running(source, tls=False):
+        reject_pg(pg.dsn(), keys, OperationalError, "does not support SSL")
     with pg.running(source):
         if args.smokes:
             env = dict(pg.env, BP_TEST_PG_ADMIN_DSN=pg.dsn(), PYTHONUTF8="1")
@@ -249,12 +352,14 @@ def rehearsal(root, args):
         pg.sql("CREATE DATABASE bp_business")
         sqlite, mid, article = fixture(root)
         migrate_fixture(sqlite, cfg.pg_dsn, keys)
+        verify_tls(root, cfg, keys)
         if args.sqlite_snapshot:
             pg.sql("CREATE DATABASE bp_snapshot_rehearsal")
             target = pg.dsn("bp_snapshot_rehearsal")
             result = migrate(args.sqlite_snapshot, target, keys)
             assert migrate(args.sqlite_snapshot, target, keys, verify_only=True)["status"] == "verified"
             print("PASS: read-only SQLite snapshot reconciled in separate PG:", json.dumps(result, sort_keys=True))
+        cfg.pg_dsn = verify_application_role(pg, cfg)
         run_app(cfg, mid, article, before_backup=True)
         pg.run("pg_basebackup", "-D", base, "-X", "stream", "-c", "fast")
         pg.run("pg_verifybackup", base)
@@ -285,7 +390,7 @@ def rehearsal(root, args):
                 raise RuntimeError("恢复库未到达指定恢复点")
             time.sleep(0.2)
         print(f"PASS: verified base backup and archived WAL to named restore point in {time.monotonic()-start:.1f}s")
-        cfg.pg_dsn = pg.dsn("bp_business", restore_port)
+        cfg.pg_dsn = make_conninfo(cfg.pg_dsn, port=restore_port)
         if args.fallback_root:
             # Import the actual unpacked release, keeping the harness out of its application module path.
             code = ("import os,sys; from pathlib import Path; sys.path.insert(0,os.getcwd()); "
@@ -294,7 +399,8 @@ def rehearsal(root, args):
                     "sys.path.append(sys.argv[1]); from check_pg_business_recovery import verify_recovered; "
                     "verify_recovered(Config.from_env(),int(sys.argv[2]),int(sys.argv[3]))")
             env = dict(pg.env, BP_STORAGE_BACKEND="postgres", BP_PG_DSN=cfg.pg_dsn, BP_PG_DSN_FILE="",
-                       BP_PG_KEYRING_FILE=str(keyring), BP_ARTICLE_MODEL_DIR=str(root / "unused-model"),
+                       BP_PG_KEYRING_FILE=str(keyring), BP_PG_CA_FILE=cfg.pg_ca_file,
+                       BP_ARTICLE_MODEL_DIR=str(root / "unused-model"),
                        DB_PATH=cfg.db_path)
             subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code, str(ROOT / "tools"), str(mid), str(article)],
                            cwd=args.fallback_root, env=env, check=True)

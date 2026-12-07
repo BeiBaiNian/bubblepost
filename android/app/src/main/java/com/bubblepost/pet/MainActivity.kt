@@ -235,8 +235,8 @@ class MainActivity : Activity() {
         filePathCallback = callback
         val accepted = params.acceptTypes
             .map { it.trim().lowercase() }
-            .filter { it in ALLOWED_IMAGE_MIME_TYPES }
-            .ifEmpty { ALLOWED_IMAGE_MIME_TYPES.toList() }
+            .filter { it in ImageUploadPolicy.mimeTypes }
+            .ifEmpty { ImageUploadPolicy.mimeTypes.toList() }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
@@ -308,19 +308,12 @@ class MainActivity : Activity() {
                     if (nameIndex >= 0) displayName = cursor.getString(nameIndex).orEmpty()
                 }
             }
-            val mime = contentResolver.getType(uri)?.lowercase()
-            val extensionAllowed = displayName.substringAfterLast('.', "").lowercase() in ALLOWED_IMAGE_EXTENSIONS
-            val typeAllowed = when {
-                mime != null && mime in ALLOWED_IMAGE_MIME_TYPES -> true
-                mime == null || mime == "application/octet-stream" -> extensionAllowed
-                else -> false
-            }
-            if (!typeAllowed) return R.string.file_type_error
+            if (!ImageUploadPolicy.allowsType(contentResolver.getType(uri), displayName)) return R.string.file_type_error
             if (size < 0L) {
                 size = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
             }
             val sizeAllowed = if (size >= 0L) {
-                size > 0L && size <= MAX_IMAGE_BYTES
+                ImageUploadPolicy.allowsSize(size)
             } else {
                 hasBoundedNonEmptyContent(uri, request)
             }
@@ -346,7 +339,7 @@ class MainActivity : Activity() {
                     val count = it.read(buffer)
                     if (count < 0) break
                     total += count
-                    if (total > MAX_IMAGE_BYTES) return false
+                    if (total > ImageUploadPolicy.MAX_BYTES) return false
                 }
             }
             return total > 0L
@@ -428,13 +421,5 @@ class MainActivity : Activity() {
 
     companion object {
         private const val FILE_CHOOSER_REQUEST = 4101
-        private const val MAX_IMAGE_BYTES = 5L * 1024L * 1024L
-        private val ALLOWED_IMAGE_MIME_TYPES = arrayOf(
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp",
-        )
-        private val ALLOWED_IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp")
     }
 }

@@ -70,6 +70,29 @@ class Articles(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(inbox.retry_failed(first))
         self.assertIsNone(inbox.claim_send(first, "700"))
         self.assertTrue(inbox.accept("700", conv, "overflow", {})[1])
+        with self.assertRaisesRegex(ValueError, "核对说明"):
+            inbox.reconcile_delivery("message", first, "sent", " ")
+        record_event = self.store.record_event
+
+        def fail_audit(kind, **fields):
+            if kind == "delivery_reconciled":
+                raise RuntimeError("audit fixture")
+            record_event(kind, **fields)
+
+        with patch.object(self.store, "record_event", side_effect=fail_audit):
+            with self.assertRaisesRegex(RuntimeError, "audit fixture"):
+                inbox.reconcile_delivery("message", first, "sent", "原会话已显示回复")
+        self.assertEqual(inbox.receipts(0)[0]["status"], "unknown")
+        self.assertEqual(inbox.reconcile_delivery("message", first, "sent", "原会话已显示回复"), "sent")
+        self.assertIsNone(inbox.reconcile_delivery("message", first, "not_sent", "重复结案"))
+        receipt = self.store.db.execute("SELECT status,payload,reply,sticker FROM message_receipt WHERE id=?",
+                                        (first,)).fetchone()
+        self.assertEqual(tuple(receipt), ("sent", "{}", "", ""))
+        events = self.store.db.execute("SELECT kind,chars,detail FROM event ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in events], [
+            ("msg_out", len("一条待发送的回复"), ""),
+            ("delivery_reconciled", 0, f"message {first} sent 原会话已显示回复"),
+        ])
 
     async def test_prepared_reply_rechecks_the_cited_version_after_restart(self):
         conv = "group:onebot:700:41"
@@ -84,8 +107,11 @@ class Articles(unittest.IsolatedAsyncioTestCase):
             return receipt
 
         receipt = await prepare("1")
+        self.assertIsNotNone(inbox.claim_send(receipt, "700"))
+        inbox.finish(receipt, "unknown")
         self.db.update_item(item, title="检修公告", author="", summary="", reflection="", topics=[],
                             text="东门", chunks=[ContentChunk(0, "东门")])
+        self.assertEqual(inbox.reconcile_delivery("message", receipt, "not_sent", "原群未收到回复"), "prepared")
         from bubblepost_pet.inbox import MessageInbox
         other = Store(self.cfg.db_path)
         with closing(other.db):
@@ -106,6 +132,13 @@ class Articles(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(inbox.claim_send(receipt, "700"))
         receipt = await prepare("4")
         self.assertIn("检修公告", inbox.claim_send(receipt, "700")["reply"])
+        inbox.finish(receipt, "unknown")
+        self.assertEqual(inbox.reconcile_delivery("message", receipt, "not_sent", "原群未收到回复"), "prepared")
+        self.assertIn("检修公告", inbox.claim_send(receipt, "700")["reply"])
+        inbox.finish(receipt, "unknown")
+        self.assertTrue(self.db.delete(item))
+        self.assertEqual(inbox.reconcile_delivery("message", receipt, "not_sent", "已删除引用原文"), "ignored")
+        self.assertIsNone(inbox.claim_send(receipt, "700"))
 
     async def test_title_and_chunk_beyond_first_page(self):
         url = "https://example.org/river"

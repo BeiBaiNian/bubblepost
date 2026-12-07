@@ -179,6 +179,7 @@ class Config:
     storage_backend: str = "sqlite"
     pg_dsn: str = ""
     pg_keyring_file: str = ""
+    pg_ca_file: str = ""
     article_model_dir: str = ""
     article_candidate_limit: int = 1000
     history_turns: int = 12                # 上下文保留轮数
@@ -309,6 +310,7 @@ class Config:
             storage_backend=os.environ.get("BP_STORAGE_BACKEND", "sqlite").strip().lower(),
             pg_dsn=_secret("BP_PG_DSN", "BP_PG_DSN_FILE"),
             pg_keyring_file=os.environ.get("BP_PG_KEYRING_FILE", "").strip(),
+            pg_ca_file=os.environ.get("BP_PG_CA_FILE", "").strip(),
             article_model_dir=os.environ.get("BP_ARTICLE_MODEL_DIR", "").strip(),
             article_candidate_limit=max(1, min(1000, _int("BP_ARTICLE_CANDIDATE_LIMIT", 1000))),
             history_turns=max(2, _int("HISTORY_TURNS", 12)),
