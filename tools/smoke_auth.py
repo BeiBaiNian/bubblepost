@@ -470,8 +470,27 @@ async def offline_checks() -> None:
         check("真实凭据文件不含Cookie明文", b"secret-session" not in open(encrypted_path, "rb").read())
         check("真实凭据可解密往返", secrets_store.load(credential_id)["cookies"][0]["name"] == "SESSDATA")
         check("主密钥与密文分离", os.path.isfile(os.path.join(tmp, "real-master.key")))
+        master_path = os.path.join(tmp, "real-master.key")
+        os.remove(master_path)
+        fresh_store = EncryptedCredentialStore(os.path.join(tmp, "real-secrets"), master_path)
+        lost_refused = False
+        try:
+            fresh_store.load(credential_id)
+        except AuthError:
+            lost_refused = True
+        check("主密钥丢失时拒绝解密且不另起新密钥", lost_refused and not os.path.exists(master_path))
+        save_refused = False
+        try:
+            fresh_store.save({"cookies": cookies})
+        except AuthError:
+            save_refused = True
+        check("主密钥丢失时拒绝保存新凭据", save_refused and not os.path.exists(master_path))
         secrets_store.delete(credential_id)
         check("真实凭据文件撤销后确实删除", not os.path.exists(encrypted_path))
+        recovered_id = fresh_store.save({"cookies": cookies})
+        check("凭据全部撤销后可重新建立主密钥", os.path.isfile(master_path)
+              and fresh_store.load(recovered_id)["cookies"][0]["name"] == "SESSDATA")
+        fresh_store.delete(recovered_id)
     else:
         unavailable = False
         try:

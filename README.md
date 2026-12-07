@@ -208,7 +208,7 @@ python -m bubblepost_pet.pg_migrate verify /backup/snapshot.db
 docker compose -f docker-compose.yml -f deploy/compose.pg.yml up -d --no-build --no-deps bubblepost
 ```
 
-确认旧写入端停止后才让 PG 接收新业务。PG 已经受理消息时，回退应用须接管同一 PG、密钥和业务卷。停收并核对回执，切换 `BP_PG_IMAGE`、清空 `BP_DEPLOY_MODEL_DIR`，再执行上面的 `--no-build` 命令。常规 `deploy/start.sh` 会从源码重建应用镜像。
+确认旧写入端停止后才让 PG 接收新业务。PG 已经受理消息时，回退应用须接管同一 PG、密钥和业务卷。停收并核对回执，切换 `BP_PG_IMAGE`、清空 `BP_DEPLOY_MODEL_DIR`，再执行上面的 `--no-build` 命令。SQLite 实例的常规 `deploy/start.sh` 会从源码重建应用镜像；`.env` 设为 PG 时它改用 `BP_PG_IMAGE` 并叠加 `compose.pg.yml`，不会 `--build`。
 
 </details>
 

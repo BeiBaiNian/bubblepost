@@ -1,4 +1,4 @@
-﻿# Local secrets and personal runtime data: database, QQ targets, family/persona, custom stickers, backups
+# Local secrets and personal runtime data: database, QQ targets, family/persona, custom stickers, backups
 .env
 .env.*
 !.env.example
@@ -39,6 +39,13 @@ Thumbs.db
 *.key
 *.p12
 *.pfx
+
+# PostgreSQL keyring、DSN 与部署密钥目录只能放在部署主机的私有目录，不进入仓库
+keyring*.json
+**/keyring*.json
+dsn
+**/dsn
+**/secrets/
 
 # Android builds, local SDK paths and signing keys
 /android/local.properties

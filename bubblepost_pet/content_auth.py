@@ -111,11 +111,20 @@ class EncryptedCredentialStore:
         except OSError:
             pass
 
+    def _has_credentials(self) -> bool:
+        try:
+            return any(name.endswith(".bin") for name in os.listdir(self.root))
+        except FileNotFoundError:
+            return False
+
     def _load_key(self) -> bytes:
         with self._lock:
             if self._key is not None:
                 return self._key
             parent = os.path.dirname(os.path.abspath(self.key_file))
+            # 主密钥丢失而凭据仍在时拒绝另起新密钥；否则旧 Cookie 会被静默判为无法解密。
+            if not os.path.exists(self.key_file) and self._has_credentials():
+                raise AuthError("站点授权主密钥缺失但已有加密凭据，未生成替代密钥，原密文已保留")
             os.makedirs(parent, mode=0o700, exist_ok=True)
             try:
                 fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
