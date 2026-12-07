@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bubblepost_pet.adapters import OneBotAdapter
-from bubblepost_pet.brain import Brain
+from smoke_content import FakeBrain
 from bubblepost_pet.config import Config
 from bubblepost_pet.content import ContentChunk, ExtractedContent
 from bubblepost_pet.content_store import ContentStore
@@ -48,7 +48,7 @@ class Articles(unittest.IsolatedAsyncioTestCase):
                           persona_file="", family_file="", content_auth_enabled=True)
         self.store = Store(self.cfg.db_path)
         self.addCleanup(self.store.db.close)
-        self.pet = Pet(self.cfg, self.store, Brain(self.cfg), AsyncMock())
+        self.pet = Pet(self.cfg, self.store, FakeBrain(self.cfg), AsyncMock())
         self.service = self.pet.content
         self.db = self.service.db
 
@@ -454,7 +454,7 @@ class OneBotDelivery(unittest.IsolatedAsyncioTestCase):
             store = Store(cfg.db_path, isolation=False, legacy_recall=True)
             try:
                 prompts, sent = [], []
-                class Capture(Brain):
+                class Capture(FakeBrain):
                     def chat(self, messages, **kwargs):
                         prompts.append((kwargs["conv"], str(messages)))
                         return "收到"
@@ -514,7 +514,7 @@ class OneBotDelivery(unittest.IsolatedAsyncioTestCase):
                          onebot_listen_port=0, api_key="", group_require_at=False, group_enabled=True,
                          owner_ids=("15",), sticker_dir=str(Path(tmp) / "stickers"), persona_file="", family_file="")
             store = Store(cfg.db_path)
-            pet = Pet(cfg, store, Brain(cfg), AsyncMock())
+            pet = Pet(cfg, store, FakeBrain(cfg), AsyncMock())
             account = ["700"]
             sent, outcomes = [], []
             listening = asyncio.get_running_loop().create_future()

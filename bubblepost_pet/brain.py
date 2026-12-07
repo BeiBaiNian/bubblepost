@@ -2,11 +2,12 @@
 
 设计要点：
 1. 全部用标准库 urllib，不装任何第三方包。
-2. 没有 API Key 时自动降级为 MockBrain，全流程仍可跑通（用来验证逻辑）。
+2. 模型未接通时抛出 BrainUnavailable，由交互入口选择提示语。
 3. "说话" 和 "决策" 分两次调用：决策走 JSON 模式，稳定可控。
 """
 from __future__ import annotations
 
+import http.client
 import json
 import random
 import re
@@ -117,6 +118,28 @@ def _now_clock() -> str:
     return f"{_format_ts()}，星期{weekday}"
 
 
+OFFLINE_REPLIES = (
+    "咕噜……我的小脑袋这回没接上，只吐出了个泡泡。🐟",
+    "尾巴摇得挺好，小脑袋倒是没连上。咕嘟。",
+    "喂喂，小脑袋在吗？……看来这回只有鱼鳃接通了。",
+    "我张嘴啦，可小脑袋还没接上。你看，又是一个泡泡。",
+    "等一下呀，我的小脑袋掉线了，尾巴还在这儿。",
+    "咕？小脑袋的信号游丢了。等它游回来咱们再聊。",
+)
+
+
+def offline_reply() -> str:
+    return random.choice(OFFLINE_REPLIES)
+
+
+class BrainUnavailable(RuntimeError):
+    """本次没有得到可用的模型回答。消息可供管理员排查。"""
+
+
+class _UnsupportedResponseFormat(BrainUnavailable):
+    pass
+
+
 class Brain:
     """DeepSeek Chat Completions 客户端（OpenAI 兼容）。
 
@@ -144,23 +167,30 @@ class Brain:
         if getattr(self.cfg, "session_id", ""):
             # OpenCode Go 要求每次请求带稳定的会话标识，用于路由和缓存
             headers["x-opencode-session"] = self.cfg.session_id
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        last_err: Exception | None = None
         for attempt in range(3):
             try:
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:400]
-                last_err = RuntimeError(f"HTTP {e.code}: {detail}")
-                if e.code in (429, 500, 502, 503, 504):
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise last_err
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                last_err = RuntimeError(f"网络错误: {e}")
-                time.sleep(1.5 * (attempt + 1))
-        raise last_err or RuntimeError("未知错误")
+                with e:
+                    if payload.get("response_format") and e.code in (400, 422):
+                        detail = e.read(4096).decode("utf-8", "replace").lower()
+                        unsupported = ("not supported", "unsupported", "unknown", "unrecognized",
+                                       "not allowed", "not permitted", "unexpected", "不支持")
+                        if (("response_format" in detail or "json_object" in detail)
+                                and any(word in detail for word in unsupported)):
+                            raise _UnsupportedResponseFormat("网关不接受 JSON 输出格式") from e
+                if attempt == 2 or e.code not in (429, 500, 502, 503, 504):
+                    hint = {401: "，请检查 API Key", 403: "，请检查模型权限",
+                            404: "，请检查接口地址和模型名", 429: "，请检查限流或额度"}
+                    raise BrainUnavailable(f"模型接口返回 HTTP {e.code}{hint.get(e.code, '')}") from e
+            except (OSError, http.client.HTTPException) as e:
+                if attempt == 2:
+                    raise BrainUnavailable("模型连接失败或超时，请检查网络和接口地址") from e
+            except ValueError as e:
+                raise BrainUnavailable("请检查模型接口地址和响应格式") from e
+            time.sleep(1.5 * (attempt + 1))
 
     def chat(
         self,
@@ -174,7 +204,7 @@ class Brain:
         scene: str = "",
     ) -> str:
         if self.mock:
-            return self._mock(messages, json_mode)
+            raise BrainUnavailable("未配置 LLM_API_KEY")
 
         def build(mt: int) -> dict[str, Any]:
             p: dict[str, Any] = {
@@ -194,6 +224,8 @@ class Brain:
         if not text:
             # 推理模型可能把预算全花在 reasoning 上，加预算再要一次
             text = self._request(build(min(4096, max(mt * 3, 1200))), meta)
+        if not text:
+            raise BrainUnavailable("模型没有返回可用的回答正文")
         return text
 
     @staticmethod
@@ -265,66 +297,31 @@ class Brain:
 
     @staticmethod
     def _extract(data: dict[str, Any]) -> str:
-        """正常取 content；推理模型 content 为空时，从 reasoning 末尾捞一句。"""
+        """只接收面向用户的正文。"""
         try:
-            choice = data["choices"][0]
-            msg = choice.get("message") or {}
+            content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, AttributeError):
             return ""
-        content = (msg.get("content") or "").strip()
-        if content:
-            return content
-        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
-        if not reasoning:
-            return ""
-        parts = re.split(r"[。！？!?\n]+", reasoning)
-        for seg in reversed(parts):
-            seg = seg.strip(" ，,、：:；;")
-            if len(seg) >= 4:
-                return seg[:150]
-        return ""
+        if isinstance(content, list):
+            return "".join(part["text"] for part in content if isinstance(part, dict)
+                           and part.get("type") == "text" and isinstance(part.get("text"), str)).strip()
+        return content.strip() if isinstance(content, str) else ""
 
     def _request(self, payload: dict[str, Any], meta: dict[str, str]) -> str:
         try:
             data = self._post(payload)
-        except RuntimeError:
+        except _UnsupportedResponseFormat:
             # 有些 OpenAI 兼容网关不支持 response_format，降级重试一次
-            if not payload.get("response_format"):
-                raise
             payload.pop("response_format", None)
             data = self._post(payload)
         if not isinstance(data, dict) or "choices" not in data:
-            raise RuntimeError(f"响应结构异常: {str(data)[:300]}")
-        self._emit_usage(self.extract_usage(data, self.cfg.model), meta)
+            raise BrainUnavailable("模型响应缺少 choices 字段")
+        try:
+            usage = self.extract_usage(data, self.cfg.model)
+        except (TypeError, ValueError, OverflowError):
+            usage = {}
+        self._emit_usage(usage, meta)
         return self._extract(data)
-
-    # ---------------- Mock ----------------
-    def _mock(self, messages: list[dict[str, str]], json_mode: bool) -> str:
-        if json_mode:
-            action = random.choices(
-                ["talk", "play", "diary", "sleep", "idle"],
-                weights=[35, 35, 15, 10, 5],
-            )[0]
-            text = ""
-            if action == "talk":
-                text = random.choice(
-                    [
-                        "喂……我有点饿了，投喂一下？",
-                        "刚刚我数了缸里的泡泡，一共一百零三个。",
-                        "你今天怎么这么慢才来找我。",
-                    ]
-                )
-            return json.dumps(
-                {"action": action, "text": text, "thought": "mock 决策"},
-                ensure_ascii=False,
-            )
-        return random.choice(
-            [
-                "……我在呢。（尾巴甩了一下）",
-                "嗯？你刚刚是不是偷看别的鱼了。",
-                "有点饿，但没有很饿，大概七分饿。",
-            ]
-        )
 
 
 # --------------------------------------------------------------------------

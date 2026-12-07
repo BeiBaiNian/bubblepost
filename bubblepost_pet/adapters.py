@@ -174,7 +174,7 @@ class ConsoleAdapter:
                 print(memory_text(pet.store, conv=CONSOLE_CONV), flush=True)
                 continue
             if cmd == "/play":
-                await pet.play(announce=False, conv=CONSOLE_CONV)
+                print(await pet.play(announce=False, conv=CONSOLE_CONV), flush=True)
                 print(pet.describe(), flush=True)
                 continue
             if cmd == "/diary":
@@ -191,7 +191,7 @@ class ConsoleAdapter:
                 continue
             reply = await pet.reply(line, scene="private", conv=CONSOLE_CONV)
             await self.send(reply)
-            await pet.maybe_sticker(conv=CONSOLE_CONV)
+            await pet.send_reply_sticker(CONSOLE_CONV)
 
 
 # --------------------------------------------------------------------------
@@ -287,8 +287,8 @@ class TelegramAdapter:
                     await self.send(await asyncio.to_thread(pet.quota_text, True))
                     continue
                 if cmd == "/play":
-                    await pet.play(announce=False, conv=conv)
-                    await self.send(pet.describe())
+                    line = await pet.play(announce=False, conv=conv)
+                    await self.send(f"{line}\n{pet.describe()}")
                     continue
                 quick = pet.try_quick_command(text, conv=conv)
                 if quick is not None:
@@ -298,7 +298,7 @@ class TelegramAdapter:
                     text, scene=scene, conv=conv, message_ts=msg.get("date")
                 )
                 await self.send(reply)
-                await pet.maybe_sticker(conv=conv)
+                await pet.send_reply_sticker(conv)
 
 
 # --------------------------------------------------------------------------

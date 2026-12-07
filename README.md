@@ -6,7 +6,7 @@
 
 ## 快速启动
 
-终端试玩需要 **Python 3.10 或更高版本**，默认使用 SQLite 和模拟回复，无需 API Key 或 QQ 账号。用 Git 获取源码可以执行以下命令。
+终端试玩需要 **Python 3.10 或更高版本**，默认使用 SQLite。没有 API Key 或 QQ 账号也能喂食、查状态。用 Git 获取源码可以执行以下命令。
 
 ```sh
 git clone https://github.com/BeiBaiNian/bubblepost.git bubblepost-pet
@@ -23,6 +23,8 @@ python -m bubblepost_pet
 看到「自检通过」后，第二条命令会打开聊天提示符。输入「显示饥饿度」查询数值，输入 `/quit` 退出。想单独和它聊一句，可以执行 `python -m bubblepost_pet --ask "今天过得怎么样？"`。
 
 需要模型回复时，将 `.env.example` 复制为 `.env`，填写 `DEEPSEEK_API_KEY` 后重新启动。已有 `.env` 的实例直接编辑原文件。也可设置 `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL` 和宠物昵称 `PET_NAME`。[完整配置示例](.env.example)
+
+如果泡泡说「咕噜……我的小脑袋这回没接上，只吐出了个泡泡。🐟」，说明这次聊天没有收到可用的模型回答。它会换着说几句，这些提示不会写进聊天记忆或增加经验。初次使用请先配置 Key，已经配好可以到管理面板「概览 → 聊天模型」查看最近一次聊天调用的结果。
 
 ## 功能
 

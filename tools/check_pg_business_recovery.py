@@ -277,7 +277,7 @@ def run_app(cfg, mid, article, *, before_backup):
         assert pet.inbox.reconcile_delivery("reading", request, "not_sent", "原群未收到通知") == "pending"
         stale, fresh = pet.inbox.accept("700", GROUP, "old-version", {})
         assert fresh and pet.inbox.start(stale)
-        with patch.object(pet.brain, "chat", return_value="原群资料"):
+        with patch.object(pet.brain, "mock", False), patch.object(pet.brain, "chat", return_value="原群资料"):
             asyncio.run(pet.reply("备份后收录讲了什么", "group", conv=GROUP, receipt=stale))
         assert pet.inbox.claim_send(stale, "700") is not None
         pet.inbox.finish(stale, "unknown")

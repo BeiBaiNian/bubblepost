@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from contextlib import closing
 import html
+import json
 import os
 from pathlib import Path
 import statistics
@@ -185,7 +186,7 @@ def real_model(cfg):
         # Generation is mocked here; verify the normal chat entry point retains app-built citations.
         question = cases[2][0]
         source = service.select_evidence(question, GROUP, touch=False)
-        with patch.object(pet.brain, "chat", return_value="听潮") as generate:
+        with patch.object(pet.brain, "mock", False), patch.object(pet.brain, "chat", return_value="听潮") as generate:
             reply = asyncio.run(pet.reply(question, "group", conv=GROUP))
         assert source.citation in reply and "00:00" in reply
         prompt = str(generate.call_args.args)
@@ -307,7 +308,9 @@ def project_documents(cfg):
         for i, (conv, title, paragraph, _, _) in enumerate(fixtures):
             url = f"https://example.invalid/public-document-{i}"
             page = f"<html><title>{title}</title><article><p>{html.escape(paragraph)}</p></article></html>"
-            with patch.object(SafeFetcher, "fetch", return_value=FetchResult(url, url, "text/html", page.encode())):
+            with (patch.object(SafeFetcher, "fetch", return_value=FetchResult(url, url, "text/html", page.encode())),
+                  patch.object(pet.brain, "mock", False),
+                  patch.object(pet.brain, "chat", side_effect=[paragraph, json.dumps({"summary": paragraph})])):
                 asyncio.run(pet.reply(url, conv=conv))
                 assert asyncio.run(service.run_once(pet))
                 assert service.db.by_url(url)["status"] == "ready"

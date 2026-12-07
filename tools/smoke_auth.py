@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bubblepost_pet.admin import AdminServer  # noqa: E402
-from bubblepost_pet.brain import Brain  # noqa: E402
+from smoke_content import FakeBrain
 from bubblepost_pet.config import Config  # noqa: E402
 from bubblepost_pet.content import (  # noqa: E402
     ContentChunk, ContentError, ExtractedContent, detect_access_challenge,
@@ -97,7 +97,7 @@ def make_pet(tmp: str):
         sent.append((conv, text))
         return True
 
-    pet = Pet(cfg, store, Brain(cfg), send)
+    pet = Pet(cfg, store, FakeBrain(cfg), send)
     pet.conv_sender = send_conv
     pet.content.auth.secrets = MemorySecrets()
     pet.content.auth.worker_factory = FakeWorker

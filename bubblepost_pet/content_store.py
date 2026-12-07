@@ -535,10 +535,10 @@ class ContentStore:
             rows = self.db.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def release_notification(self, request_id: int) -> None:
+    def release_notification(self, request_id: int, delay: int = 5) -> None:
         with self._lock, self.db:
             self.db.execute("UPDATE content_request SET status='pending',attempts=MAX(0,attempts-1),next_notify_at=? "
-                            "WHERE id=? AND status='preparing'", (time.time() + 5, request_id))
+                            "WHERE id=? AND status='preparing'", (time.time() + delay, request_id))
 
     def claim_notification(self, route: str = "", parent_id: str = "", *, prepare: bool = False) -> dict[str, Any] | None:
         now = time.time()

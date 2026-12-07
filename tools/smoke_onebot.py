@@ -147,7 +147,9 @@ async def check(temp: str, logs: io.StringIO) -> None:
             await resume.wait()
             return await original_reply(*args, **kwargs)
 
-        with patch.object(pet, "reply", slow_reply):
+        with (patch.object(pet, "reply", slow_reply),
+              patch.object(pet.brain, "mock", False),
+              patch.object(pet.brain, "chat", return_value="收到啦。")):
             first = await asyncio.to_thread(post, port, event)
             await asyncio.wait_for(started.wait(), 5)
             waiting = await asyncio.to_thread(post, port, lifecycle)

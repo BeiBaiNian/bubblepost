@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import PROJECT_NAME, __version__
 from .adapters import build_adapter
-from .brain import Brain, _format_ts, build_reply_messages, clean_reply
+from .brain import OFFLINE_REPLIES, Brain, _format_ts, build_reply_messages, clean_reply
 from .config import Config
 from .life import Pet
 from .legacy_audit import (LegacyReviewRequired, archived_record, archived_records, audit_legacy_db,
@@ -76,7 +76,7 @@ def _make(cfg: Config, db: str | None = None) -> tuple[Store, Brain, Pet, list[s
 async def selftest() -> int:
     tmpdir = tempfile.mkdtemp(prefix="bubblepost-pet-")
     cfg = Config()
-    cfg.api_key = ""           # 强制 mock
+    cfg.api_key = ""
     cfg.db_path = os.path.join(tmpdir, "selftest.db")
     cfg.quiet_hours = (3.0, 4.0)
     cfg.model = "glm-5.3-flash"
@@ -101,6 +101,18 @@ async def selftest() -> int:
     check("tick 衰减", float(st["hunger"]) < 80, f"hunger={float(st['hunger']):.1f}")
 
     # 2. 对话
+    disconnected = await pet.reply("听得到吗", conv="private:offline")
+    check("未配 Key 时提示小脑袋未接通", disconnected in OFFLINE_REPLIES)
+    check("连接提示不进历史和记忆", not store.history_count("private:offline")
+          and not store.recall("", 4, conv="private:offline"))
+
+    # 后面的检查需要一次成功的模型回复，用本地响应验证入库和隔离。
+    def fixture_response(payload):
+        content = '{"action":"idle","text":"","thought":"歇一会儿"}' if "response_format" in payload else "我在数泡泡呢。"
+        return {"choices": [{"message": {"content": content}}]}
+
+    brain._post = fixture_response
+    brain.mock = False
     reply = await pet.reply("在吗，今天过得怎么样", conv="private:1")
     check("回复非空", bool(reply.strip()), reply[:40])
 
@@ -630,6 +642,10 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f"已清理超过 {cfg.stats_retention_days} 天的数据：{removed}")
         return 0
     if args.ask:
+        quick = pet.try_quick_command(args.ask, conv="private:cli")
+        if quick is not None:
+            print(quick)
+            return 0
         from uuid import uuid4
         request_id = uuid4().hex
         pet.content.delivery_route = lambda: "cli"
@@ -740,7 +756,7 @@ async def main_async(args: argparse.Namespace) -> int:
         return _persona(args.persona)
 
     if brain.mock:
-        print("[!] 没读到 DEEPSEEK_API_KEY，正在用 Mock 大脑（只会敷衍你）。", flush=True)
+        print("[模型] 尚未配置 API Key。可以先喂食和查状态。要聊天，请在 .env 填写 DEEPSEEK_API_KEY 后重启。", flush=True)
     persona_path = cfg.persona_file
     persona_name = os.path.basename(persona_path) if os.path.exists(persona_path) else "内置人设"
     print(

@@ -679,6 +679,10 @@ class AdminServer:
                 quota = outer.pet.quota
                 quota_url = f" data-quota-url='/quota/summary?{q}'" if quota.remote_enabled() else ""
                 quota_summary = self._quota_summary(quota.report(allow_remote=False))
+                if outer.cfg.api_key:
+                    model_status = outer.store.state_value("model_reply_status") or "已配置，等待首次聊天调用"
+                else:
+                    model_status = "尚未配置。请在 .env 填写 DEEPSEEK_API_KEY 或 LLM_API_KEY 后重启。"
                 body = f"""
 <div class="grid">
 <div class="stat"><div class="stat-val">{total_mem}</div><div class="stat-lbl">记忆总数</div></div>
@@ -689,6 +693,8 @@ class AdminServer:
 <p class="muted" style="margin:-8px 2px 20px">内存占比 = {_esc(PROJECT_NAME)}主进程工作集 ÷ 服务器物理内存，不含 NapCat / QQ 等其他进程。{_esc(memory_detail)}</p>
 <div class="card"><div class="card-title">数值系统</div>
 <div class="status-grid">{status_html}</div></div>
+<div class="card"><div class="card-title">聊天模型</div>
+<p>{_esc(outer.cfg.model)} · {_esc(model_status)}</p></div>
 <div class="card"><div class="card-title">OpenCode Go 额度<a href='/quota?{q}' class='muted'>详情 / 刷新官方 →</a></div>
 <div{quota_url}>{quota_summary}</div></div>
 <div class="card"><div class="card-title">记忆分布</div>

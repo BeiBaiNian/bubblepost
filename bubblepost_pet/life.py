@@ -11,6 +11,7 @@ import asyncio
 import base64
 import html
 import json
+import logging
 import os
 import random
 import re
@@ -20,12 +21,13 @@ from typing import Any, Awaitable, Callable
 
 from . import __version__
 from .brain import (
-    Brain, _format_ts, build_reply_messages, clean_reply, decide_messages, parse_json,
+    Brain, BrainUnavailable, _format_ts, build_reply_messages, clean_reply, decide_messages,
+    offline_reply, parse_json,
 )
 from .config import Config
 from .conversation import chat_key, chat_route, shared_scope
 from .content import ContentError
-from .content_service import ContentService
+from .content_service import ArticleEvidence, ContentService
 from .quota import Quota
 from .report import stats_line
 from contextvars import ContextVar
@@ -580,6 +582,7 @@ class Pet:
         conv = (conv or "").strip() or self._default_conv(scene)
         scene = scene or scene_of_conv(conv)
         message_ts = time.time() if message_ts is None else float(message_ts)
+        self._sticker.set(None)
         # 群里不知道是谁时别一律叫"爸爸"，否则记忆和提示词都会被带偏
         who = speaker or ("群友" if scene == "group" else self.cfg.owner_name)
         if not receipt:
@@ -587,6 +590,8 @@ class Pet:
                 "msg_in", conv=conv, scene=scene, chars=len(user_text or ""),
                 detail=(who + (f" [图x{len(image_urls)}]" if image_urls else ""))[:180],
             )
+        if getattr(self.brain, "mock", False):
+            return self._offline_reply(user_text, conv, scene, receipt, BrainUnavailable("未配置 LLM_API_KEY"))
         # 纯图消息：按概率收藏表情包，收了就自己回一句（不走模型）
         if image_urls and user_text.strip() in ("", "（发来一张图片）"):
             collected = await self._maybe_collect_sticker(image_urls, conv, who, user_text, message_ts, receipt)
@@ -663,36 +668,29 @@ class Pet:
                     self.inbox.ignore(receipt)
                     return "资料刚刚更新，请重新提问。"
                 self.store.link_reading("message_receipt", receipt)
-        try:
-            if evidence and evidence.direct:
-                raw = evidence.direct
-            elif evidence and not self.content.still_visible(evidence, conv):
-                raw = "资料刚刚更新，请重新提问。"
-            else:
-                raw = await asyncio.to_thread(self.brain.chat, messages, purpose="reply", conv=conv, scene=scene)
-        except Exception as e:  # 网络/额度问题不能让宠物死掉
-            text = ("（这张图我盯着看了半天，什么也没看出来……我的眼睛好像还没长出来）"
-                    if image_urls else f"（{self.cfg.pet_name}暂时没能收到模型回复）")
-            with self.store.atomic(), self.store.reading_from(article_ids):
-                if evidence and not self.content.still_visible(evidence, conv):
-                    if receipt:
-                        self.inbox.ignore(receipt)
-                    return "资料刚刚更新，请重新提问。"
-                self.store.record_event("error", conv=conv, scene=scene, detail=f"reply: {type(e).__name__}")
-                if receipt:
-                    self.inbox.prepare(receipt, text)
-            return text
         if evidence and evidence.direct:
             text = evidence.direct
         else:
-            text = clean_reply(raw) or "……（吐了个泡泡）"
-            text = self._take_sticker_tag(text) or "……"
-            text = self._decorate(text)
-        with self.store.atomic(), self.store.reading_from(article_ids):
             if evidence and not self.content.still_visible(evidence, conv):
                 if receipt:
                     self.inbox.ignore(receipt)
                 return "资料刚刚更新，请重新提问。"
+            try:
+                raw = await asyncio.to_thread(self.brain.chat, messages, purpose="reply", conv=conv, scene=scene)
+                text = self._take_sticker_tag(clean_reply(raw))
+                if not text and not self._sticker.get():
+                    raise BrainUnavailable("模型没有返回可用的回答正文")
+            except Exception as exc:
+                return self._offline_reply(user_text, conv, scene, receipt, exc, evidence)
+            text = self._decorate(text or "……")
+        with self.store.atomic(), self.store.reading_from(article_ids):
+            if evidence and not self.content.still_visible(evidence, conv):
+                self._sticker.set(None)
+                if receipt:
+                    self.inbox.ignore(receipt)
+                return "资料刚刚更新，请重新提问。"
+            if not (evidence and evidence.direct):
+                self.store.set_state({"model_reply_status": f"{_format_ts()} · 已接通"})
             if evidence and evidence.citation:
                 text += "\n" + evidence.citation
             self.store.add_history(
@@ -718,11 +716,34 @@ class Pet:
             )
             return text
 
-    def _finish_reply(self, receipt: int, text: str, conv: str, user_text: str) -> None:
+    def _offline_reply(self, user_text: str, conv: str, scene: str, receipt: int,
+                       error: Exception, evidence: ArticleEvidence | None = None) -> str:
+        reason = str(error) if isinstance(error, BrainUnavailable) else type(error).__name__
+        unconfigured = getattr(self.brain, "mock", False)
+        article_ids = tuple(i for i, _ in evidence.versions()) if evidence else ()
+        with self.store.atomic(), self.store.reading_from(article_ids):
+            if evidence and not self.content.still_visible(evidence, conv):
+                if receipt:
+                    self.inbox.ignore(receipt)
+                return "资料刚刚更新，请重新提问。"
+            text = offline_reply()
+            self.store.record_event("mock_reply" if unconfigured else "error", conv=conv, scene=scene,
+                                    detail=f"reply: {reason}")
+            updates: dict[str, Any] = {"last_user_msg": time.time(), "pending_reply": 0, "ignored_streak": 0}
+            if not unconfigured:
+                updates["model_reply_status"] = f"{_format_ts()} · {reason}"
+                logging.getLogger(__name__).warning("聊天模型暂未接通（%s）", reason)
+            self.store.set_state(updates)
+            self._finish_reply(receipt, text, conv, user_text, stickers=False)
+            return text
+
+    def _finish_reply(self, receipt: int, text: str, conv: str, user_text: str, *, stickers: bool = True) -> None:
+        sticker = self._pick_sticker() if stickers else None
         if receipt:
             self.store.record_event("msg_in", conv=conv, scene=scene_of_conv(conv), chars=len(user_text))
-            self.inbox.prepare(receipt, text, self._pick_sticker() or "")
+            self.inbox.prepare(receipt, text, sticker or "")
         else:
+            self._sticker.set(sticker)
             self.store.record_event("msg_out", conv=conv, scene=scene_of_conv(conv), chars=len(text))
 
     # ------------------------------------------------------------------
@@ -842,6 +863,12 @@ class Pet:
                 return random.choice(files)
         return None
 
+    async def send_reply_sticker(self, conv: str) -> None:
+        path = self._sticker.get()
+        self._sticker.set(None)
+        if path:
+            await self.maybe_sticker(conv=conv, path=path)
+
     async def maybe_sticker(self, force: bool = False, conv: str = "", path: str | None = None) -> bool:
         """优先发模型点名的表情包，其次随机；目录里没图就什么也不干。"""
         if self.image_sender is None and self.image_conv_sender is None:
@@ -924,7 +951,6 @@ class Pet:
         self,
         sys_prompt: str,
         user_prompt: str,
-        fallback: str,
         max_tokens: int = 180,
         *,
         conv: str = "",
@@ -941,9 +967,14 @@ class Pet:
                 conv=conv,
                 scene=scene,
             )
-            return clean_reply(raw) or fallback
-        except Exception:
-            return fallback
+        except BrainUnavailable:
+            raise
+        except Exception as exc:
+            raise BrainUnavailable(type(exc).__name__) from exc
+        text = clean_reply(raw)
+        if not text:
+            raise BrainUnavailable("模型没有返回可用的回答正文")
+        return text
 
     def _self_system(self, mood_note: str = "") -> str:
         st = self.store.state()
@@ -959,7 +990,6 @@ class Pet:
         line = await self._narrate(
             self._self_system(),
             f"你刚才在{result['game']}，结果是：{result['detail']}。写一句你此刻的自言自语。",
-            f"（{result['detail']}，我自己玩了一会儿）",
             conv=conv,
             purpose="play",
         )
@@ -986,7 +1016,6 @@ class Pet:
         line = await self._narrate(
             self._self_system("你正在自己琢磨一件小事，语气要像真的想明白了点什么。"),
             f"你在研究「{topic}」。用一句自言自语说出你琢磨出来的结论，可以很离谱但要好笑。",
-            f"（我想了半天{topic}，没想明白）",
             160,
             conv=conv,
             purpose="study",
@@ -1001,7 +1030,6 @@ class Pet:
         line = await self._narrate(
             self._self_system("你在翻旧记忆，语气要有点怀旧。"),
             f"你想起了这些旧事：{hint}。用一句自言自语说出你现在的感受。",
-            "（有点想以前的事了）",
             160,
             conv=conv,
             purpose="muse",
@@ -1015,12 +1043,15 @@ class Pet:
         conv = (conv or "").strip() or self._peek_conv("self")
         async with self._lock:
             roll = random.random()
-            if roll < 0.6:
-                line, note, safe = await self._act_game(conv)
-            elif roll < 0.85:
-                line, note, safe = await self._act_study(conv)
-            else:
-                line, note, safe = await self._act_muse(conv)
+            try:
+                if roll < 0.6:
+                    line, note, safe = await self._act_game(conv)
+                elif roll < 0.85:
+                    line, note, safe = await self._act_study(conv)
+                else:
+                    line, note, safe = await self._act_muse(conv)
+            except BrainUnavailable:
+                return offline_reply()
 
             mem_conv = "self" if safe else conv
             self.store.add_memory("play", f"{note}。我说：{line}", 1.0, conv=mem_conv)
@@ -1051,20 +1082,9 @@ class Pet:
                 "写今天这一篇。"
             )
             try:
-                raw = await asyncio.to_thread(
-                    self.brain.chat,
-                    [{"role": "system", "content": sys_prompt},
-                     {"role": "user", "content": user_prompt}],
-                    max_tokens=200,
-                    purpose="diary",
-                    conv=conv,
-                    scene=scene_of_conv(conv),
-                )
-                text = clean_reply(raw)
-            except Exception:
-                text = ""
-            if not text:
-                text = "今天没什么特别的事，就是一直在等。"
+                text = await self._narrate(sys_prompt, user_prompt, 200, purpose="diary", conv=conv)
+            except BrainUnavailable:
+                return offline_reply()
             self.store.add_diary(f"{time.strftime('%m-%d %H:%M')} [日记] {text}", conv)
             # 日记可能带私聊内容，scope=journal：不参与聊天召回
             route = chat_route(conv)
@@ -1121,6 +1141,8 @@ class Pet:
 
         if self.in_quiet_hours():
             return {"action": "sleep", "text": "", "thought": "静默时段"}
+        if getattr(self.brain, "mock", False):
+            return {"action": "idle", "text": "", "thought": "等待配置模型"}
         if self.quota_guard_tripped():
             self._apply(mood=-0.2)
             return {"action": "idle", "text": "", "thought": "额度保护：暂停自主思考"}
@@ -1131,7 +1153,6 @@ class Pet:
             self.store.recall(f"{self.cfg.owner_name} 今天", 4, conv=conv)
         )
         messages = decide_messages(self.cfg, st, hint)
-        decision: dict[str, Any] = {}
         try:
             raw = await asyncio.to_thread(
                 self.brain.chat, messages,
@@ -1139,14 +1160,14 @@ class Pet:
                 purpose="decide", conv=conv, scene=scene,
             )
             decision = parse_json(raw)
+            action = str(decision.get("action") or "").strip().lower()
+            text = clean_reply(str(decision.get("text") or ""))
+            if action not in ("talk", "play", "diary", "sleep", "idle") or (action == "talk" and not text):
+                raise BrainUnavailable("模型没有返回可用的行动决定")
         except Exception as e:
-            decision = {"action": "idle", "thought": f"决策失败：{e}"}
-            self.store.record_event("error", conv=conv, scene=scene, detail=f"decide: {e}"[:180])
-
-        action = str(decision.get("action", "idle")).strip().lower()
-        text = clean_reply(str(decision.get("text", "") or ""))
-        if action not in ("talk", "play", "diary", "sleep", "idle"):
-            action = "idle"
+            reason = str(e) if isinstance(e, BrainUnavailable) else type(e).__name__
+            self.store.record_event("error", conv=conv, scene=scene, detail=f"decide: {reason}")
+            return {"action": "idle", "text": "", "thought": "模型暂时未接通"}
 
         # 硬约束：身体不行就别逞强
         if action == "talk" and not self._can_proactive():
@@ -1155,8 +1176,6 @@ class Pet:
             action = "idle"
 
         if action == "talk":
-            if not text:
-                text = "……在吗。"
             await self._say(text, kind="talk", conv=conv)
         elif action == "play":
             await self.play(announce=True, conv=conv)
