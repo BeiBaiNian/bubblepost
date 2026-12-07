@@ -20,6 +20,7 @@ from bubblepost_pet.brain import Brain
 from bubblepost_pet.config import Config
 from bubblepost_pet.content import ContentChunk, ExtractedContent
 from bubblepost_pet.content_store import ContentStore
+from bubblepost_pet.inbox import InboxBusy
 from bubblepost_pet.legacy_audit import (
     LegacyReviewRequired, archived_record, archived_records, audit_legacy_db, classify_archived, prepare_legacy_copy,
 )
@@ -50,6 +51,61 @@ class Articles(unittest.IsolatedAsyncioTestCase):
         self.pet = Pet(self.cfg, self.store, Brain(self.cfg), AsyncMock())
         self.service = self.pet.content
         self.db = self.service.db
+
+    def test_queue_capacity_dedup_and_interrupted_delivery(self):
+        inbox, conv = self.pet.inbox, "private:onebot:700:10"
+        with self.store.atomic():
+            first, _ = inbox.accept("700", conv, "0", {})
+            for i in range(1, 1024):
+                self.assertTrue(inbox.accept("700", conv, str(i), {})[1])
+        with self.assertRaisesRegex(InboxBusy, "queue_full"):
+            inbox.accept("700", conv, "overflow", {})
+        self.assertEqual(inbox.accept("700", conv, "0", {}), (first, False))
+        self.assertTrue(inbox.start(first))
+        inbox.prepare(first, "一条待发送的回复")
+        self.assertIsNotNone(inbox.claim_send(first, "700"))
+        pending = inbox.recover("700")
+        self.assertEqual(len(pending), 1023)
+        self.assertEqual(inbox.receipts(0)[0]["status"], "unknown")
+        self.assertFalse(inbox.retry_failed(first))
+        self.assertIsNone(inbox.claim_send(first, "700"))
+        self.assertTrue(inbox.accept("700", conv, "overflow", {})[1])
+
+    async def test_prepared_reply_rechecks_the_cited_version_after_restart(self):
+        conv = "group:onebot:700:41"
+        item = ready(self.db, "https://example.invalid/notice", conv, "检修公告", [ContentChunk(0, "西门")])
+        inbox = self.pet.inbox
+
+        async def prepare(event):
+            receipt, fresh = inbox.accept("700", conv, event, {})
+            self.assertTrue(fresh and inbox.start(receipt))
+            with patch.object(self.pet.brain, "chat", return_value="西门"):
+                await self.pet.reply("检修公告讲了什么", "group", conv=conv, receipt=receipt)
+            return receipt
+
+        receipt = await prepare("1")
+        self.db.update_item(item, title="检修公告", author="", summary="", reflection="", topics=[],
+                            text="东门", chunks=[ContentChunk(0, "东门")])
+        from bubblepost_pet.inbox import MessageInbox
+        other = Store(self.cfg.db_path)
+        with closing(other.db):
+            restarted = MessageInbox(other)
+            self.assertTrue(restarted.recover("700"))
+            self.assertIsNone(restarted.claim_send(receipt, "700"))
+            self.assertEqual(restarted.receipts(0)[0]["status"], "ignored")
+        receipt = await prepare("2")
+        self.db.db.execute("DELETE FROM content_binding WHERE item_id=? AND conv=?", (item, conv))
+        self.db.db.commit()
+        self.assertIsNone(inbox.claim_send(receipt, "700"))
+
+        item = ready(self.db, "https://example.invalid/legacy-note", conv, "检修公告", [ContentChunk(0, "南门")])
+        receipt = await prepare("3")
+        with self.store.atomic():
+            self.db.db.execute("UPDATE content_dependency SET evidence_generation=NULL WHERE target='message_receipt' "
+                               "AND record_id=?", (str(receipt),))
+        self.assertIsNone(inbox.claim_send(receipt, "700"))
+        receipt = await prepare("4")
+        self.assertIn("检修公告", inbox.claim_send(receipt, "700")["reply"])
 
     async def test_title_and_chunk_beyond_first_page(self):
         url = "https://example.org/river"

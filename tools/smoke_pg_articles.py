@@ -11,7 +11,7 @@ from pathlib import Path
 import statistics
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bubblepost_pet.__main__ import _make, main_async
 from bubblepost_pet.admin import AdminServer
 from bubblepost_pet.article_encoder import ModelUnavailable
-from bubblepost_pet.content import ContentChunk
+from bubblepost_pet.content import ContentChunk, FetchResult, SafeFetcher
 from bubblepost_pet.pg_article_index import PgArticleIndex
 from bubblepost_pet.store import _tokens
 from smoke_pg_panel import fixture_config
@@ -68,7 +68,12 @@ def lifecycle(cfg):
             assert not store.db.query("SELECT 1 FROM bubblepost_v1.article_index WHERE item_id IN (%s,%s)", (meta, login))
         question = "哪一份有 cobalt 记录？"
         evidence = service.select_evidence(question, GROUP, touch=False)
+        assert not evidence.context
+        service.set_semantic_sessions(GROUP)
+        evidence = service.select_evidence(question, GROUP, touch=False)
         assert evidence.item_id == public and "青色" in evidence.context and "白色" not in evidence.context
+        assert not service.select_evidence(question, PRIVATE, touch=False).context
+        service.set_semantic_sessions(f"{GROUP}\n{PRIVATE}")
         assert service.select_evidence(question, PRIVATE, touch=False).item_id == hidden
         assert not index.search(question, "group:onebot:701:41")
         with store.db:
@@ -99,6 +104,9 @@ def lifecycle(cfg):
         assert index.build_one() and "绿色" in service.select_evidence(question, GROUP, touch=False).context
         dupe = ready(service.db, "https://example.invalid/ambiguous", GROUP, "另一份记录", [ContentChunk(0, "cobalt")])
         assert index.build_one() and not index.search(question, GROUP)
+        with patch.object(index, "candidate_limit", 1), patch.object(
+                index.encoder, "encode", side_effect=AssertionError("oversized search reached model")):
+            assert index.search(question, GROUP) is None
         assert service.db.delete(dupe)
         with patch.object(index.encoder, "encode", side_effect=ModelUnavailable("fixture")):
             assert index.search(question, GROUP) is None
@@ -128,6 +136,7 @@ def real_model(cfg):
     store, _, pet, _ = _make(cfg)
     with closing(store.db):
         service = pet.content
+        service.set_semantic_sessions(f"{GROUP}\n{PRIVATE}")
         index = service.article_index
         tail = ready(service.db, "https://example.invalid/port", GROUP, "芦港检修记录",
                      [ContentChunk(0, "当天巡查已登记。" * 160 + "退潮后取样用青纹瓶。")])
@@ -191,6 +200,12 @@ def real_model(cfg):
             with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
                 body = html.unescape(response.read().decode())
             assert "开场口令是听潮。" in body and source.citation in body and "白纹瓶" not in body
+            settings = base + "/content/semantic-sessions?" + urlencode(dict(token=cfg.admin_token))
+            for sessions in ("", PRIVATE, GROUP):
+                data = urlencode(dict(sessions=sessions, csrf=panel.panel_csrf)).encode()
+                with build_opener(ProxyHandler({})).open(Request(settings, data=data, headers={"Origin": base})) as r:
+                    assert r.status == 200
+                assert bool(service.select_evidence(question, GROUP, touch=False).citation) == (sessions == GROUP)
         finally:
             listener.shutdown()
             listener.server_close()
@@ -211,6 +226,7 @@ def held_out(cfg):
     store, _, pet, _ = _make(cfg)
     with closing(store.db):
         service = pet.content
+        service.set_semantic_sessions(GROUP)
         ids = [ready(service.db, f"https://example.invalid/holdout-{i}", GROUP, title, [ContentChunk(0, text)])
                for i, (title, text, _, _) in enumerate(fixtures)]
         with patch("bubblepost_pet.config.Config.from_env", return_value=cfg):
@@ -271,6 +287,41 @@ def held_out(cfg):
               f"median {statistics.median(samples):.0f} ms, p95 {sorted(samples)[18]:.0f} ms")
 
 
+def project_documents(cfg):
+    cfg.article_candidate_limit = 25
+    root = SCHEMA.parents[1]
+    paragraph = next(line for line in (root / "README.md").read_text(encoding="utf-8").splitlines()
+                     if "BubblePost 的 UID/GID" in line)
+    family = (root / "docs/family.example.md").read_text(encoding="utf-8")
+    fixtures = [
+        (GROUP, "运行手册", paragraph, "应用容器的用户和组编号是什么？", "10001:10001"),
+        (PRIVATE, "资料填写说明", family, "家庭背景模板的四行要复制到哪里？", "data/family.md"),
+    ]
+    store, _, pet, _ = _make(cfg)
+    with closing(store.db):
+        service = pet.content
+        assert service.article_index.candidate_limit == 25
+        service.set_semantic_sessions(f"{GROUP}\n{PRIVATE}")
+        service.delivery_route = lambda: "onebot:700"
+        pet.conv_sender = AsyncMock(return_value=True)
+        for i, (conv, title, paragraph, _, _) in enumerate(fixtures):
+            url = f"https://example.invalid/public-document-{i}"
+            page = f"<html><title>{title}</title><article><p>{html.escape(paragraph)}</p></article></html>"
+            with patch.object(SafeFetcher, "fetch", return_value=FetchResult(url, url, "text/html", page.encode())):
+                asyncio.run(pet.reply(url, conv=conv))
+                assert asyncio.run(service.run_once(pet))
+                assert service.db.by_url(url)["status"] == "ready"
+                assert asyncio.run(service.run_once(pet))
+                assert pet.conv_sender.await_args.args[1] == conv
+        while service.article_index.build_one():
+            pass
+        for i, (conv, _, _, question, expected) in enumerate(fixtures):
+            hit = service.select_evidence(question, conv, touch=False)
+            assert expected in hit.context and hit.citation and fixtures[1-i][4] not in hit.context
+        print("PASS: public project documents, offline link intake, extraction, original-chat notification, "
+              "BGE indexing and scoped citations in two fixture chats")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", default=os.environ.get("BP_TEST_ARTICLE_MODEL_DIR", ""))
@@ -282,3 +333,5 @@ if __name__ == "__main__":
             real_model(config)
         with fixture_config(SCHEMA, args.model_dir) as config:
             held_out(config)
+        with fixture_config(SCHEMA, args.model_dir) as config:
+            project_documents(config)

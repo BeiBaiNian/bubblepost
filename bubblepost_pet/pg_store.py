@@ -67,17 +67,24 @@ class Result:
         return list(self._rows)
 
 
-class PgConnection:
-    def __init__(self, dsn, keys):
+def pg_driver():
+    try:
+        import psycopg as driver
+    except ImportError:
         try:
-            from psycopg import connect, InterfaceError, OperationalError
+            import psycopg2 as driver
         except ImportError:
-            try:
-                from psycopg2 import connect, InterfaceError, OperationalError
-            except ImportError:
-                raise RuntimeError("请为运行面板的 Python 安装 requirements-pg.txt") from None
-        self._connect = lambda: connect(dsn, connect_timeout=5, application_name="bubblepost-pet")
-        self.disconnect_errors = (InterfaceError, OperationalError)
+            raise RuntimeError("请安装 requirements-pg.txt") from None
+    return driver
+
+
+class PgConnection:
+    def __init__(self, dsn, keys, *, importing=False):
+        driver = pg_driver()
+        self._connect = lambda: driver.connect(dsn, connect_timeout=5, application_name="bubblepost-pet")
+        self.binary_results = driver.__name__ == "psycopg"
+        self.disconnect_errors = (driver.InterfaceError, driver.OperationalError)
+        self.importing = importing
         self.keys = keys
         self.mutex = threading.RLock()
         self.depth = 0
@@ -93,7 +100,10 @@ class PgConnection:
     def _verify(self, keys):
         with self:
             info = self.query(f"SELECT format, current_database() AS db FROM {SCHEMA}.schema_info WHERE singleton")
-            if len(info) != 1 or info[0]["format"] != FORMAT:
+            if info and info[0]["format"] == FORMAT + "-importing" and not self.importing:
+                raise ValueError("PG 导入尚未完成，请用原快照续迁")
+            formats = (FORMAT, FORMAT + "-importing") if self.importing else (FORMAT,)
+            if len(info) != 1 or info[0]["format"] not in formats:
                 raise ValueError("PostgreSQL schema 格式与服务不匹配")
             self.database = info[0]["db"]
             if not self.query(f"SELECT 1 FROM {SCHEMA}.crypto_key WHERE key_id=%s", (keys.id,)):
@@ -112,8 +122,8 @@ class PgConnection:
                 if keys.tag("state.key", row["key"]) != bytes(sample[0]["key_tag"]):
                     raise ValueError("PostgreSQL 索引密钥与已导入的数据不匹配")
 
-    def query(self, sql, args=()):
-        with self.raw.cursor() as cur:
+    def query(self, sql, args=(), *, binary=False):
+        with self.raw.cursor(**({"binary": True} if binary and self.binary_results else {})) as cur:
             cur.execute(sql, args)
             if cur.description is None:
                 return []
@@ -136,6 +146,10 @@ class PgConnection:
                     self.raw.autocommit = True
                     self.query("BEGIN")
                 self.query("SELECT pg_advisory_xact_lock(426184021, 1)")
+                if hasattr(self, "columns") and not self.importing and self.query(
+                    f"SELECT 1 FROM {SCHEMA}.schema_info WHERE format<>%s", (FORMAT,)
+                ):
+                    raise ValueError("PG 导入尚未完成，请先续迁并对账")
                 self.original = {}
                 self.touched = defaultdict(set)
                 self.inherited_reviews = set()
@@ -229,7 +243,8 @@ class PgConnection:
                                 (record["target_object"],))
         if field == "*":
             record_id = self.keys.open(target, record_id)
-        return dict(item_id=record["item_id"], target=target, record_id=str(record_id["id"]))
+        return dict(item_id=record["item_id"], target=target, record_id=str(record_id["id"]),
+                    evidence_generation=record.get("evidence_generation"))
 
     def _decode(self, table, record):
         if table == "content_dependency":
@@ -307,12 +322,23 @@ class PgConnection:
             target = row["target"]
             if target not in article_dependencies.TABLES:
                 raise ValueError("无法识别阅读关联类型")
+            generation = row.get("evidence_generation")
+            if generation is not None and "evidence_generation" not in self.columns[table]:
+                raise ValueError("请应用 deploy/01_init.sql 并重启，启用发送时的文章版本校验")
+            if previous:
+                if generation != previous.get("evidence_generation"):
+                    self.query(f"UPDATE {SCHEMA}.content_dependency SET evidence_generation=%s "
+                               "WHERE item_id=%s AND target_table=%s AND target_object=%s",
+                               (generation, row["item_id"], target, previous["target_object"]))
+                return
             key, value = "id", row["record_id"]
             if target == "memory_compression_draft":
                 key, value = "id_tag", self.keys.tag(target + ".id", value)
             target_row, = self.query(f"SELECT object_id FROM {SCHEMA}.{target} WHERE {key}=%s", (value,))
-            if not previous:
-                self._insert(table, {"item_id": row["item_id"], target + "_object": target_row["object_id"]})
+            fields = {"item_id": row["item_id"], target + "_object": target_row["object_id"]}
+            if generation is not None:
+                fields["evidence_generation"] = generation
+            self._insert(table, fields)
             return
         if table == "content_erasure":
             if previous:
@@ -431,6 +457,18 @@ class PgStore(Store):
         with self.db:
             rows = self._admin_context_rows("memory", "WHERE r.id=%s", (mid,))
             return rows[0] if rows else None
+
+    def state_value(self, key):
+        with self.db:
+            if self.db.touched.get("state"):
+                return super().state_value(key)
+            rows = self.db.query(f"SELECT * FROM {SCHEMA}.state WHERE key_tag=%s", (self.db.keys.tag("state.key", key),))
+            if not rows:
+                return ""
+            row = self.db.keys.open("state", rows[0])
+            if row["key"] != key:
+                raise ValueError("PG 状态键不匹配")
+            return row["value"]
 
     def _admin_context_rows(self, table, clause, args):
         installed = "context_review" in self.db.columns

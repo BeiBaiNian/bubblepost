@@ -64,7 +64,7 @@ BP_PG_DSN_FILE=/path/to/postgres-dsn.txt
 BP_PG_KEYRING_FILE=/path/to/keyring.json
 ```
 
-DSN 文件内是一行 libpq 连接参数，如 `host=127.0.0.1 port=5432 dbname=bubblepost user=应用角色`。也可直接设置 `BP_PG_DSN`。首次准备空库时，先建立 `bubblepost_v1` 表结构，再导入密钥编号和加密数据。已有导入库可以直接启动。[初始化 SQL](deploy/01_init.sql) · [配置示例](.env.example)
+DSN 文件内是一行 libpq 连接参数，如 `host=127.0.0.1 port=5432 dbname=bubblepost user=应用角色`。也可直接设置 `BP_PG_DSN`。连接远程 PG 时，用目标证书、主机名及 `sslmode=verify-full` 验证数据库身份。已有导入库沿用原 keyring。[初始化 SQL](deploy/01_init.sql) · [配置示例](.env.example)
 
 ```sh
 python -m pip install -r requirements-pg.txt
@@ -78,6 +78,25 @@ python -m bubblepost_pet --panel-only
 ```sh
 psql -d bubblepost -v ON_ERROR_STOP=1 -f deploy/01_init.sql
 ```
+
+### 从 SQLite 导入空 PG
+
+1. 在旧实例执行 `python -m bubblepost_pet --ingress pause`，记下 `last_accepted`。等在途请求清零，核对消息和阅读回执，停止面板及后台写入。用 SQLite 的备份接口或 `sqlite3 旧库.db ".backup 'snapshot.db'"` 取得含已提交 WAL 的一致快照。持有一份只读副本。
+2. 为该实例准备独立空 PG 数据库。首次创建密钥时，在受保护目录执行 `python -m bubblepost_pet.pg_migrate keygen /安全目录/keyring.json`。备份 keyring，在上述配置中指向它和目标 PG。已有密钥的实例使用其原件。迁移角色需能创建表结构并写入数据，应用运行时使用已授予业务表和序列权限的角色。
+3. 运行以下命令。导入按批提交，数据和进度在同一事务中写入。中断后用同一快照和 keyring 重跑第一条。导入期间聊天服务暂停，成功后重复导入会返回已有批次。第二条在恢复业务写入前逐表解密对账，包括业务主键、字段值和自增序号。旧归属待核对项可在面板查看。
+
+```sh
+python -m bubblepost_pet.pg_migrate import /backup/snapshot.db
+python -m bubblepost_pet.pg_migrate verify /backup/snapshot.db
+```
+
+切换容器时，在候选包和回退包解包目录各自构建镜像并记录不可变镜像 ID。候选镜像启用模型时构建参数为 `--build-arg WITH_ARTICLE_RAG=true`。两种镜像均从正式实例的同一 Compose 项目目录启动，以保留原有 `./data` 和 NapCat 卷。设置 `BP_PG_IMAGE` 指向已验镜像、`BP_PG_SECRETS_DIR` 指向已有的只读 `dsn` 与 `keyring.json` 所在目录。UID 10001 须能读取这两个文件。启用索引时设置容器内的 `BP_DEPLOY_MODEL_DIR`。[PG 容器配置](deploy/compose.pg.yml)
+
+```sh
+docker compose -f docker-compose.yml -f deploy/compose.pg.yml up -d --no-build --no-deps bubblepost
+```
+
+需要回退应用时，先停收并核对回执，将 `BP_PG_IMAGE` 改为兼容回退镜像，清空 `BP_DEPLOY_MODEL_DIR`，用同一命令替换应用。PG 已经受理的新消息仍由同一库和同一套密钥承接。确认旧写入端已停、未知回执已和 QQ 核对后再恢复接收。
 
 ## NapCat 统一启动与 QQ 登录
 
@@ -157,7 +176,9 @@ python -m pip install -r requirements-rag.txt
 python -m bubblepost_pet --index-articles
 ```
 
-正常服务会在阅读队列空闲时建索引。独立面板可以使用上述命令处理队列，再在「设置 → 内容」预览出处。Compose 用户在 `.env` 另设 `WITH_ARTICLE_RAG=true` 并重建应用镜像。清空模型目录配置并重启可关闭语义检索，标题与原文关键词查询仍可用。
+正常服务会在阅读队列空闲时建索引。独立面板可用上述命令处理队列。Compose 用户在 `.env` 另设 `WITH_ARTICLE_RAG=true` 并重建候选镜像。
+
+在「设置 → 内容 → 启用语义检索的会话」中，每行填写一个完整会话，如 `private:onebot:机器人QQ:对方QQ` 或 `group:onebot:机器人QQ:群号`。保存后即生效。初始留空，仅使用标题和关键词。单独填写 `*` 开启所有会话，各会话仍只能读取原本有权访问的文章。清空并保存可立即退出灰度。面板预览与聊天共用此设置。单次语义查询的授权片段上限由 `BP_ARTICLE_CANDIDATE_LIMIT` 指定，允许 1–1000，默认 1000。超过上限时跳过向量解密。
 
 管理面板的“设置 → 内容”提供以下能力：
 
@@ -183,6 +204,13 @@ python -m bubblepost_pet --index-articles
 在“内容记录”按日期或阅读状态勾选文章。确认删除后，应用一次清除该版本的正文、分块、绑定、相关问答、记忆、日记、压缩草稿和汇报。含该文的混合日报会整条删除，待发回复取消，自主阅读跳过已删除的网址。已送达的消息由 QQ 等客户端保存。页面会列出因正在处理、正在投递、版本已变或旧存档来源未核清而跳过的记录。
 
 从先前的 SQLite 备份恢复时，先用 `python -m bubblepost_pet --export-deletions 当前库 新清单` 导出删除记录，在备份之外妥善保存最新清单。`--restore-reading-copy 备份 最新清单 新副本` 把删除记录应用到同库备份，校验后生成可启用的新副本。清单只有库标识、文章随机编号和用于防止自动重收的来源标记。只有来源可核实的最新清单才适合恢复。
+
+PG 使用物理基础备份和连续 WAL 归档恢复删除、撤权及待发回执。待发的文章回复在取得发送权时再次核对会话授权和原文版本。来源已变、更早版本留下的引用缺少版本号，均会取消这条待发回复。
+
+1. 在 PG 16 配置持久的连续 WAL 归档，基础备份和 WAL 保留异机副本。用 `pg_basebackup -D /backup/新目录 -X stream` 备份，再用 `pg_verifybackup /backup/新目录` 验证。分别备存匹配的业务 keyring、QQ 与站点密钥、站点凭据文件、媒体和 NapCat 卷。[PostgreSQL 连续归档说明](https://www.postgresql.org/docs/16/continuous-archiving.html)
+2. 停收并冻结写入后，记录最后的删除、撤权和消息回执。在 PG 执行 `SELECT pg_walfile_name(pg_create_restore_point('本次唯一恢复点名'))` 与 `SELECT pg_switch_wal()`。核实归档中已有返回的 WAL 段及其前序完整链。
+3. 将基础备份复制到隔离实例的空数据目录，创建 `recovery.signal`。配置 `recovery_target_name` 为上述名称，隔离演练使用 `archive_mode=off` 和 `recovery_target_action=promote`。归档在目录中时可设置 `restore_command = '/usr/bin/python3 /opt/bubblepost/deploy/restore_wal.py /backup/wal "%f" "%p"'`。[取回 WAL 的脚本](deploy/restore_wal.py)
+4. 确认恢复到指定点，核对已删文章、已撤权限、待发和已发回执，以及库外凭据状态。归档不足或发送结果未知时保持停收，先补齐 WAL 或核对 QQ 客户端。旧写入端停止后，才由核实过的 PG 和配套业务卷接收新消息。
 
 ### 本人站点授权（可选）
 
@@ -252,6 +280,8 @@ python tools/smoke_build.py
 
 **加密 PG 业务回归。** 安装 `requirements-pg.txt`，将 `BP_TEST_PG_ADMIN_DSN` 指向允许创建测试数据库的开发实例，运行 `python tools/smoke_pg_panel.py`。脚本创建独立临时库，加载仓库内的初始化 SQL，使用合成密钥验证面板增改删、重连、事务回滚与会话隔离，并在结束时清理该库。
 
+**PG 迁移与业务恢复。** 安装 PostgreSQL 16 工具后，运行 `python tools/check_pg_business_recovery.py`，在本机回环地址创建独立实例，演练中断续迁、基础备份校验、WAL 定点恢复和回执投递。可加 `--sqlite-snapshot 路径` 对账自己的只读快照，或加 `--fallback-root 已解包的回退项目目录` 用回退代码接管恢复库。装好 `requirements-rag.txt` 及本地模型后，加 `--smokes --model-dir 模型目录 --capacity` 可测检索质量、其他会话资料对耗时的影响、并发和进程峰值内存。全部收发使用测试会话。
+
 **TLS / Transit 恢复演练。** 开发机具备 PostgreSQL 服务端工具时，运行 `python tools/check_pg_recovery.py` 可复验临时 TLS 数据库、模拟 Transit 服务、空库恢复和密钥轮换。已有专用测试 PG 与 Vault 时，使用 `python -m bubblepost_pet --check-pg` 检查临时表链路。业务面板的启动与 keyring 配置见[PostgreSQL 管理面板](#postgresql-管理面板)。
 
 安装可选的 Playwright 和 Chromium 后，可以离线验证两条浏览器流程。站点授权用例覆盖截图、点击和 Cookie 导出，QQ 登录用例覆盖人工验证弹窗、滑块和后续设备确认。两组测试均使用本地模拟页面。
@@ -280,6 +310,9 @@ python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz
 
 # 只验证打包：不修改版本，CI 和日常检查使用这个命令
 python tools/build_package.py dist/bubblepost-pet-deploy.tar.gz --no-bump
+
+# 在含有基线提交的 Git 源码目录构建 PG 兼容回退包
+python tools/build_pg_fallback.py dist/bubblepost-pet-pg-fallback-2436e5e.tar.gz
 ```
 
 例如源码为 `0.1.0` 时，正式包版本为 `0.1.0`，成功后源码变为 `0.1.1`；下一次正式包版本即为 `0.1.1`。只有部署包完整写入并校验成功后才递增，打包失败不会虚增版本。次版本（如 `0.2.0`）由人工明确调整，不由脚本自动提升。

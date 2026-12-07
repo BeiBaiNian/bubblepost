@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from .brain import Brain, build_system, clean_reply, parse_json
 from .config import Config
-from .conversation import chat_key, chat_route, shared_scope
+from .conversation import chat_key, chat_route, shared_scope, target_peer
 from .content import (
     ContentError, ExtractedContent, SafeFetcher, canonicalize_url, chunk_text,
     discover_links, extract_content, extract_urls, is_allowed_url,
@@ -103,7 +103,8 @@ class ContentService:
         if cfg.article_model_dir and "article_index" in getattr(store.db, "columns", {}):
             from .article_encoder import ArticleEncoder
             from .pg_article_index import PgArticleIndex
-            self.article_index = PgArticleIndex(store.db, ArticleEncoder(cfg.article_model_dir))
+            self.article_index = PgArticleIndex(store.db, ArticleEncoder(cfg.article_model_dir),
+                                                candidate_limit=cfg.article_candidate_limit)
         self.auth = ContentAuthService(cfg, store, self.db)
         self._next_auto_at = 0.0
         self._source_cursor = 0
@@ -142,6 +143,22 @@ class ContentService:
 
     def save_sources(self, sources: list[dict[str, Any]]) -> None:
         self.store.set_state({"content_sources": json.dumps(sources, ensure_ascii=False)})
+
+    def semantic_sessions(self) -> list[str]:
+        return self.store.state_value("article_semantic_sessions").split()
+
+    def set_semantic_sessions(self, text: str) -> None:
+        sessions = list(dict.fromkeys(text.split()))
+        if sessions != ["*"] and any(not target_peer(conv, chat_route(conv)) for conv in sessions):
+            raise ValueError("请每行填写一个含机器人账号的完整私聊或群聊标识，或单独填写 *")
+        self.store.set_state({"article_semantic_sessions": "\n".join(sessions)})
+
+    def _semantic_search(self, question: str, conv: str, item_id: int | None = None):
+        if self.article_index:
+            sessions = self.semantic_sessions()
+            if sessions == ["*"] or conv in sessions:
+                return self.article_index.search(question, conv, item_id)
+        return None
 
     def runtime(self) -> dict[str, Any]:
         result = {
@@ -205,8 +222,8 @@ class ContentService:
             return ArticleEvidence(direct=f"《{title}》目前只有标题和简介，尚未取得正文或字幕。",
                                    item_id=item_id, generation=generation)
         chunks = self.db.search_chunks(item_id, question, 3, conv=conv)
-        if not chunks and self.article_index:
-            hit = self.article_index.search(question, conv, item_id)
+        if not chunks:
+            hit = self._semantic_search(question, conv, item_id)
             if hit:
                 return self._format_evidence(*hit, question)
         if not chunks and re.search(r"这里为什么这样说|讲了什[么麽]|概括|总结|主要内容|大意", question):
@@ -276,8 +293,8 @@ class ContentService:
                 return ArticleEvidence(direct="当前会话还没有可追问的这篇文章。")
             item_id = current["id"]
         else:
-            if self.article_index and (reference or _FACT_RE.search(text)):
-                hit = self.article_index.search(text, conv)
+            if reference or _FACT_RE.search(text):
+                hit = self._semantic_search(text, conv)
                 if hit:
                     evidence = self._format_evidence(*hit, text)
                     if touch and evidence.context:

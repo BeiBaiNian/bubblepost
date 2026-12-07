@@ -430,6 +430,16 @@ END
 $bp_ddl$;
 
 -- Run these additive upgrades for both new databases and existing v1 imports.
+CREATE TABLE IF NOT EXISTS bubblepost_v1.import_checkpoint (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  key_id uuid NOT NULL REFERENCES bubblepost_v1.crypto_key(key_id),
+  source_fingerprint bubblepost_v1.tag32 NOT NULL,
+  rows_done jsonb NOT NULL DEFAULT '{}'
+);
+
+ALTER TABLE bubblepost_v1.content_dependency ADD COLUMN IF NOT EXISTS evidence_generation bigint
+  CHECK (evidence_generation IS NULL OR (evidence_generation >= -1 AND message_receipt_object IS NOT NULL));
+
 CREATE TABLE IF NOT EXISTS bubblepost_v1.context_review (
   memory_id bigint UNIQUE REFERENCES bubblepost_v1.memory(id) ON DELETE CASCADE,
   history_id bigint UNIQUE REFERENCES bubblepost_v1.history(id) ON DELETE CASCADE,

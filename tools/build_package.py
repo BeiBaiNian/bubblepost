@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 import re
 import tarfile
@@ -13,7 +14,7 @@ ARCHIVE_ROOT = "bubblepost-pet"
 REQUIRED_FILES = (
     ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-    "deploy/01_init.sql", "requirements-rag.txt",
+    "deploy/01_init.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
@@ -66,13 +67,14 @@ def build(out: Path, bump: bool = True) -> int:
         archive = Path(tmp.name)
     names = set()
     try:
-        with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT, encoding="utf-8") as tar:
-            for path in sorted(files):
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError(f"预期发布文件为普通文件：{path}")
-                name = ARCHIVE_ROOT + "/" + path.relative_to(ROOT).as_posix()
-                tar.add(path, arcname=name, recursive=False, filter=release_owner)
-                names.add(name)
+        with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as output:
+            with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT, encoding="utf-8") as tar:
+                for path in sorted(files, key=lambda p: p.relative_to(ROOT).as_posix()):
+                    if path.is_symlink() or not path.is_file():
+                        raise ValueError(f"预期发布文件为普通文件：{path}")
+                    name = ARCHIVE_ROOT + "/" + path.relative_to(ROOT).as_posix()
+                    tar.add(path, arcname=name, recursive=False, filter=release_owner)
+                    names.add(name)
         with tarfile.open(archive, "r:gz", encoding="utf-8") as release:
             if set(release.getnames()) != names:
                 raise ValueError("部署包文件清单校验失败")
@@ -87,6 +89,8 @@ def build(out: Path, bump: bool = True) -> int:
 def release_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.uid = info.gid = 0
     info.uname = info.gname = "root"
+    info.mtime = 0
+    info.mode = 0o755 if info.name.endswith(".sh") else 0o644
     return info
 
 

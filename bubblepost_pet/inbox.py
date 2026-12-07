@@ -7,6 +7,7 @@ from typing import Any
 
 from .store import Store
 from . import article_dependencies as dependencies
+from .content_store import ContentStore
 
 
 class InboxBusy(RuntimeError):
@@ -17,6 +18,7 @@ class MessageInbox:
     def __init__(self, store: Store):
         self.store = store
         self.db = store.db
+        self.articles = ContentStore(store)
 
     def accept(self, account: str, conv: str, upstream: str, event: dict, *, reading_urls=()) -> tuple[int, bool]:
         now = time.time()
@@ -93,10 +95,19 @@ class MessageInbox:
                 "UPDATE message_receipt SET status='prepared',reply=?,sticker=?,updated_at=? "
                 "WHERE id=? AND status='processing'", (text, sticker, time.time(), receipt),
             ).rowcount
-            if changed:
-                self.store.link_reading("message_receipt", receipt)
             if changed != 1:
                 raise RuntimeError("请求已结束，放弃本次业务变更")
+            self.store.link_reading("message_receipt", receipt)
+            sources = dependencies.source_ids(self.db, "message_receipt", [receipt])
+            if sources:
+                conv = self.db.execute("SELECT conv FROM message_receipt WHERE id=?", (receipt,)).fetchone()[0]
+                for item_id in sources:
+                    article = self.articles.visible_item(item_id, conv)
+                    # A queued link acknowledgement can depend on an unread item for erasure only.
+                    generation = article["generation"] if article else -1
+                    self.db.execute("UPDATE content_dependency SET evidence_generation=? "
+                                    "WHERE target='message_receipt' AND record_id=? AND item_id=?",
+                                    (generation, str(receipt), item_id))
 
     def claim_send(self, receipt: int, account: str) -> dict | None:
         with self.store.atomic():
@@ -105,6 +116,14 @@ class MessageInbox:
                 (receipt, account),
             ).fetchone()
             if row is None:
+                return None
+            sources = self.db.execute("SELECT item_id,evidence_generation FROM content_dependency "
+                                      "WHERE target='message_receipt' AND record_id=?", (str(receipt),))
+            # Pre-upgrade prepared messages have no verified version. Never infer one on retry.
+            if any(version is None or (version != -1 and not self.articles.visible_version(item, row["conv"], version))
+                   for item, version in sources):
+                self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',reply='',sticker='',"
+                                "updated_at=? WHERE id=?", (time.time(), receipt))
                 return None
             self._transition(receipt, "prepared", "sending")
             return dict(row)

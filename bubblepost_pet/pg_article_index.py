@@ -170,14 +170,18 @@ class PgArticleIndex:
         args = [self.encoder.profile, tags]
         if item_id is not None:
             args.append(item_id)
+        source = (f" FROM {SCHEMA}.article_vector v JOIN {SCHEMA}.article_index a USING (item_id,revision,profile) "
+                  f"JOIN {SCHEMA}.content_item i ON i.id=v.item_id AND i.current_revision=v.revision "
+                  "WHERE a.status='ready' AND i.status='ready' AND i.source_class='anonymous' "
+                  f"AND a.profile=%s AND EXISTS (SELECT 1 FROM {SCHEMA}.content_binding b "
+                  f"WHERE b.item_id=v.item_id AND b.conv_tag=ANY(%s::bytea[])){restrict}")
+        limit = (*args, self.candidate_limit + 1)
         with self.db:
-            rows = self.db.query(f"SELECT v.* FROM {SCHEMA}.article_vector v "
-                                 f"JOIN {SCHEMA}.article_index a USING (item_id,revision,profile) "
-                                 f"JOIN {SCHEMA}.content_item i ON i.id=v.item_id AND i.current_revision=v.revision "
-                                 "WHERE a.status='ready' AND i.status='ready' AND i.source_class='anonymous' "
-                                 f"AND a.profile=%s AND EXISTS (SELECT 1 FROM {SCHEMA}.content_binding b "
-                                 f"WHERE b.item_id=v.item_id AND b.conv_tag=ANY(%s::bytea[])){restrict} "
-                                 "ORDER BY v.item_id,v.seq,v.start_char LIMIT %s", (*args, self.candidate_limit + 1))
+            size, = self.db.query("SELECT count(*) AS candidates FROM (SELECT 1" + source + " LIMIT %s) visible", limit)
+            if not 0 < size["candidates"] <= self.candidate_limit:
+                return None
+            rows = self.db.query("SELECT v.*" + source + " ORDER BY v.item_id,v.seq,v.start_char LIMIT %s",
+                                 limit, binary=True)
             if not rows or len(rows) > self.candidate_limit:
                 return None
             allowed = _authorized_ids(self.db, {r["item_id"] for r in rows}, scopes, tags)
@@ -185,15 +189,16 @@ class PgArticleIndex:
             query, = self.encoder.encode([question], query=True)
         except ModelUnavailable:
             return None
-        query_values = query.tolist()
-        scores = []
-        for row in rows:
-            if row["item_id"] in allowed:
-                payload = self.db.keys.open("article_vector", row)["vector"]
-                vector = struct.unpack(f"<{self.encoder.dimension}f", payload)
-                score = sum(a * b for a, b in zip(vector, query_values))
-                if math.isfinite(score):
-                    scores.append((score, row))
+        rows = [row for row in rows if row["item_id"] in allowed]
+        payloads = [self.db.keys.open("article_vector", row)["vector"] for row in rows]
+        np = getattr(self.encoder, "np", None)
+        if np is None:
+            vectors = (struct.unpack(f"<{self.encoder.dimension}f", value) for value in payloads)
+            values = [sum(a * b for a, b in zip(vector, query)) for vector in vectors]
+        else:
+            vectors = np.frombuffer(b"".join(payloads), dtype="<f4").reshape(len(rows), self.encoder.dimension)
+            values = np.einsum("ij,j->i", vectors, query, dtype=np.float64)
+        scores = [(score, row) for score, row in zip(values, rows) if math.isfinite(score)]
         if not scores:
             return None
         scores.sort(key=lambda pair: pair[0], reverse=True)

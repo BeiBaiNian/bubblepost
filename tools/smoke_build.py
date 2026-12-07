@@ -23,7 +23,7 @@ def main() -> int:
     for name in (
         ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-        "deploy/01_init.sql", "requirements-rag.txt",
+        "deploy/01_init.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
@@ -71,6 +71,9 @@ def main() -> int:
     checks.append(("CI校验打包成功", result.returncode == 0, result.stderr[-200:]))
     checks.append(("--no-bump不递增", '0.1.2' in version_file.read_text(encoding="utf-8")))
     checks.append(("校验包使用0.1.2", packaged_version(checked) == '__version__ = "0.1.2"'))
+    repeat = project / "dist" / "repeat.tar.gz"
+    result = run(repeat, no_bump=True)
+    checks.append(("相同源码的部署包字节一致", result.returncode == 0 and repeat.read_bytes() == checked.read_bytes()))
 
     blocked = project / "blocked-target"
     blocked.mkdir()

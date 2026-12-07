@@ -565,11 +565,16 @@ class Store:
             self.db.commit()
 
     # ---------- 状态 ----------
+    def state_value(self, key: str) -> str:
+        with self._lock:
+            row = self.db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+            return row[0] if row else ""
+
     def state(self) -> dict[str, Any]:
         with self._lock:
             rows = self.db.execute("SELECT key,value FROM state WHERE key NOT IN "
                                    "('content_url_tag_key','content_database_identity','content_legacy_review_through',"
-                                   "'account_conversations_v1')").fetchall()
+                                   "'account_conversations_v1','article_semantic_sessions')").fetchall()
         out: dict[str, Any] = {}
         for r in rows:
             v = r["value"]

@@ -1,0 +1,17 @@
+# Use with docker-compose.yml and a locally verified, immutable app image.
+services:
+  bubblepost:
+    image: ${BP_PG_IMAGE:?Set BP_PG_IMAGE to the verified app or fallback image}
+    environment:
+      BP_STORAGE_BACKEND: postgres
+      BP_PG_DSN: ""
+      BP_PG_DSN_FILE: /run/bubblepost-pg/dsn
+      BP_PG_KEYRING_FILE: /run/bubblepost-pg/keyring.json
+      BP_ARTICLE_MODEL_DIR: ${BP_DEPLOY_MODEL_DIR:-}
+    volumes:
+      - type: bind
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR to the PG credentials directory}
+        target: /run/bubblepost-pg
+        read_only: true
+        bind:
+          create_host_path: false

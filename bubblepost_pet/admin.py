@@ -490,7 +490,8 @@ class AdminServer:
                 if not self._auth(params):
                     self._reject_unread_post("403")
                     return
-                if u.path.startswith("/memory/compress/") or u.path in ("/content/preview", "/memory/review"):
+                if u.path.startswith("/memory/compress/") or u.path in (
+                        "/content/preview", "/content/semantic-sessions", "/memory/review"):
                     if not self._same_origin():
                         self._reject_unread_post("请求来源校验失败")
                         return
@@ -508,6 +509,16 @@ class AdminServer:
                         return
                     if u.path == "/content/preview":
                         self._content_preview(form)
+                    elif u.path == "/content/semantic-sessions":
+                        if "sessions" not in form:
+                            self._send("缺少会话列表", 400)
+                            return
+                        try:
+                            outer.pet.content.set_semantic_sessions(form["sessions"][0])
+                        except ValueError as exc:
+                            self._send(str(exc), 400)
+                            return
+                        self._content_get("语义检索会话已保存。")
                     elif u.path == "/memory/review":
                         self._review_context(form)
                     else:
@@ -1811,6 +1822,11 @@ class AdminServer:
 <p class="muted">需要登录或人工验证时，任务会暂停并提示。由本人在官方登录页完成操作，凭据加密保存，不会进入聊天或模型。</p>
 <p><a class="btn btn-outline" href="/content/auth?{q}">管理站点授权 →</a></p></div>
 <div class="card"><div class="card-title">会话检索预览</div>
+<form method="post" action="/content/semantic-sessions?{q}" class="content-form">
+<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
+<label>启用语义检索的会话<textarea name="sessions" rows="3" placeholder="private:onebot:机器人QQ:对方QQ">{_esc(chr(10).join(outer.pet.content.semantic_sessions()))}</textarea></label>
+<p class="muted">每行一个完整会话。留空关闭语义检索，单独填写 * 开放给全部会话。文章仍按各会话的绑定范围查找。</p>
+<button>保存检索范围</button></form>
 <form method="post" action="/content/preview?{q}" class="content-form">
 <input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
 <label>会话<input name="conv" placeholder="private:onebot:机器人QQ:对方QQ" required></label>

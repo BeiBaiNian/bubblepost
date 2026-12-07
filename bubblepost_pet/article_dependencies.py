@@ -13,7 +13,10 @@ TABLES = ("history", "memory", "diary", "event", "content_report", "memory_compr
 def install(db):
     db.execute("""CREATE TABLE IF NOT EXISTS content_dependency(
         item_id INTEGER NOT NULL, target TEXT NOT NULL, record_id TEXT NOT NULL,
+        evidence_generation INTEGER,
         PRIMARY KEY(target,record_id,item_id))""")
+    if "evidence_generation" not in {r[1] for r in db.execute("PRAGMA table_info(content_dependency)")}:
+        db.execute("ALTER TABLE content_dependency ADD COLUMN evidence_generation INTEGER")
     db.execute("CREATE INDEX IF NOT EXISTS idx_dependency_item ON content_dependency(item_id,target)")
     db.execute("""CREATE TABLE IF NOT EXISTS content_erasure(
         article_key TEXT PRIMARY KEY, erased_at REAL NOT NULL, url_tag TEXT NOT NULL DEFAULT '')""")
