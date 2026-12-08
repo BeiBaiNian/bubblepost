@@ -1,8 +1,10 @@
 # 只发送 deploy/Dockerfile 的构建输入。自定义数据卷和密钥目录也可能位于构建上下文内。
 **
-!requirements-qq.txt
-!requirements-pg.txt
-!requirements-rag.txt
+!requirements/
+requirements/**
+!requirements/qq.txt
+!requirements/pg.txt
+!requirements/rag.txt
 
 !deploy/
 deploy/**

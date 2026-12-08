@@ -18,7 +18,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Test the application and adapters
         run: |
-          python -m pip install -r requirements-qq.txt
+          python -m pip install -r requirements/qq.txt
           python -m bubblepost_pet --selftest
           python tools/smoke_brain.py
           python tools/smoke_isolation.py
@@ -53,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-16
-          python -m pip install -r requirements-pg.txt
+          python -m pip install -r requirements/pg.txt
           PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_business_recovery.py --smokes
 
   pg-recovery:
@@ -67,7 +67,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-16
-          python -m pip install -r requirements-pg.txt
+          python -m pip install -r requirements/pg.txt
           PG_BIN=/usr/lib/postgresql/16/bin python tools/check_pg_recovery.py
 
   android:

@@ -58,7 +58,7 @@ class ArticleEncoder:
                 self.np, self.tokenizer, self.session = np, tokenizer, session
             except Exception as error:
                 self.retry_after = time.monotonic() + 30
-                raise ModelUnavailable("请检查本地文章模型文件及 requirements-rag.txt 依赖") from error
+                raise ModelUnavailable("请检查本地文章模型文件及 requirements/rag.txt 依赖") from error
 
     def passages(self, text):
         """Yield start, end and complete encoder input. Offsets refer to the untouched original chunk."""

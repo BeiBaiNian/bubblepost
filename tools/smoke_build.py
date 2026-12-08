@@ -20,16 +20,18 @@ def main() -> int:
     (project / "bubblepost_pet").mkdir()
     (project / "docs").mkdir()
     (project / "deploy").mkdir()
+    (project / "requirements").mkdir()
     shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
     for name in (
         ".dockerignore", ".env.example", "README.md", "docs/family.example.md", "LICENSE",
-        "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
-        "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
+        "requirements/auth.txt", "requirements/qq.txt", "requirements/pg.txt", "requirements/rag.txt",
+        "docker-compose.yml", "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml",
         "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
     (project / "deploy" / "private-dump.sql").write_text("-- test fixture\n", encoding="utf-8")
+    (project / "requirements" / "local.txt").write_text("# Local test fixture\n", encoding="utf-8")
     version_file = project / "bubblepost_pet" / "__init__.py"
     version_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")
     script = project / "tools" / "build_package.py"
@@ -57,7 +59,11 @@ def main() -> int:
                        archive.extractfile("bubblepost-pet/.dockerignore").read() == (ROOT / ".dockerignore").read_bytes()))
         markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
         sql = {name for name in archive.getnames() if name.lower().endswith(".sql")}
+        manifests = {name for name in archive.getnames() if name.startswith("bubblepost-pet/requirements")}
         build_info = json.load(archive.extractfile("bubblepost-pet/BUILD-INFO.json"))
+    checks.append(("部署包只收录四份功能依赖清单", manifests == {
+        f"bubblepost-pet/requirements/{group}.txt" for group in ("auth", "pg", "qq", "rag")
+    }))
     checks.append(("部署包只含公开的初始化和授权 SQL", sql == {
         "bubblepost-pet/deploy/01_init.sql", "bubblepost-pet/deploy/grants.sql",
     }))

@@ -917,7 +917,7 @@ def main() -> int:
         try:
             from .pg_conversation import PrivateStoreError, check_configured_services
         except ImportError:
-            p.exit(1, "请先安装 requirements-pg.txt 中的可选依赖。\n")
+            p.exit(1, "请先安装 requirements/pg.txt 中的可选依赖。\n")
         try:
             print(json.dumps(check_configured_services(), ensure_ascii=False))
         except PrivateStoreError as exc:

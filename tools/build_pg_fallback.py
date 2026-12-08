@@ -22,7 +22,7 @@ BACKPORT = (
     "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "deploy/compose.pg-host.yml",
     "deploy/compose.pg-service.yml", "deploy/pg-init/00-app-role.sh", "deploy/pg-init/02-grants.sh",
     "deploy/Dockerfile", "deploy/start.sh", "deploy/render_config.py", "deploy/restore_wal.py",
-    "tools/build_package.py",
+    "tools/build_package.py", "tools/smoke_build.py",
 )
 
 
@@ -39,12 +39,22 @@ def build_fallback(out: Path):
             for member in archive:
                 if member.isdir():
                     continue
-                target = (project / member.name).resolve()
+                # 基线的四份依赖保留原版本，按当前 Dockerfile 和发布包的目录放置。
+                name = member.name
+                manifest = name.startswith("requirements-") and name.endswith(".txt") and "/" not in name
+                if manifest:
+                    name = "requirements/" + name.removeprefix("requirements-")
+                target = (project / name).resolve()
                 if not member.isfile() or not target.is_relative_to(project):
                     raise ValueError("回退基线含不支持的归档路径")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.extractfile(member) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
+                    if manifest:
+                        output.write(source.read().replace(b"-r requirements-", b"-r "))
+                    elif name in ("README.md", "bubblepost_pet/__main__.py", "bubblepost_pet/article_encoder.py"):
+                        output.write(source.read().replace(b"requirements-", b"requirements/"))
+                    else:
+                        shutil.copyfileobj(source, output)
         for path in BACKPORT:
             (project / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, project / path)

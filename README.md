@@ -81,7 +81,7 @@ Compose 将宿主机的 `BP_DATA_DIR`（默认 `./data`）挂到 `/app/data`，�
 <details>
 <summary>保存凭据、完成人工验证或处理掉线</summary>
 
-在「设置 → QQ 通道」输入账号密码，保留默认勾选的「保存凭据」后，应用会在确认目标账号上线时加密保存凭据。下次优先复用该账号的历史会话，会话不可用时才提交一次保存的密码摘要。网络超时会继续查询实际在线状态。裸机启用密码登录需先运行 `python -m pip install -r requirements-qq.txt`。新安装默认启用密码入口，旧实例可用 `QQ_PASSWORD_ENABLED` 调整。[配置字段](.env.example)
+在「设置 → QQ 通道」输入账号密码，保留默认勾选的「保存凭据」后，应用会在确认目标账号上线时加密保存凭据。下次优先复用该账号的历史会话，会话不可用时才提交一次保存的密码摘要。网络超时会继续查询实际在线状态。裸机启用密码登录需先运行 `python -m pip install -r requirements/qq.txt`。新安装默认启用密码入口，旧实例可用 `QQ_PASSWORD_ENABLED` 调整。[配置字段](.env.example)
 
 通过网络输入密码时使用 HTTPS。HTTP 会明文传输密码和管理令牌。HTTPS 反代需保留公开 `Host` 并覆盖 `X-Forwarded-Proto`。`ADMIN_PUBLIC_ORIGIN` 可固定面板来源，`ADMIN_TRUSTED_PROXIES` 填写应用实际看到的可信代理 IP，多个地址以逗号分隔。`QQ_PASSWORD_CONTRACT` 可记录已核验的 `napcat-ni7-v1` 接口，`QQ_PASSWORD_IMAGE` 可记录对应的镜像 digest。
 
@@ -109,7 +109,7 @@ Compose 将宿主机的 `BP_DATA_DIR`（默认 `./data`）挂到 `/app/data`，�
 在 `.env` 设置 `BP_ARTICLE_MODEL_DIR=data/models/bge-small-zh-v1.5`，然后运行以下命令。常驻服务也会在阅读队列空闲时处理索引。Compose 构建应用时启用 `WITH_ARTICLE_RAG=true`，PG 覆盖配置另用 `BP_DEPLOY_MODEL_DIR` 指向容器内的模型目录。
 
 ```sh
-python -m pip install -r requirements-rag.txt
+python -m pip install -r requirements/rag.txt
 python -m bubblepost_pet --index-articles
 ```
 
@@ -129,7 +129,7 @@ python -m bubblepost_pet --index-articles
 公开阅读使用匿名请求。需要登录时，已配置的 QQ 主人可以在自己的私聊发起阅读，从「设置 → 内容 → 站点授权」打开官方页面并亲自完成扫码或验证。登录摘录仅回该私聊，公共检索、远程摘要和普通聊天记忆都排除这份摘录。
 
 ```sh
-python -m pip install -r requirements-auth.txt
+python -m pip install -r requirements/auth.txt
 python -m playwright install chromium
 ```
 
@@ -143,7 +143,7 @@ python -m playwright install chromium
 
 ### 长期聊天记忆检索
 
-普通聊天默认从当前会话最近的 400 条可见记忆中按关键词取用。PG 实例可用本地 BGE 检索更早的记忆。升级时依次执行下节的 `deploy/01_init.sql` 和 `deploy/grants.sql`，把 `BP_ARTICLE_MODEL_DIR` 指向上文的本地模型目录。裸机安装 `requirements-rag.txt`，容器构建时启用 `WITH_ARTICLE_RAG=true`。回填命令可重复执行，中断后再次运行会继续处理队列。崩溃的 worker 租约在五分钟后可重新领取。
+普通聊天默认从当前会话最近的 400 条可见记忆中按关键词取用。PG 实例可用本地 BGE 检索更早的记忆。升级时依次执行下节的 `deploy/01_init.sql` 和 `deploy/grants.sql`，把 `BP_ARTICLE_MODEL_DIR` 指向上文的本地模型目录。裸机安装 `requirements/rag.txt`，容器构建时启用 `WITH_ARTICLE_RAG=true`。回填命令可重复执行，中断后再次运行会继续处理队列。崩溃的 worker 租约在五分钟后可重新领取。
 
 ```sh
 python -m bubblepost_pet --index-memories
@@ -178,7 +178,7 @@ DSN 文件含一行 libpq 参数，例如 `host=pg.example.net port=5432 dbname=
 ```sh
 psql -d bubblepost -v ON_ERROR_STOP=1 -f deploy/01_init.sql
 psql -d bubblepost -v app_role=bubblepost_app -f deploy/grants.sql
-python -m pip install -r requirements-pg.txt
+python -m pip install -r requirements/pg.txt
 python -m bubblepost_pet --panel-only
 ```
 
@@ -224,7 +224,7 @@ python -m bubblepost_pet.pg_migrate verify /安全目录/empty.db
 <summary>创建一致快照、续迁对账、接管与回退</summary>
 
 1. 在旧实例停收，记下 `last_accepted`。等聊天和阅读在途数清零，核对回执，冻结面板及后台写入。用 SQLite 备份接口或 `sqlite3 旧库.db ".backup 'snapshot.db'"` 取得包含已提交 WAL 的一致快照，保留只读副本。
-2. 为该实例准备独立空 PG 数据库。首次生成密钥可执行 `python -m bubblepost_pet.pg_migrate keygen /安全目录/keyring.json`，分开备份密钥与数据。安装 `requirements-pg.txt`，按上节配置 TLS、目标 PG 和 keyring。导入、对账使用迁移角色。
+2. 为该实例准备独立空 PG 数据库。首次生成密钥可执行 `python -m bubblepost_pet.pg_migrate keygen /安全目录/keyring.json`，分开备份密钥与数据。安装 `requirements/pg.txt`，按上节配置 TLS、目标 PG 和 keyring。导入、对账使用迁移角色。
 3. 依次运行下面两条命令。导入进度和业务行在同一事务按批提交，中断后用同一快照及 keyring 续跑第一条。恢复业务写入前，用第二条逐表核对主键、业务值和自增序号。按上节执行应用授权脚本，再将应用 DSN 切换到应用角色。
 
 ```sh
@@ -274,6 +274,7 @@ PG 使用物理基础备份和连续 WAL 归档。待发文章回复在取得发
 | `bubblepost_pet/` | Python 服务、消息适配器和业务存储。`web/` 存放面板页面和脚本。 |
 | `android/` | Git 源码仓库中的 Kotlin 客户端、Gradle 工程及单元测试。 |
 | `deploy/`、`docker-compose.yml` | 镜像构建、启动脚本、PG 表结构和应用授权。 |
+| `requirements/` | 按功能安装的 Python 依赖，分为 QQ、PostgreSQL、语义检索和站点授权。 |
 | `tools/` | 按功能划分的冒烟测试、恢复演练和打包工具。 |
 | `docs/family.example.md` | 可复制到本机 `data/family.md` 的[家庭背景模板](docs/family.example.md)。 |
 | `data/` | 本机运行时生成的数据库、个人设定、授权和媒体目录。 |
@@ -283,7 +284,7 @@ PG 使用物理基础备份和连续 WAL 归档。待发文章回复在取得发
 在 Python 环境中可先运行应用自检，再按改动范围选择 `tools/smoke_*.py`。CI 涵盖 Python 3.10／3.12、PG 恢复及 Android 构建。[仓库 CI 配置](https://github.com/BeiBaiNian/bubblepost/blob/master/.github/workflows/check.yml)
 
 ```sh
-python -m pip install -r requirements-qq.txt
+python -m pip install -r requirements/qq.txt
 python -m bubblepost_pet --selftest
 python tools/smoke_isolation.py
 ```
@@ -291,9 +292,9 @@ python tools/smoke_isolation.py
 <details>
 <summary>PG、浏览器、Android 和发布打包</summary>
 
-- **业务存储。** 安装 PostgreSQL 16 工具及 `requirements-pg.txt`，运行 `python tools/check_pg_business_recovery.py --smokes`。脚本在随机回环端口启动独立 TLS 实例，用合成数据验证证书、应用权限、面板、索引、中断续迁、WAL 恢复及回执。可加 `--sqlite-snapshot 路径` 对账自己的只读副本，或用 `--fallback-root 已解包的回退目录` 验证接管。装好 `requirements-rag.txt` 和本地模型后，加 `--model-dir 模型目录 --capacity` 可复测质量及容量。
+- **业务存储。** 安装 PostgreSQL 16 工具及 `requirements/pg.txt`，运行 `python tools/check_pg_business_recovery.py --smokes`。脚本在随机回环端口启动独立 TLS 实例，用合成数据验证证书、应用权限、面板、索引、中断续迁、WAL 恢复及回执。可加 `--sqlite-snapshot 路径` 对账自己的只读副本，或用 `--fallback-root 已解包的回退目录` 验证接管。装好 `requirements/rag.txt` 和本地模型后，加 `--model-dir 模型目录 --capacity` 可复测质量及容量。
 - **单独的 PG 检查。** `tools/smoke_pg_panel.py` 使用 `BP_TEST_PG_ADMIN_DSN` 指向允许创建临时库的开发实例，DSN 写入 `sslmode=verify-full` 和 `sslrootcert`。`python tools/check_pg_recovery.py` 演练 TLS／Transit、空库恢复与密钥轮换。已有专用测试 PG 和 Vault 时，可运行 `python -m bubblepost_pet --check-pg`。
-- **浏览器。** 安装 `requirements-auth.txt` 和 Chromium 后，`python tools/smoke_auth.py --worker-probe` 与 `python tools/smoke_qq_password.py --browser` 使用本地模拟页面验证站点授权和 QQ 人工确认。`python tools/smoke_auth.py --browser-probe` 会访问真实哔哩哔哩登录页，只检查页面能否显示。
+- **浏览器。** 安装 `requirements/auth.txt` 和 Chromium 后，`python tools/smoke_auth.py --worker-probe` 与 `python tools/smoke_qq_password.py --browser` 使用本地模拟页面验证站点授权和 QQ 人工确认。`python tools/smoke_auth.py --browser-probe` 会访问真实哔哩哔哩登录页，只检查页面能否显示。
 - **Android。** 在 Git 源码的 `android/` 下用 JDK 17、Android SDK 35 运行 `./gradlew testDebugUnitTest assembleDebug`，Windows 使用 `.\gradlew.bat testDebugUnitTest assembleDebug`。真实扫码、设备确认、站点撤权及签名升级需要在对应账号和真机上验收。
 
 检查部署包可运行以下命令。它保留源码版本号。正式打包时去掉 `--no-bump`，脚本在包写入并校验后将源码版本递增一个 patch。新包内的 `BUILD-INFO.json` 记录包版本、Git 提交与 `dirty` 状态，无法识别 Git 来源时后两项为 `null`。

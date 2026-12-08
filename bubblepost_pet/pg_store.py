@@ -75,7 +75,7 @@ def pg_driver():
         try:
             import psycopg2 as driver
         except ImportError:
-            raise RuntimeError("请安装 requirements-pg.txt") from None
+            raise RuntimeError("请安装 requirements/pg.txt") from None
     return driver
 
 
