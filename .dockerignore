@@ -1,55 +1,19 @@
-# Docker 构建上下文只应包含源码。运行数据、密钥、Git 历史和本机构建产物不得发送给 Docker daemon。
-# Dockerfile 目前显式 COPY 所需文件；本文件防止以后改成 `COPY . .` 时把密钥或数据打进镜像。
+# 只发送 deploy/Dockerfile 的构建输入。自定义数据卷和密钥目录也可能位于构建上下文内。
+**
+!requirements-qq.txt
+!requirements-pg.txt
+!requirements-rag.txt
 
-# 版本库与本机环境配置
-.git
-.gitignore
-.env
-.env.*
-**/*.pem
-**/*.key
-**/*.p12
-**/*.pfx
-**/*.jks
-**/*.keystore
+!deploy/
+deploy/**
+!deploy/Dockerfile
+!deploy/01_init.sql
 
-# 运行数据：数据库、QQ 登录卷、模型、凭据、日志、备份
-data
-**/*.db
-**/*.db-*
-**/*.db.*
-**/*.sqlite*
-**/*.log
-**/*.bak
-**/*.bak.*
-**/*keyring*.json
-**/dsn
-**/secrets
-**/*.crt
-**/server.key
-**/postgres-superuser-password
-**/app-password
-backups
-dist
-**/*.tar.gz
-
-# 与镜像运行无关的工程目录和本机脚本
-android
-tools
-docs
-.github
-.local-notes
-.zhanlu
-**/__pycache__
-**/*.py[cod]
-.venv
-venv
-.pytest_cache
-.ruff_cache
-.mypy_cache
-.coverage
-htmlcov
-.playwright-mcp
-run.ps1
-admin_launcher.ps1
-启动管理面板.bat
+!bubblepost_pet/
+bubblepost_pet/**
+!bubblepost_pet/*.py
+!bubblepost_pet/web/
+bubblepost_pet/web/**
+!bubblepost_pet/web/*.html
+!bubblepost_pet/web/*.css
+!bubblepost_pet/web/*.js

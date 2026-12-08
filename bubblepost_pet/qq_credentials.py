@@ -47,12 +47,12 @@ def _private(path: Path, *, directory: bool = False) -> None:
 
 
 class QQCredentials:
-    def __init__(self, db_path: Path, *, clock=time.time, store=None):
+    def __init__(self, db_path: Path, *, key_file: str | Path | None = None, clock=time.time, store=None):
         self.store = store
         self.db_path = Path(db_path).absolute()
         self.root = self.db_path.parent
         self.directory = self.root / "qq-login"
-        self.key_path = self.root / "qq-login-master.key"
+        self.key_path = Path(key_file).absolute() if key_file else self.root / "qq-login-master.key"
         self.account_path = self.directory / "account.enc"
         self.state_path = self.directory / "state.json"
         self._mutex = threading.RLock()
@@ -199,6 +199,7 @@ class QQCredentials:
         if not self.key_path.exists():
             if not initialize or state["ever_saved"] or self._envelope() is not None or self.account_path.exists():
                 raise CredentialError("QQ 登录主密钥缺失，未生成替代密钥")
+            self.key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._atomic(self.key_path, secrets.token_bytes(32))
         self._check(self.key_path)
         key = self.key_path.read_bytes()

@@ -1,4 +1,10 @@
 # 与 docker-compose.yml 叠加使用：注入 PG 连接文件（只读挂载）。应用镜像由 Compose 从当前源码构建。
+x-pg-file: &pg-file
+  type: bind
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   bubblepost:
     environment:
@@ -9,9 +15,12 @@ services:
       BP_PG_CA_FILE: /run/bubblepost-pg/ca.pem
       BP_ARTICLE_MODEL_DIR: ${BP_DEPLOY_MODEL_DIR:-}
     volumes:
-      - type: bind
-        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR to the PG credentials directory}
-        target: /run/bubblepost-pg
-        read_only: true
-        bind:
-          create_host_path: false
+      - <<: *pg-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/dsn
+        target: /run/bubblepost-pg/dsn
+      - <<: *pg-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/keyring.json
+        target: /run/bubblepost-pg/keyring.json
+      - <<: *pg-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/ca.pem
+        target: /run/bubblepost-pg/ca.pem

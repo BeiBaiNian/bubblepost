@@ -15,8 +15,14 @@ from build_package import ROOT
 BASELINE = "2436e5e004e50a53140484a8442940335b5f52af"
 BACKPORT = (
     "bubblepost_pet/article_dependencies.py", "bubblepost_pet/inbox.py",
-    "bubblepost_pet/pg_store.py", "bubblepost_pet/store.py",
-    "deploy/01_init.sql", "deploy/compose.pg.yml", "tools/build_package.py",
+    "bubblepost_pet/pg_store.py", "bubblepost_pet/pg_tls.py", "bubblepost_pet/pg_migrate.py",
+    "bubblepost_pet/store.py", "bubblepost_pet/config.py", "bubblepost_pet/content_auth.py",
+    "bubblepost_pet/qq_credentials.py", "bubblepost_pet/qq_password.py",
+    ".dockerignore", ".env.example", "docker-compose.yml",
+    "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "deploy/compose.pg-host.yml",
+    "deploy/compose.pg-service.yml", "deploy/pg-init/00-app-role.sh", "deploy/pg-init/02-grants.sh",
+    "deploy/Dockerfile", "deploy/start.sh", "deploy/render_config.py", "deploy/restore_wal.py",
+    "tools/build_package.py",
 )
 
 
@@ -40,7 +46,14 @@ def build_fallback(out: Path):
                 with archive.extractfile(member) as source, target.open("wb") as output:
                     shutil.copyfileobj(source, output)
         for path in BACKPORT:
+            (project / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, project / path)
+        entry = project / "bubblepost_pet" / "__main__.py"
+        code = entry.read_text(encoding="utf-8")
+        old = "PgStore(cfg.pg_dsn, cfg.pg_keyring_file, **options)"
+        assert code.count(old) == 1
+        entry.write_text(code.replace(old, "PgStore(cfg.pg_dsn, cfg.pg_keyring_file, ca_file=cfg.pg_ca_file, **options)"),
+                         encoding="utf-8", newline="\n")
         service = project / "bubblepost_pet" / "content_service.py"
         code = service.read_text(encoding="utf-8")
         start = code.index('        if cfg.article_model_dir and "article_index"')

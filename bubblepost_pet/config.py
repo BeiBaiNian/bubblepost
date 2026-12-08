@@ -19,29 +19,29 @@ def _default_session() -> str:
     return "ses_" + hashlib.md5(f"{host}|bubblepost-pet".encode("utf-8")).hexdigest()[:24]
 
 
+def parse_env_line(raw: str) -> tuple[str, str] | None:
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    key, raw_value = line.removeprefix("export ").split("=", 1)
+    value = raw_value.strip()
+    if value.startswith(('"', "'")):
+        end = value.rfind(value[0])
+        if end > 0:
+            value = value[1:end]
+    else:
+        value = re.split(r"\s+#", raw_value, maxsplit=1)[0].strip()
+    return (key.strip(), value) if key.strip() else None
+
+
 def load_dotenv(path: str = ".env") -> None:
-    """极简 .env 解析，不覆盖已存在的真实环境变量。"""
+    """文件内最后一次赋值生效，进程环境优先。"""
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8-sig") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if val.startswith(('"', "'")):
-                quote = val[0]
-                end = val.rfind(quote)
-                if end > 0:
-                    val = val[1:end]
-            elif val.startswith("#") and raw.split("=", 1)[1][:1].isspace():
-                val = ""
-            else:
-                val = re.split(r"\s+#", val, maxsplit=1)[0]
-            if key:
-                os.environ.setdefault(key, val)
+        values = dict(entry for raw in f if (entry := parse_env_line(raw)) is not None)
+    for key, value in values.items():
+        os.environ.setdefault(key, value)
 
 
 def _int(name: str, default: int) -> int:
@@ -63,8 +63,22 @@ def _bool(name: str, default: bool) -> bool:
     return v in ("1", "true", "yes", "on", "y")
 
 
-def _secret(name: str, file_name: str) -> str:
-    """优先读环境变量，也支持只读密钥文件；失败时不输出路径或内容。"""
+def read_secret_file(path: str | os.PathLike, setting: str) -> str:
+    """读取短文本密钥。错误只报告配置项，避免泄露文件内容。"""
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                raw = f.read(4097)
+            if len(raw) <= 4096:
+                value = raw.decode("utf-8-sig").strip()
+                if value:
+                    return value
+    except (OSError, ValueError):
+        pass
+    raise ValueError(f"{setting} 需要可读、非空且不超过 4096 字节的 UTF-8 文件")
+
+
+def _secret(name: str, file_name: str, *, strict: bool = False) -> str:
     direct = os.environ.get(name, "").strip()
     if direct:
         return direct
@@ -72,9 +86,10 @@ def _secret(name: str, file_name: str) -> str:
     if not path:
         return ""
     try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            return f.read(4097).strip() if os.path.getsize(path) <= 4096 else ""
-    except OSError:
+        return read_secret_file(path, file_name)
+    except ValueError:
+        if strict:
+            raise
         return ""
 
 
@@ -182,6 +197,9 @@ class Config:
     pg_ca_file: str = ""
     article_model_dir: str = ""
     article_candidate_limit: int = 1000
+    memory_semantic_sessions: tuple[str, ...] = ()
+    memory_shadow_sessions: tuple[str, ...] = ()
+    memory_token_budget: int = 512
     history_turns: int = 12                # 上下文保留轮数
     history_keep: int = 200                # 每个会话最多留多少条历史
     memory_recall: int = 6                 # 每次召回记忆条数
@@ -223,6 +241,7 @@ class Config:
     napcat_start_command: str = ""
     napcat_working_dir: str = ""
     qq_password_enabled: bool = True
+    qq_login_key_file: str = ""     # 默认与数据库同目录：qq-login-master.key
     qq_password_contract: str = ""  # 现场核验后设为 napcat-ni7-v1
     qq_password_image: str = ""     # 现场核验的镜像 digest，非自动版本探测
     admin_public_origin: str = ""
@@ -245,7 +264,8 @@ class Config:
         qh_text = os.environ.get("QUIET_HOURS", "23:30-07:30")
         web_enabled = _bool("WEB_FETCH_ENABLED", True)
         return cls(
-            api_key=(os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY", "")).strip(),
+            api_key=(os.environ.get("LLM_API_KEY", "").strip()
+                     or _secret("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY_FILE", strict=True)),
             base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
             model=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip(),
             temperature=_float("LLM_TEMPERATURE", 0.95),
@@ -305,7 +325,7 @@ class Config:
             admin_enabled=_bool("ADMIN_ENABLED", False),
             admin_host=os.environ.get("ADMIN_HOST", "0.0.0.0").strip() or "0.0.0.0",
             admin_port=max(1, _int("ADMIN_PORT", 5800)),
-            admin_token=os.environ.get("ADMIN_TOKEN", "").strip(),
+            admin_token=_secret("ADMIN_TOKEN", "ADMIN_TOKEN_FILE", strict=True),
             db_path=os.environ.get("DB_PATH", "data/bubblepost-pet.db"),
             storage_backend=os.environ.get("BP_STORAGE_BACKEND", "sqlite").strip().lower(),
             pg_dsn=_secret("BP_PG_DSN", "BP_PG_DSN_FILE"),
@@ -313,6 +333,9 @@ class Config:
             pg_ca_file=os.environ.get("BP_PG_CA_FILE", "").strip(),
             article_model_dir=os.environ.get("BP_ARTICLE_MODEL_DIR", "").strip(),
             article_candidate_limit=max(1, min(1000, _int("BP_ARTICLE_CANDIDATE_LIMIT", 1000))),
+            memory_semantic_sessions=tuple(os.environ.get("BP_MEMORY_SEMANTIC_SESSIONS", "").replace(",", " ").split()),
+            memory_shadow_sessions=tuple(os.environ.get("BP_MEMORY_SHADOW_SESSIONS", "").replace(",", " ").split()),
+            memory_token_budget=max(0, _int("BP_MEMORY_TOKEN_BUDGET", 512)),
             history_turns=max(2, _int("HISTORY_TURNS", 12)),
             history_keep=max(20, _int("HISTORY_KEEP", 200)),
             memory_recall=max(0, _int("MEMORY_RECALL", 6)),
@@ -335,7 +358,7 @@ class Config:
             onebot_api=os.environ.get("ONEBOT_API", "http://127.0.0.1:3000").rstrip("/"),
             onebot_listen_host=os.environ.get("ONEBOT_LISTEN_HOST", "127.0.0.1"),
             onebot_listen_port=_int("ONEBOT_LISTEN_PORT", 5700),
-            onebot_token=os.environ.get("ONEBOT_TOKEN", "").strip(),
+            onebot_token=_secret("ONEBOT_TOKEN", "ONEBOT_TOKEN_FILE", strict=True),
             onebot_group_reply=_bool("ONEBOT_GROUP_REPLY", True),
             napcat_managed=_bool("NAPCAT_MANAGED", False),
             napcat_webui_url=os.environ.get("NAPCAT_WEBUI_URL", "http://127.0.0.1:6099").rstrip("/"),
@@ -349,6 +372,7 @@ class Config:
             napcat_start_command=os.environ.get("NAPCAT_START_COMMAND", "").strip(),
             napcat_working_dir=os.environ.get("NAPCAT_WORKING_DIR", "").strip(),
             qq_password_enabled=_bool("QQ_PASSWORD_ENABLED", True),
+            qq_login_key_file=os.environ.get("QQ_LOGIN_KEY_FILE", "").strip(),
             qq_password_contract=os.environ.get("QQ_PASSWORD_CONTRACT", "").strip(),
             qq_password_image=os.environ.get("QQ_PASSWORD_IMAGE", "").strip(),
             admin_public_origin=os.environ.get("ADMIN_PUBLIC_ORIGIN", "").strip().rstrip("/"),

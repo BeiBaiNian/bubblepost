@@ -554,7 +554,9 @@ def _seed_stickers(directory: str) -> None:
 
 async def main_async(args: argparse.Namespace) -> int:
     cfg = Config.from_env()
-    if getattr(args, "index_articles", False):
+    rebuild_memories = getattr(args, "rebuild_memory_index", False)
+    memory_jobs = getattr(args, "index_memories", False) or rebuild_memories
+    if memory_jobs or getattr(args, "index_articles", False):
         from contextlib import closing
         from .article_encoder import ArticleEncoder, ModelUnavailable
         from .pg_article_index import PgArticleIndex
@@ -570,13 +572,29 @@ async def main_async(args: argparse.Namespace) -> int:
             print(str(error), file=sys.stderr)
             return 1
         with closing(PgConnection(cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file), ca_file=cfg.pg_ca_file)) as db:
-            if not {"article_index", "article_vector"} <= db.columns.keys():
+            required = ({"indexable_memory", "memory_index", "memory_vector"} if memory_jobs
+                        else {"article_index", "article_vector"})
+            if not required <= db.columns.keys():
                 print("请先应用 deploy/01_init.sql 升级 PG 表结构", file=sys.stderr)
                 return 1
-            index = PgArticleIndex(db, encoder)
-            while index.build_one():
-                pass
+            if memory_jobs:
+                from .pg_memory_index import PgMemoryIndex
+                index = PgMemoryIndex(db, encoder)
+                index.backfill(rebuild=rebuild_memories)
+                build = index.build_batch
+            else:
+                index = PgArticleIndex(db, encoder)
+                build = index.build_one
+            try:
+                while build():
+                    pass
+            except ModelUnavailable as error:
+                print(str(error), file=sys.stderr)
+                return 1
             counts = index.queue_counts()
+        if memory_jobs:
+            print("长期记忆索引", json.dumps(counts, sort_keys=True))
+            return int(any(count for status, count in counts.items() if status != "ready"))
         if not counts:
             print("当前没有已绑定且可建索引的公开文章。")
             return 0
@@ -787,6 +805,8 @@ async def main_async(args: argparse.Namespace) -> int:
         asyncio.create_task(pet.loop_content()),
         asyncio.create_task(adapter.run(pet)),
     ]
+    if getattr(store, "memory_index", None):
+        tasks.append(asyncio.create_task(store.memory_index.worker()))
     if qq_channel is not None and qq_channel.configured:
         tasks.append(asyncio.create_task(qq_channel.run()))
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -847,7 +867,10 @@ def main() -> int:
     p.add_argument("--check-pg", action="store_true", help="用临时表验证 PostgreSQL TLS、Transit 加密和会话隔离")
     p.add_argument("--adapter", choices=["console", "telegram", "onebot"], help="覆盖 ADAPTER")
     p.add_argument("--panel-only", action="store_true", help="仅运行现有管理面板，使用配置的业务数据库")
-    p.add_argument("--index-articles", action="store_true", help="处理当前 PG 的文章索引队列并退出")
+    indexes = p.add_mutually_exclusive_group()
+    indexes.add_argument("--index-articles", action="store_true", help="处理当前 PG 的文章索引队列并退出")
+    indexes.add_argument("--index-memories", action="store_true", help="回填当前 PG 的长期记忆索引并退出")
+    indexes.add_argument("--rebuild-memory-index", action="store_true", help="重新编码当前 PG 的全部可索引记忆")
     p.add_argument("--ask", type=str, help="对宠物说一句，打印回复")
     legacy = p.add_mutually_exclusive_group()
     legacy.add_argument("--audit-legacy-db", type=Path, metavar="SQLite路径", help="只读清点指定旧库的阅读来源与派生资料")

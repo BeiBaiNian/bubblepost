@@ -335,6 +335,13 @@ SCENE_HINT = {
 }
 
 
+def memory_context(memories: list[str]) -> str:
+    if not memories:
+        return ""
+    joined = "\n".join(f"- {m}" for m in memories)
+    return f"\n你还记得这些事（自然引用，不要复述清单）：\n{joined}\n"
+
+
 def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
                  scene: str = "private",
                  stickers: list[tuple[str, str]] | None = None,
@@ -390,10 +397,7 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
             "比如「想要一张生气的」「想要一张睡觉的」。要得具体一点，别泛泛地说「多做点」。\n"
             f"可用表情包：\n{lines}\n"
         )
-    if memories:
-        joined = "\n".join(f"- {m}" for m in memories)
-        base += f"\n你还记得这些事（自然引用，不要复述清单）：\n{joined}\n"
-    return base
+    return base + memory_context(memories)
 
 
 def build_reply_messages(

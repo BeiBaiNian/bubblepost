@@ -6,7 +6,8 @@ BEGIN;
 GRANT USAGE ON SCHEMA bubblepost_v1 TO :"app_role";
 
 GRANT SELECT ON bubblepost_v1.schema_info, bubblepost_v1.crypto_key TO :"app_role";
-GRANT SELECT ON bubblepost_v1.reviewed_memory, bubblepost_v1.reviewed_history, bubblepost_v1.reviewed_diary
+GRANT SELECT ON bubblepost_v1.reviewed_memory, bubblepost_v1.reviewed_history, bubblepost_v1.reviewed_diary,
+    bubblepost_v1.indexable_memory
     TO :"app_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     bubblepost_v1.state, bubblepost_v1.quota_cache, bubblepost_v1.memory, bubblepost_v1.history,
@@ -17,7 +18,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     bubblepost_v1.message_receipt, bubblepost_v1.ingress_control, bubblepost_v1.content_auth_account,
     bubblepost_v1.content_auth_session, bubblepost_v1.legacy_context_archive, bubblepost_v1.content_erasure,
     bubblepost_v1.content_dependency, bubblepost_v1.context_review, bubblepost_v1.article_index,
-    bubblepost_v1.article_vector TO :"app_role";
+    bubblepost_v1.article_vector, bubblepost_v1.memory_index, bubblepost_v1.memory_vector TO :"app_role";
 
 -- PgStore reads last_value and uses setval when advancing an identity sequence.
 GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA bubblepost_v1 TO :"app_role";

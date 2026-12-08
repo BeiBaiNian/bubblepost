@@ -79,6 +79,23 @@ def pg_driver():
     return driver
 
 
+def memory_scope_filter(keys, conv, legacy_recall=False):
+    tag = keys.tag
+    route = chat_route(conv)
+    if route:
+        where = ("m.conv_tag=%s OR (m.scope_tag=%s AND (m.conv_tag=%s OR "
+                 "(m.conv_tag=%s AND m.kind_tag=ANY(%s::bytea[]))))")
+        return where, [tag("conversation", conv), tag("memory.scope", "self"),
+                       tag("conversation", shared_scope(route)), tag("conversation", "self"),
+                       [tag("memory.kind", k) for k in ("play", "study", "sticker", "feed", "rest")]]
+    where = "(m.scope_tag=%s AND m.conv_tag=%s) OR m.conv_tag=%s"
+    args = [tag("memory.scope", "self"), tag("conversation", "self"), tag("conversation", conv)]
+    if legacy_recall:
+        where += " OR m.scope_tag=%s"
+        args.append(tag("memory.scope", "legacy"))
+    return where, args
+
+
 class PgConnection:
     def __init__(self, dsn, keys, *, ca_file="", importing=False):
         driver = pg_driver()
@@ -433,6 +450,7 @@ class PgStore(Store):
         self.history_keep = max(20, int(history_keep))
         self._reading_sources = ContextVar("reading_sources", default=())
         self.db = self._lock = PgConnection(dsn, RecordKeys(keyring), ca_file=ca_file)
+        self.memory_index = None
         self.path = self.storage_label = f"PostgreSQL · {self.db.database} / {SCHEMA}"
         with self.atomic():
             self._seed()
@@ -568,7 +586,9 @@ class PgStore(Store):
     def add_memory(self, kind, text, weight=1.0, conv="self"):
         conv = (conv or "self").strip() or "self"
         with self.db:
-            if self.db.depth > 1 or self._reading_sources.get():
+            # A plain INSERT can join the outer PG transaction until a caller has
+            # materialized memory locally. Later logical reads will see the inserted row.
+            if "memory" in self.db.original or self._reading_sources.get():
                 return super().add_memory(kind, text, weight, conv)
             mid = self.db.query(f"SELECT nextval('{SCHEMA}.memory_id_seq') AS id")[0]["id"]
             self.db._save("memory", dict(id=mid, ts=time.time(), kind=kind, text=text[:2000],
@@ -579,22 +599,22 @@ class PgStore(Store):
         with self.db:
             if self.db.depth > 1 or (not self.isolation and not route):
                 return super()._recall_candidates(conv)
-            tag = self.db.keys.tag
-            if route:
-                where = ("conv_tag=%s OR (scope_tag=%s AND (conv_tag=%s OR "
-                         "(conv_tag=%s AND kind_tag=ANY(%s::bytea[]))))")
-                args = [tag("conversation", conv), tag("memory.scope", "self"), tag("conversation", shared_scope(route)),
-                        tag("conversation", "self"), [tag("memory.kind", k) for k in ("play","study","sticker","feed","rest")]]
-            else:
-                where = "(scope_tag=%s AND conv_tag=%s) OR conv_tag=%s"
-                args = [tag("memory.scope", "self"), tag("conversation", "self"), tag("conversation", conv)]
-                if self.legacy_recall:
-                    where += " OR scope_tag=%s"
-                    args.append(tag("memory.scope", "legacy"))
+            where, args = memory_scope_filter(self.db.keys, conv, self.legacy_recall)
             records = self.db.query(f"SELECT m.* FROM {SCHEMA}.reviewed_memory m WHERE ({where}) AND NOT EXISTS "
                                     f"(SELECT 1 FROM {SCHEMA}.content_dependency d WHERE d.memory_object=m.object_id) "
                                     "ORDER BY ts DESC,id DESC LIMIT 400", args)
             return [self.db.keys.open("memory", r) for r in records]
+
+    def recall_timed(self, query, limit=6, conv=""):
+        index = self.memory_index
+        conv = (conv or "").strip()
+        if limit > 0 and index and index.mode(conv):
+            # Logical writes inside an outer transaction may not have reached the PG views.
+            with self.db.mutex:
+                nested = self.db.depth > 0
+            if not nested:
+                return index.recall(query, limit, conv, super().recall_timed)
+        return super().recall_timed(query, limit, conv)
 
     def history(self, turns=12, conv="", *, for_model=False):
         conv = (conv or "").strip()

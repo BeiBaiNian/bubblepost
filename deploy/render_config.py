@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
+import os
 import secrets
 import stat
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bubblepost_pet.config import parse_env_line, read_secret_file
 
 
 def _env_lines(path: Path) -> list[str]:
@@ -18,27 +24,15 @@ def _env_lines(path: Path) -> list[str]:
 
 
 def _env_value(lines: list[str], key: str) -> str:
-    prefix = key + "="
     for raw in reversed(lines):
-        line = raw.strip()
-        if line.startswith(prefix):
-            value = line[len(prefix):].strip()
-            if value.startswith(('"', "'")):
-                quote = value[0]
-                end = value.rfind(quote)
-                if end > 0:
-                    value = value[1:end]
-            elif value.startswith("#"):
-                value = ""
-            else:
-                value = re.split(r"\s+#", value, maxsplit=1)[0]
-            return value.strip()
+        entry = parse_env_line(raw)
+        if entry and entry[0] == key:
+            return entry[1]
     return ""
 
 
 def _upsert(lines: list[str], key: str, value: str, *, only_missing: bool = False) -> list[str]:
-    prefix = key + "="
-    indexes = [i for i, raw in enumerate(lines) if raw.strip().startswith(prefix)]
+    indexes = [i for i, raw in enumerate(lines) if (entry := parse_env_line(raw)) and entry[0] == key]
     if indexes:
         if only_missing and _env_value(lines, key):
             return lines
@@ -52,12 +46,19 @@ def _upsert(lines: list[str], key: str, value: str, *, only_missing: bool = Fals
 
 
 def _write_private(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8", newline="\n")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    if path.is_file() and path.read_bytes() == data:
+        if os.name != "nt" and path.stat().st_mode & 0o077:
+            path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        return
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
     try:
-        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -77,13 +78,47 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
         lines = _env_lines(example)
     else:
         lines = _env_lines(env_path)
-    napcat_token = _env_value(lines, "NAPCAT_WEBUI_TOKEN") or secrets.token_urlsafe(32)
-    onebot_token = _env_value(lines, "ONEBOT_TOKEN") or secrets.token_urlsafe(32)
-    admin_token = _env_value(lines, "ADMIN_TOKEN") or secrets.token_hex(24)
+
+    def setting(name: str) -> str:
+        return os.environ.get(name, _env_value(lines, name)).strip()
+
+    data_dir = (root / (setting("BP_DATA_DIR") or "data")).resolve() if not loopback else root / "data"
+    if data_dir == Path(data_dir.anchor) or root.is_relative_to(data_dir):
+        raise ValueError("BP_DATA_DIR 需要专用数据目录，以免挂载项目或文件系统根目录")
+    secret_dir = data_dir / "secrets"
+    app_secrets = root / (setting("BP_APP_SECRETS_DIR") or secret_dir)
+
+    def host_file(value: str) -> Path:
+        path = Path(value)
+        if not loopback:
+            for mount, source in (("/app/data", data_dir), ("data", data_dir),
+                                  ("/run/bubblepost-secrets", app_secrets)):
+                if path.is_relative_to(mount):
+                    return source / path.relative_to(mount)
+        return root / path
+
+    def token(name: str) -> str:
+        nonlocal lines
+        direct = setting(name)
+        if direct:
+            return direct
+        file_name = name + "_FILE"
+        path = setting(file_name)
+        if path:
+            return read_secret_file(host_file(path), file_name)
+        if name in os.environ:
+            raise ValueError(f"请取消空的环境变量 {name} 或设置 {file_name}，以免覆盖生成的令牌")
+        value = secrets.token_hex(24) if name == "ADMIN_TOKEN" else secrets.token_urlsafe(32)
+        lines = _upsert(lines, name, value)
+        return value
+
+    napcat_token = token("NAPCAT_WEBUI_TOKEN")
+    onebot_token = token("ONEBOT_TOKEN")
+    admin_token = token("ADMIN_TOKEN")
+    api_file = setting("DEEPSEEK_API_KEY_FILE")
+    if api_file and not (setting("LLM_API_KEY") or setting("DEEPSEEK_API_KEY")):
+        read_secret_file(host_file(api_file), "DEEPSEEK_API_KEY_FILE")
     for key, value in (
-        ("NAPCAT_WEBUI_TOKEN", napcat_token),
-        ("ONEBOT_TOKEN", onebot_token),
-        ("ADMIN_TOKEN", admin_token),
         ("NAPCAT_MANAGED", "true"),
         ("ADAPTER", "onebot"),
         ("ADMIN_ENABLED", "true"),
@@ -91,8 +126,8 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
         lines = _upsert(lines, key, value, only_missing=True)
     _write_private(env_path, "\n".join(lines).rstrip() + "\n")
 
-    auto_uin = _env_value(lines, "NAPCAT_AUTO_LOGIN_UIN")
-    napcat_root = napcat_dir.resolve() if napcat_dir is not None else root / "data" / "napcat"
+    auto_uin = setting("NAPCAT_AUTO_LOGIN_UIN")
+    napcat_root = napcat_dir.resolve() if napcat_dir is not None else data_dir / "napcat"
     config_dir = napcat_root / "config"
     config_dir.mkdir(parents=True, exist_ok=True)
     webui_path = config_dir / "webui.json"
@@ -149,12 +184,14 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
                 merged.setdefault(key, value)
         _write_private(path, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
 
-    secret_dir = root / "data" / "secrets"
-    _write_private(secret_dir / "napcat-webui-token", napcat_token + "\n")
-    _write_private(secret_dir / "onebot-token", onebot_token + "\n")
+    secret_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not setting("NAPCAT_WEBUI_TOKEN_FILE"):
+        _write_private(secret_dir / "napcat-webui-token", napcat_token + "\n")
+    if not setting("ONEBOT_TOKEN_FILE"):
+        _write_private(secret_dir / "onebot-token", onebot_token + "\n")
     (napcat_root / "qq").mkdir(parents=True, exist_ok=True)
     (napcat_root / "plugins").mkdir(parents=True, exist_ok=True)
-    return {"admin_token": admin_token, "admin_port": _env_value(lines, "ADMIN_PORT") or "5800"}
+    return {"admin_token": admin_token, "admin_port": setting("ADMIN_PORT") or "5800", "data_dir": str(data_dir)}
 
 
 def main() -> int:
@@ -162,12 +199,20 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--napcat-dir", type=Path, help="覆盖 NAPCAT_WORKDIR 对应目录")
     parser.add_argument("--loopback", action="store_true", help="单机模式：WebUI 与 OneBot 仅监听 127.0.0.1")
-    parser.add_argument("--show-panel-url", action="store_true", help="显式打印含管理 token 的本机面板地址")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--show-panel-url", action="store_true", help="显式打印含管理 token 的本机面板地址")
+    output.add_argument("--print-data-dir", action="store_true", help="渲染成功后只输出宿主机数据目录")
     args = parser.parse_args()
-    result = render(args.root, napcat_dir=args.napcat_dir, loopback=args.loopback)
+    try:
+        result = render(args.root, napcat_dir=args.napcat_dir, loopback=args.loopback)
+    except ValueError as exc:
+        parser.exit(1, f"配置错误：{exc}\n")
+    if args.print_data_dir:
+        print(result["data_dir"])
+        return 0
     print("统一配置已生成；NapCat WebUI 与 OneBot 仅用于容器内网或本机回环访问，密钥未打印。")
     if args.show_panel_url:
-        print(f"管理面板：http://127.0.0.1:{result['admin_port']}/?token={result['admin_token']}")
+        print(f"管理面板：http://127.0.0.1:{result['admin_port']}/?{urlencode({'token': result['admin_token']})}")
     else:
         print("如需本机面板地址，可显式运行：python deploy/render_config.py --show-panel-url")
     return 0

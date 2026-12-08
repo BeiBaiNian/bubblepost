@@ -2,6 +2,12 @@
 # 数据目录为空时，首次启动依次执行 deploy/pg-init 中的脚本：创建应用角色、导入结构、授权。
 # 密钥登记还需要一次性导入空快照（见 README「PG 首次初始化」）；未完成时启动前检查会拒绝启动应用。
 # 数据目录非空时不会重新初始化。PostgreSQL 端口不发布到宿主机，只在 pg_internal 网络内可达。
+x-pg-server-file: &pg-server-file
+  type: bind
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   postgres:
     image: postgres:16
@@ -27,12 +33,18 @@ services:
         target: /var/lib/postgresql/data
         bind:
           create_host_path: false
-      - type: bind
-        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR to the PG credentials directory}
-        target: /run/bubblepost-pg
-        read_only: true
-        bind:
-          create_host_path: false
+      - <<: *pg-server-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/server.key
+        target: /run/bubblepost-pg/server.key
+      - <<: *pg-server-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/server.crt
+        target: /run/bubblepost-pg/server.crt
+      - <<: *pg-server-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/postgres-superuser-password
+        target: /run/bubblepost-pg/postgres-superuser-password
+      - <<: *pg-server-file
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR}/app-password
+        target: /run/bubblepost-pg/app-password
       - ./deploy/pg-init/00-app-role.sh:/docker-entrypoint-initdb.d/00-app-role.sh:ro
       - ./deploy/01_init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
       - ./deploy/pg-init/02-grants.sh:/docker-entrypoint-initdb.d/02-grants.sh:ro

@@ -81,6 +81,10 @@ class ArticleEncoder:
                     break
                 first = stop - 32
 
+    def token_count(self, text):
+        self.load()
+        return len(self.tokenizer.encode(text, add_special_tokens=False).ids)
+
     def encode(self, texts, *, query=False):
         self.load()
         # Both sides are short passages. The explicit title route already resolves named articles.

@@ -9,9 +9,15 @@ services:
       WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run python deploy/render_config.py first}
       NAPCAT_QUICK_ACCOUNT: ${NAPCAT_AUTO_LOGIN_UIN:-}
     volumes:
-      - ./data/napcat/qq:/app/.config/QQ
-      - ./data/napcat/config:/app/napcat/config
-      - ./data/napcat/plugins:/app/napcat/plugins
+      - type: bind
+        source: ${BP_DATA_DIR:-./data}/napcat/qq
+        target: /app/.config/QQ
+      - type: bind
+        source: ${BP_DATA_DIR:-./data}/napcat/config
+        target: /app/napcat/config
+      - type: bind
+        source: ${BP_DATA_DIR:-./data}/napcat/plugins
+        target: /app/napcat/plugins
     networks:
       - qq_internal
       - egress
@@ -38,13 +44,21 @@ services:
       - .env
     environment:
       ADAPTER: onebot
+      BP_STORAGE_BACKEND: ${BP_STORAGE_BACKEND:-sqlite}
       ADMIN_ENABLED: "true"
       ADMIN_HOST: 0.0.0.0
       ADMIN_PORT: "5800"
       ONEBOT_API: http://napcat:3000
       ONEBOT_LISTEN_HOST: 0.0.0.0
       ONEBOT_LISTEN_PORT: "5700"
-      ONEBOT_TOKEN: ${ONEBOT_TOKEN:?Run python deploy/render_config.py first}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_TOKEN_FILE: ${ADMIN_TOKEN_FILE:-}
+      ONEBOT_TOKEN: ${ONEBOT_TOKEN:-}
+      ONEBOT_TOKEN_FILE: ${ONEBOT_TOKEN_FILE:-/app/data/secrets/onebot-token}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_API_KEY_FILE: ${DEEPSEEK_API_KEY_FILE:-}
+      QQ_LOGIN_KEY_FILE: ${QQ_LOGIN_KEY_FILE:-}
       NAPCAT_MANAGED: "true"
       NAPCAT_WEBUI_URL: http://napcat:6099
       NAPCAT_WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run python deploy/render_config.py first}
@@ -53,7 +67,17 @@ services:
     ports:
       - "${BUBBLEPOST_BIND:-127.0.0.1}:${ADMIN_PORT:-5800}:5800"
     volumes:
-      - ./data:/app/data
+      - type: bind
+        source: ${BP_DATA_DIR:-./data}
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BP_APP_SECRETS_DIR:-${BP_DATA_DIR:-./data}/secrets}
+        target: /run/bubblepost-secrets
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - qq_internal
       - egress

@@ -231,7 +231,7 @@ def verify_application_role(pg, cfg):
         with closing(driver.connect(app_dsn, autocommit=True)) as app:
             assert app.execute("INSERT INTO bubblepost_v1.grant_fixture DEFAULT VALUES RETURNING id").fetchone() == (1,)
             assert app.execute("SELECT setval('bubblepost_v1.grant_fixture_id_seq',2)").fetchone() == (2,)
-            for table in ("context_review", "article_index", "article_vector"):
+            for table in ("context_review", "article_index", "article_vector", "memory_index", "memory_vector"):
                 privileges = app.execute("SELECT has_table_privilege(%s,'SELECT') AND has_table_privilege(%s,'INSERT') "
                                          "AND has_table_privilege(%s,'UPDATE') AND has_table_privilege(%s,'DELETE')",
                                          (f"bubblepost_v1.{table}",) * 4).fetchone()
@@ -290,6 +290,26 @@ def run_app(cfg, mid, article, *, before_backup):
         pet.inbox.prepare(receipt, "待发回复")
 
 
+def verify_deploy_check(cfg, root, pg_env):
+    store, _, pet, _ = _make(cfg)
+    with closing(store.db):
+        auth = pet.content.auth
+        provider = auth.providers["bilibili"]
+        account = auth.db.ensure_account(provider)
+        session = auth.db.create_session(account["id"], provider, 600)
+        dsn_file = root / "deploy-dsn"
+        dsn_file.write_text(cfg.pg_dsn, encoding="utf-8")
+        env = dict(pg_env, PYTHONPATH=str(ROOT), BP_STORAGE_BACKEND="postgres", BP_PG_DSN="",
+                   BP_PG_DSN_FILE=str(dsn_file), BP_PG_KEYRING_FILE=cfg.pg_keyring_file, BP_PG_CA_FILE=cfg.pg_ca_file)
+        cmd = [sys.executable, "-B", "-X", "utf8", "-m", "bubblepost_pet.pg_migrate", "check"]
+        subprocess.run(cmd, cwd=root, env=env, check=True)
+        assert auth.db.session(session["id"]) == session
+        dsn_file.write_text(make_conninfo(cfg.pg_dsn, options="-c default_transaction_read_only=on"), encoding="utf-8")
+        refused = subprocess.run(cmd, cwd=root, env=env, capture_output=True)
+        assert refused.returncode != 0 and "只读" in refused.stderr.decode("utf-8")
+    print("PASS: deployment preflight preserves pending authorization and rejects a read-only connection")
+
+
 def verify_recovered(cfg, mid, article):
     store, _, pet, _ = _make(cfg)
     with closing(store.db):
@@ -342,11 +362,13 @@ def rehearsal(root, args):
     with pg.running(source):
         if args.smokes:
             env = dict(pg.env, BP_TEST_PG_ADMIN_DSN=pg.dsn(), PYTHONUTF8="1")
-            entries = [["tools/smoke_pg_panel.py"], ["tools/smoke_pg_articles.py"]]
+            entries = [["tools/smoke_pg_panel.py"], ["tools/smoke_pg_articles.py"], ["tools/smoke_pg_memories.py"]]
             if args.model_dir:
-                entries[1].extend(["--model-dir", str(args.model_dir.resolve())])
+                for entry in entries[1:]:
+                    entry.extend(["--model-dir", str(args.model_dir.resolve())])
             if args.capacity:
                 entries.append(["tools/bench_pg_articles.py", str(args.model_dir.resolve())])
+                entries.append(["tools/bench_pg_memories.py", str(args.model_dir.resolve())])
             for entry in entries:
                 subprocess.run([sys.executable, "-B", "-X", "utf8", *entry], cwd=ROOT, env=env, check=True)
         pg.sql("CREATE DATABASE bp_business")
@@ -360,6 +382,7 @@ def rehearsal(root, args):
             assert migrate(args.sqlite_snapshot, target, keys, verify_only=True)["status"] == "verified"
             print("PASS: read-only SQLite snapshot reconciled in separate PG:", json.dumps(result, sort_keys=True))
         cfg.pg_dsn = verify_application_role(pg, cfg)
+        verify_deploy_check(cfg, root, pg.env)
         run_app(cfg, mid, article, before_backup=True)
         pg.run("pg_basebackup", "-D", base, "-X", "stream", "-c", "fast")
         pg.run("pg_verifybackup", base)

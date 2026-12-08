@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "bubblepost-pet"
 REQUIRED_FILES = (
-    ".env.example", "README.md", "docs/family.example.md", "LICENSE",
+    ".dockerignore", ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
     "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
     "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",

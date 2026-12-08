@@ -491,4 +491,67 @@ CREATE OR REPLACE TRIGGER queue_article_index
 INSERT INTO bubblepost_v1.article_index(item_id,revision)
   SELECT id,current_revision FROM bubblepost_v1.content_item WHERE status='ready' AND source_class='anonymous'
   ON CONFLICT (item_id) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS ix_dependency_memory ON bubblepost_v1.content_dependency(memory_object)
+  WHERE memory_object IS NOT NULL;
+CREATE OR REPLACE VIEW bubblepost_v1.indexable_memory WITH (security_barrier=true) AS
+  SELECT m.* FROM bubblepost_v1.reviewed_memory m WHERE m.visibility IN ('bound','self') AND NOT EXISTS
+    (SELECT 1 FROM bubblepost_v1.content_dependency d WHERE d.memory_object=m.object_id);
+
+CREATE TABLE IF NOT EXISTS bubblepost_v1.memory_index (
+  memory_id bigint PRIMARY KEY REFERENCES bubblepost_v1.memory(id) ON DELETE CASCADE,
+  source_version bigint NOT NULL,
+  profile text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','building','ready','failed')),
+  lease uuid, retry_at double precision NOT NULL DEFAULT 0,
+  UNIQUE(memory_id,source_version)
+);
+CREATE INDEX IF NOT EXISTS ix_memory_index_jobs ON bubblepost_v1.memory_index(status,retry_at,memory_id);
+-- Each authenticated envelope contains every window of exactly one source revision.
+CREATE TABLE IF NOT EXISTS bubblepost_v1.memory_vector (
+  memory_id bigint PRIMARY KEY, source_version bigint NOT NULL, profile text NOT NULL,
+  FOREIGN KEY (memory_id,source_version) REFERENCES bubblepost_v1.memory_index(memory_id,source_version)
+    ON DELETE CASCADE,
+  object_id uuid NOT NULL UNIQUE, row_version bigint NOT NULL CHECK (row_version>0),
+  key_id uuid NOT NULL REFERENCES bubblepost_v1.crypto_key(key_id),
+  wrapped_dek bytea NOT NULL CHECK (octet_length(wrapped_dek)=40),
+  nonce bytea NOT NULL CHECK (octet_length(nonce)=12), ciphertext bytea NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION bubblepost_v1.sync_memory_index(target uuid) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $bp_memory$
+DECLARE wanted_id bigint; wanted_version bigint;
+BEGIN
+  SELECT id,row_version INTO wanted_id,wanted_version
+    FROM bubblepost_v1.indexable_memory WHERE object_id=target;
+  DELETE FROM bubblepost_v1.memory_index i USING bubblepost_v1.memory m
+    WHERE m.object_id=target AND m.id=i.memory_id AND i.source_version IS DISTINCT FROM wanted_version;
+  IF wanted_id IS NOT NULL THEN
+    INSERT INTO bubblepost_v1.memory_index(memory_id,source_version) VALUES(wanted_id,wanted_version)
+      ON CONFLICT(memory_id) DO NOTHING;
+  END IF;
+END
+$bp_memory$;
+CREATE OR REPLACE FUNCTION bubblepost_v1.on_memory_index_change() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $bp_memory$
+BEGIN
+  IF TG_TABLE_NAME='memory' THEN
+    PERFORM bubblepost_v1.sync_memory_index(NEW.object_id);
+  ELSE
+    IF TG_OP<>'INSERT' AND OLD.memory_object IS NOT NULL THEN
+      PERFORM bubblepost_v1.sync_memory_index(OLD.memory_object);
+    END IF;
+    IF TG_OP<>'DELETE' AND NEW.memory_object IS NOT NULL THEN
+      PERFORM bubblepost_v1.sync_memory_index(NEW.memory_object);
+    END IF;
+  END IF;
+  RETURN NULL;
+END
+$bp_memory$;
+CREATE OR REPLACE TRIGGER queue_memory_index AFTER INSERT OR UPDATE OF row_version,visibility ON bubblepost_v1.memory
+  FOR EACH ROW EXECUTE FUNCTION bubblepost_v1.on_memory_index_change();
+CREATE OR REPLACE TRIGGER sync_memory_dependency AFTER INSERT OR DELETE OR UPDATE OF memory_object
+  ON bubblepost_v1.content_dependency FOR EACH ROW EXECUTE FUNCTION bubblepost_v1.on_memory_index_change();
+INSERT INTO bubblepost_v1.memory_index(memory_id,source_version)
+  SELECT id,row_version FROM bubblepost_v1.indexable_memory ON CONFLICT(memory_id) DO NOTHING;
 COMMIT;

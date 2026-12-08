@@ -227,8 +227,11 @@ def migrate(source_path, dsn, keys, *, ca_file="", verify_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["keygen", "import", "verify"])
-    parser.add_argument("path", type=Path, help="新 keyring 路径，或只读 SQLite 快照")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("check", help="检查应用连接、库结构、密钥与运行角色，不启动业务服务")
+    commands.add_parser("keygen").add_argument("path", type=Path, help="新 keyring 路径")
+    for action in ("import", "verify"):
+        commands.add_parser(action).add_argument("path", type=Path, help="只读 SQLite 快照")
     args = parser.parse_args()
     if args.action == "keygen":
         new_keyring(args.path)
@@ -236,7 +239,18 @@ def main():
     cfg = Config.from_env()
     if cfg.storage_backend not in ("pg", "postgres", "postgresql") or not cfg.pg_dsn or not cfg.pg_keyring_file:
         raise ValueError("请配置目标 PG 后端、DSN 和 keyring")
-    print(json.dumps(migrate(args.path, cfg.pg_dsn, RecordKeys(cfg.pg_keyring_file),
+    keys = RecordKeys(cfg.pg_keyring_file)
+    if args.action == "check":
+        with closing(PgConnection(cfg.pg_dsn, keys, ca_file=cfg.pg_ca_file)) as db, db:
+            access = db.query("SELECT current_setting('transaction_read_only') = 'off' "
+                              "AND has_table_privilege(%s, 'INSERT') AND has_table_privilege(%s, 'UPDATE') "
+                              "AND has_table_privilege(%s, 'INSERT') AS writable",
+                              (f"{SCHEMA}.state", f"{SCHEMA}.state", f"{SCHEMA}.message_receipt"))
+            if not access[0]["writable"]:
+                raise ValueError("PG 连接只读或运行角色缺少状态、回执写入权限")
+        print("PG 连接、业务密钥及基本运行权限通过检查")
+        return
+    print(json.dumps(migrate(args.path, cfg.pg_dsn, keys,
                              ca_file=cfg.pg_ca_file, verify_only=args.action == "verify"), ensure_ascii=False))
 
 

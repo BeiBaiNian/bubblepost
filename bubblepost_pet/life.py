@@ -213,6 +213,14 @@ class Pet:
         self.started_at = time.time()
         self.quota = Quota(cfg, store)
         self.content = ContentService(cfg, store, brain)
+        if (cfg.memory_semantic_sessions or cfg.memory_shadow_sessions) and cfg.article_model_dir and (
+                {"indexable_memory", "memory_index", "memory_vector"} <= getattr(store.db, "columns", {}).keys()):
+            from .article_encoder import ArticleEncoder
+            from .pg_memory_index import PgMemoryIndex
+            article_index = self.content.article_index
+            encoder = article_index.encoder if article_index else ArticleEncoder(cfg.article_model_dir)
+            store.memory_index = PgMemoryIndex(store.db, encoder, sessions=cfg.memory_semantic_sessions,
+                                              shadow=cfg.memory_shadow_sessions, token_budget=cfg.memory_token_budget)
         # 适配器注入：告诉宠物「下一句会发到哪个会话」，主动消息才能记对账
         self.conv_provider: Callable[[], str] | None = None
         self.owner_provider: Callable[[], str] | None = None
@@ -617,10 +625,6 @@ class Pet:
                     self.store.set_state({"last_user_msg": time.time(), "pending_reply": 0.0, "ignored_streak": 0.0})
                     return text
         st = self.store.state()
-        timed_memories = self.store.recall_timed(
-            user_text, self.cfg.memory_recall, conv=conv
-        )
-        memories = [f"[{_format_ts(ts)}] {text}" for ts, text in timed_memories]
         history = self.store.history(self.cfg.history_turns, conv=conv, for_model=True)
         # 新链接已在锁外进入持久任务；这里是后续追问的原文/摘要上下文。
         shown_text = user_text
@@ -641,10 +645,6 @@ class Pet:
                     notes.append(f"（链接 {u} 的内容：\n{note}）")
             if notes:
                 shown_text = user_text + "\n\n" + "\n\n".join(notes)
-        messages = build_reply_messages(
-            self.cfg, st, memories, history, shown_text, scene,
-            self.sticker_catalog(), who, message_ts=message_ts,
-        )
         # 有图片时走 vision 格式：下载转 base64，拼进最后一条 user 消息
         vision: list[str] = []
         if image_urls and getattr(self.cfg, "vision_enabled", True):
@@ -652,15 +652,6 @@ class Pet:
                 b64 = await asyncio.to_thread(_fetch_image_b64, u)
                 if b64:
                     vision.append(b64)
-        if vision:
-            um = messages[-1]
-            messages[-1] = {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": um["content"]},
-                    *[{"type": "image_url", "image_url": {"url": v}} for v in vision],
-                ],
-            }
         article_ids = tuple(item_id for item_id, _ in evidence.versions()) if evidence else ()
         if receipt and article_ids:
             with self.store.atomic(), self.store.reading_from(article_ids):
@@ -671,6 +662,20 @@ class Pet:
         if evidence and evidence.direct:
             text = evidence.direct
         else:
+            stickers = self.sticker_catalog()
+            index = getattr(self.store, "memory_index", None)
+            if index and index.mode(conv):
+                timed = await asyncio.to_thread(self.store.recall_timed, user_text, self.cfg.memory_recall, conv)
+            else:
+                timed = self.store.recall_timed(user_text, self.cfg.memory_recall, conv=conv)
+            memories = [f"[{_format_ts(ts)}] {text}" for ts, text in timed]
+            messages = build_reply_messages(self.cfg, st, memories, history, shown_text, scene,
+                                            stickers, who, message_ts=message_ts)
+            if vision:
+                messages[-1]["content"] = [
+                    {"type": "text", "text": messages[-1]["content"]},
+                    *[{"type": "image_url", "image_url": {"url": v}} for v in vision],
+                ]
             if evidence and not self.content.still_visible(evidence, conv):
                 if receipt:
                     self.inbox.ignore(receipt)

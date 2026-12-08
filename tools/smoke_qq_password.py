@@ -186,6 +186,32 @@ class StorageTests(Base):
         self.assertFalse(self.credentials.status()["available"])
         self.assertEqual(self.envelope(), b"corrupt")
 
+    def test_configured_key_opens_existing_credential_after_move(self):
+        self.seed()
+        moved = self.root / "private" / "qq.key"
+        moved.parent.mkdir()
+        self.credentials.key_path.rename(moved)
+        self.cfg.qq_login_key_file = str(moved)
+        channel = QQChannel(self.cfg, client=self.client, onebot_probe=lambda: False)
+        self.addCleanup(channel.close)
+        cred = channel.password.credentials
+        self.assertEqual(cred.read()["password_md5"], "b" * 32)
+        self.assertFalse(self.credentials.key_path.exists())
+        envelope = self.envelope()
+        moved.unlink()
+        self.assertFalse(cred.status()["available"])
+        self.assertFalse(moved.exists())
+        self.assertEqual(envelope, self.envelope())
+
+    def test_first_save_creates_key_only_at_configured_path(self):
+        key = self.root / "separate" / "qq.key"
+        cred = QQCredentials(self.db_path, key_file=key)
+        revision = cred.status(initialize=True)["revision"]
+        cred.save(UIN, DIGEST, expected_revision=revision)
+        self.assertEqual(len(key.read_bytes()), 32)
+        self.assertFalse(self.credentials.key_path.exists())
+        self.assertEqual(cred.read()["password_md5"], DIGEST)
+
     def test_write_failure_retains_old_value(self):
         self.seed()
         revision = self.credentials.status()["revision"]

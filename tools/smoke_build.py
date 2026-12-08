@@ -22,7 +22,7 @@ def main() -> int:
     (project / "deploy").mkdir()
     shutil.copy2(ROOT / "tools" / "build_package.py", project / "tools" / "build_package.py")
     for name in (
-        ".env.example", "README.md", "docs/family.example.md", "LICENSE",
+        ".dockerignore", ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
         "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
         "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",
@@ -53,6 +53,8 @@ def main() -> int:
     result = run(first)
     checks.append(("首次正式打包成功", result.returncode == 0, result.stderr[-200:]))
     with tarfile.open(first, "r:gz") as archive:
+        checks.append(("部署包保留 Docker 构建排除规则",
+                       archive.extractfile("bubblepost-pet/.dockerignore").read() == (ROOT / ".dockerignore").read_bytes()))
         markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
         sql = {name for name in archive.getnames() if name.lower().endswith(".sql")}
         build_info = json.load(archive.extractfile("bubblepost-pet/BUILD-INFO.json"))
