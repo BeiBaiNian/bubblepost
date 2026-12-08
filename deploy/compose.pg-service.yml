@@ -1,0 +1,62 @@
+# BP_PG_NETWORK=service：由本 Compose 启动 PostgreSQL 16 容器，数据目录与密钥都在服务器上。
+# 数据目录为空时，首次启动依次执行 deploy/pg-init 中的脚本：创建应用角色、导入结构、授权。
+# 密钥登记还需要一次性导入空快照（见 README「PG 首次初始化」）；未完成时启动前检查会拒绝启动应用。
+# 数据目录非空时不会重新初始化。PostgreSQL 端口不发布到宿主机，只在 pg_internal 网络内可达。
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bubblepost
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/bubblepost-pg/postgres-superuser-password
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        install -d -m 700 -o postgres -g postgres /var/lib/postgresql/tls &&
+        install -m 600 -o postgres -g postgres /run/bubblepost-pg/server.key /var/lib/postgresql/tls/server.key &&
+        install -m 644 -o postgres -g postgres /run/bubblepost-pg/server.crt /var/lib/postgresql/tls/server.crt &&
+        exec docker-entrypoint.sh postgres
+        -c ssl=on
+        -c ssl_cert_file=/var/lib/postgresql/tls/server.crt
+        -c ssl_key_file=/var/lib/postgresql/tls/server.key
+    volumes:
+      - type: bind
+        source: ${BP_PG_SERVICE_DATA_DIR:?Set BP_PG_SERVICE_DATA_DIR to an empty server directory for PostgreSQL data}
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BP_PG_SECRETS_DIR:?Set BP_PG_SECRETS_DIR to the PG credentials directory}
+        target: /run/bubblepost-pg
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./deploy/pg-init/00-app-role.sh:/docker-entrypoint-initdb.d/00-app-role.sh:ro
+      - ./deploy/01_init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./deploy/pg-init/02-grants.sh:/docker-entrypoint-initdb.d/02-grants.sh:ro
+      - ./deploy/grants.sql:/opt/bubblepost/grants.sql:ro
+    networks:
+      - pg_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d bubblepost"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging:
+      options: { max-size: 20m, max-file: "3" }
+
+  bubblepost:
+    networks:
+      - qq_internal
+      - egress
+      - pg_internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+networks:
+  pg_internal:
+    internal: true

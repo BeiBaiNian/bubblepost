@@ -22,9 +22,13 @@ data
 **/*.log
 **/*.bak
 **/*.bak.*
-**/keyring*.json
+**/*keyring*.json
 **/dsn
 **/secrets
+**/*.crt
+**/server.key
+**/postgres-superuser-password
+**/app-password
 backups
 dist
 **/*.tar.gz

@@ -1,7 +1,6 @@
-# Use with docker-compose.yml and a locally verified, immutable app image.
+# 与 docker-compose.yml 叠加使用：注入 PG 连接文件（只读挂载）。应用镜像由 Compose 从当前源码构建。
 services:
   bubblepost:
-    image: ${BP_PG_IMAGE:?Set BP_PG_IMAGE to the verified app or fallback image}
     environment:
       BP_STORAGE_BACKEND: postgres
       BP_PG_DSN: ""

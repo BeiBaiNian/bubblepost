@@ -1,0 +1,6 @@
+# BP_PG_NETWORK=host：PostgreSQL 装在服务器宿主机上。
+# dsn 的主机名必须写 host.docker.internal，且服务器证书的 SAN 必须包含该名称。
+services:
+  bubblepost:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

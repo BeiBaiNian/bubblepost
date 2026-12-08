@@ -186,6 +186,20 @@ python -m bubblepost_pet --reconcile-delivery reading 17 not_sent --reason "核�
 
 </details>
 
+### PG 首次初始化
+
+新建的 PostgreSQL 在应用连接前需要三步：导入结构并授权（`service` 模式首次启动自动完成，`host` 与 `external` 模式按下面的 `psql` 命令执行），再用迁移角色导入一份空快照，把 keyring 的密钥编号登记进数据库。这一步只需做一次，之后更新代码不需要重做。
+
+```sh
+# 1) 生成空快照（SQLite 结构，无业务数据）
+python -c "from bubblepost_pet.store import Store; Store('/安全目录/empty.db').db.close()"
+# 2) 用迁移角色（拥有 bubblepost_v1）导入并校验；需要 BP_PG_DSN_FILE、BP_PG_KEYRING_FILE、BP_PG_CA_FILE
+python -m bubblepost_pet.pg_migrate import /安全目录/empty.db
+python -m bubblepost_pet.pg_migrate verify /安全目录/empty.db
+```
+
+`host` 与 `external` 模式的结构与授权：`psql -v ON_ERROR_STOP=1 -d bubblepost -f deploy/01_init.sql`，再以迁移角色执行 `psql -v ON_ERROR_STOP=1 -v app_role=bubblepost_app -d bubblepost -f deploy/grants.sql`。隔离测试中，这三步对空库执行后，应用以 `verify-full` 连接并通过密钥校验；错误密钥、`sslmode=disable` 和缺少 CA 都会被拒绝。
+
 ### 从 SQLite 导入空 PG
 
 <details>
@@ -202,13 +216,13 @@ python -m bubblepost_pet.pg_migrate verify /backup/snapshot.db
 
 旧阅读存档可先用 `--audit-legacy-db 源库` 只读清点。需要隔离时，`--prepare-legacy-copy 源库 新副本` 生成独立副本。用测试实例指向副本，用 `--legacy-list 0`、`--legacy-show 序号` 查存档，`--legacy-classify 序号 --source-article 文章编号` 标注来源。已核实与文章无关时可用 `--no-article`，确认会话归属后用 `--legacy-release 序号 --legacy-account onebot:机器人QQ` 放行。以上均为 `python -m bubblepost_pet` 的参数。
 
-容器接管前，分别从已校验的候选、回退包构建镜像并记录不可变镜像 ID。需要文章模型的候选镜像加 `--build-arg WITH_ARTICLE_RAG=true`。两种镜像均从原 Compose 项目目录启动。设置 `BP_PG_IMAGE` 为已验镜像，`BP_PG_SECRETS_DIR` 为含 `dsn`、`keyring.json`、`ca.pem` 的目录，并确保 UID 10001 可读。DSN 也写入 `sslmode=verify-full sslrootcert=/run/bubblepost-pg/ca.pem`，以便兼容回退版本校验证书。启用索引时设置容器内的 `BP_DEPLOY_MODEL_DIR`。[PG 容器配置](deploy/compose.pg.yml)
+容器接管前，分别从已校验的候选、回退包构建镜像并记录不可变镜像 ID。需要文章模型的候选镜像加 `--build-arg WITH_ARTICLE_RAG=true`。两种镜像均从原 Compose 项目目录启动。在 `.env` 中设置 `BP_PG_SECRETS_DIR`（服务器上含 `dsn`、`keyring.json`、`ca.pem` 的目录，并确保 UID 10001 可读）和 `BP_PG_NETWORK`（`host`、`service` 或 `external` 三选一，详见 `.env.example`）。镜像由 Compose 从当前源码构建，不需要单独构建或固定镜像。`deploy/start.sh` 会检查密钥与连接配置，并在启动应用前用同一镜像完成一次 PG 连接与密钥校验；校验失败则不启动。启用索引时在 `.env` 设置容器内的 `BP_DEPLOY_MODEL_DIR`。[PG 容器配置](deploy/compose.pg.yml)
 
 ```sh
-docker compose -f docker-compose.yml -f deploy/compose.pg.yml up -d --no-build --no-deps bubblepost
+bash deploy/start.sh
 ```
 
-确认旧写入端停止后才让 PG 接收新业务。PG 已经受理消息时，回退应用须接管同一 PG、密钥和业务卷。停收并核对回执，切换 `BP_PG_IMAGE`、清空 `BP_DEPLOY_MODEL_DIR`，再执行上面的 `--no-build` 命令。SQLite 实例的常规 `deploy/start.sh` 会从源码重建应用镜像；`.env` 设为 PG 时它改用 `BP_PG_IMAGE` 并叠加 `compose.pg.yml`，不会 `--build`。
+确认旧写入端停止后才让 PG 接收新业务。PG 已经受理消息时，回退应用须接管同一 PG、密钥和业务卷。停收并核对回执，清空 `BP_DEPLOY_MODEL_DIR` 后再执行上面的命令。
 
 </details>
 

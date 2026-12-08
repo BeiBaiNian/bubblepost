@@ -18,10 +18,11 @@ REQUIRED_FILES = (
     ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements-auth.txt", "requirements-qq.txt", "requirements-pg.txt", "docker-compose.yml",
     "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "requirements-rag.txt",
+    "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",
-    "tools/*.py", "deploy/*.sh", "deploy/*.py", "deploy/Dockerfile",
+    "tools/*.py", "deploy/*.sh", "deploy/*.py", "deploy/Dockerfile", "deploy/pg-init/*.sh",
 )
 VERSION_FILE = ROOT / "bubblepost_pet" / "__init__.py"
 _VERSION_RE = re.compile(r'^__version__ = "(\d+)\.(\d+)\.(\d+)"$', re.M)

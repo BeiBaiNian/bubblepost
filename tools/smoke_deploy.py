@@ -22,6 +22,38 @@ def check(name: str, ok: bool, note: str = "") -> None:
     CHECKS.append((name, bool(ok), note))
 
 
+PRIVATE_DIRS = ("data/", "secrets/", "backups/", "pg-keys/")
+PRIVATE_NAMES = {".env", "dsn", "server.key", "postgres-superuser-password", "app-password"}
+PRIVATE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".pem", ".key", ".p12", ".pfx", ".crt", ".pgpass", ".env")
+
+
+def is_private_path(path: str) -> bool:
+    """真实私有文件名不得被版本库跟踪；公开模板必须带 .example 后缀。"""
+    name = path.rsplit("/", 1)[-1]
+    if name.endswith(".example") or name.endswith(".example.md"):
+        return False
+    if path.startswith(PRIVATE_DIRS) or "/secrets/" in path:
+        return True
+    if name in PRIVATE_NAMES or name.endswith(PRIVATE_SUFFIXES):
+        return True
+    if "keyring" in name and name.endswith(".json"):
+        return True
+    return name.endswith(".md") and path != "README.md" and not (
+        path.startswith("docs/") and name.endswith(".example.md"))
+
+
+def git_tracked() -> list[str] | None:
+    """返回 Git 跟踪的文件列表；不是 Git 检出时返回 None。"""
+    import subprocess
+
+    try:
+        result = subprocess.run(["git", "-C", os.fspath(ROOT), "ls-files"], capture_output=True,
+                                text=True, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in result.stdout.splitlines() if line]
+
+
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="bubblepost-deploy-"))
     (root / ".env.example").write_text(
@@ -77,6 +109,23 @@ def main() -> int:
     start_script = (ROOT / "deploy" / "start.sh").read_text(encoding="utf-8")
     check("统一启动先渲染配置并指定 Compose 文件", "render_config.py" in start_script
           and '-f "$ROOT/docker-compose.yml"' in start_script)
+    pg_host = (ROOT / "deploy" / "compose.pg-host.yml").read_text(encoding="utf-8")
+    pg_service = (ROOT / "deploy" / "compose.pg-service.yml").read_text(encoding="utf-8")
+    pg_overlay = (ROOT / "deploy" / "compose.pg.yml").read_text(encoding="utf-8")
+    check("PG 三种连接方式各有覆盖配置", "host.docker.internal:host-gateway" in pg_host
+          and "pg_internal" in pg_service and "service_healthy" in pg_service
+          and all(f"compose.pg-{mode}.yml" in start_script for mode in ("host", "service"))
+          and "BP_PG_NETWORK" in start_script and "external" in start_script)
+    check("PG 服务模式不发布端口且只读挂载密钥", "ports:" not in pg_service
+          and "read_only: true" in pg_service and "create_host_path: false" in pg_service)
+    check("PG 覆盖层不要求固定镜像，由源码构建", "image: ${BP_PG_IMAGE" not in pg_overlay
+          and "BP_PG_IMAGE" not in start_script)
+    tracked = git_tracked()
+    if tracked is None:
+        check("版本库未跟踪私有文件名", True, "非 Git 检出，跳过")
+    else:
+        leaked = [path for path in tracked if is_private_path(path)]
+        check("版本库未跟踪私有文件名（真实文件不得进入版本库）", not leaked, ", ".join(leaked[:5]))
 
     ok_all = True
     for name, ok, note in CHECKS:
