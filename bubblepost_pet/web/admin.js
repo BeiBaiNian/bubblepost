@@ -221,3 +221,116 @@ if (authView) {
   }
   window.setInterval(refreshAuth, 1600);
 }
+
+// 家庭与社交配置页：动态增删成员/群聊/屏蔽行，实时换算主动发送目标池占比。
+const socialForm = document.querySelector("[data-social-form]");
+if (socialForm) {
+  let rowCounter = Date.now();
+  const preview = document.getElementById("social-pool-preview");
+
+  function updateSocialPool() {
+    const entries = [];
+    for (const row of socialForm.querySelectorAll('[data-social-row="member"]')) {
+      const dm = row.querySelector("[data-pool-dm]");
+      const pro = row.querySelector("[data-pool-pro]");
+      const weight = Number(row.querySelector("[data-pool-weight]")?.value || 0);
+      const label = (row.querySelector("[data-pool-label]")?.value || row.querySelector("[data-pool-qq]")?.value || "未命名家人").trim();
+      const badge = row.querySelector("[data-pool-badge]");
+      const enabled = Boolean(dm?.checked && pro?.checked && weight > 0);
+      entries.push({ scene: "private", label, weight: enabled ? weight : 0, badge, enabled });
+    }
+    for (const row of socialForm.querySelectorAll('[data-social-row="group"]')) {
+      const mode = row.querySelector("[data-pool-mode]")?.value || "at_only";
+      const pro = row.querySelector("[data-pool-pro]");
+      const weight = Number(row.querySelector("[data-pool-weight]")?.value || 0);
+      const rawName = (row.querySelector("[data-pool-label]")?.value || "").trim();
+      const gid = (row.querySelector("[data-pool-qq]")?.value || "").trim();
+      const label = rawName || (gid ? `群${gid}` : "未命名群聊");
+      const badge = row.querySelector("[data-pool-badge]");
+      const enabled = Boolean(mode !== "silent" && pro?.checked && weight > 0);
+      entries.push({ scene: "group", label, weight: enabled ? weight : 0, badge, enabled });
+    }
+    const total = entries.reduce((acc, item) => acc + (item.enabled ? item.weight : 0), 0);
+    for (const item of entries) {
+      if (!item.badge) continue;
+      if (!item.enabled || total <= 0) {
+        item.badge.textContent = "未加入主动池";
+      } else {
+        item.badge.textContent = `主动占比 ${(item.weight * 100 / total).toFixed(1)}%`;
+      }
+    }
+    if (preview) {
+      preview.textContent = "";
+      const active = entries.filter(item => item.enabled && total > 0);
+      if (!active.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = "当前没有启用任何主动搭话目标，请在下方勾选「加入主动私聊」或「允许群内主动说话」。";
+        preview.appendChild(empty);
+        return;
+      }
+      for (const item of active) {
+        const box = document.createElement("div");
+        box.className = "social-pool-item";
+        const chip = document.createElement("span");
+        chip.className = item.scene === "private" ? "chip chip-cyan" : "chip chip-violet";
+        chip.textContent = item.scene === "private" ? "私聊" : "群聊";
+        const name = document.createElement("b");
+        name.textContent = item.label;
+        const w = document.createElement("span");
+        w.className = "muted";
+        w.textContent = `权重 ${item.weight}`;
+        const pct = document.createElement("span");
+        pct.className = "social-pool-pct";
+        pct.textContent = `${(item.weight * 100 / total).toFixed(1)}%`;
+        box.append(chip, name, w, pct);
+        preview.appendChild(box);
+      }
+    }
+  }
+
+  function addSocialRow(kind, prefillId = "") {
+    const tpl = document.getElementById(`tpl-social-${kind}`);
+    const list = document.getElementById(
+      kind === "member" ? "social-members-list" : (kind === "group" ? "social-groups-list" : "social-blocked-list")
+    );
+    if (!tpl || !list) return;
+    const key = `n${++rowCounter}`;
+    const html = tpl.innerHTML.replaceAll("__IDX__", key);
+    const wrap = document.createElement("div");
+    wrap.innerHTML = html.trim();
+    const node = wrap.firstElementChild;
+    if (!node) return;
+    if (prefillId && kind === "group") {
+      const idInput = node.querySelector('input[name="group_id"]');
+      if (idInput) idInput.value = prefillId;
+    }
+    list.appendChild(node);
+    updateSocialPool();
+  }
+
+  socialForm.addEventListener("click", event => {
+    const addBtn = event.target.closest("[data-social-add]");
+    if (addBtn) {
+      addSocialRow(addBtn.dataset.socialAdd);
+      return;
+    }
+    const discBtn = event.target.closest("[data-discover-group]");
+    if (discBtn) {
+      addSocialRow("group", discBtn.dataset.discoverGroup);
+      discBtn.remove();
+      return;
+    }
+    const rmBtn = event.target.closest("[data-social-remove]");
+    if (rmBtn) {
+      const row = rmBtn.closest("[data-social-row]");
+      if (row) {
+        row.remove();
+        updateSocialPool();
+      }
+    }
+  });
+  socialForm.addEventListener("input", updateSocialPool);
+  socialForm.addEventListener("change", updateSocialPool);
+  updateSocialPool();
+}

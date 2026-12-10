@@ -254,6 +254,12 @@ class Config:
     group_reply_chance: float = 0.7              # 免@群里的回复概率
     group_cooldown: int = 6                      # 同群回复冷却（秒）
     owner_ids: tuple[str, ...] = ()
+    # 拟人化：连发合并 / 自主静默 / 引用回复。dataclass 默认全关（回归脚本直通），.env 加载时默认开启。
+    reply_debounce_short: float = 0.0   # 完整句子的等后文窗口（秒），0 = 不等
+    reply_debounce_long: float = 0.0    # 半截话的等后文窗口（秒）
+    reply_wait_seconds: float = 0.0     # 模型判定对方还没说完（[WAIT]）时额外等待（秒）
+    reply_control: bool = False         # 允许模型输出 [SILENT] / [WAIT]
+    reply_quote: bool = False           # 按插队/多人/延迟自动挂 QQ 引用卡片
 
     debug: bool = False
     fields: dict = field(default_factory=dict)
@@ -388,6 +394,11 @@ class Config:
             ),
             group_reply_chance=min(1.0, max(0.0, _float("GROUP_REPLY_CHANCE", 0.7))),
             group_cooldown=max(0, _int("GROUP_COOLDOWN", 6)),
+        reply_debounce_short=min(10.0, max(0.0, _float("REPLY_DEBOUNCE_SHORT", 2.0))),
+        reply_debounce_long=min(20.0, max(0.0, _float("REPLY_DEBOUNCE_LONG", 6.0))),
+        reply_wait_seconds=min(60.0, max(0.0, _float("REPLY_WAIT_SECONDS", 18.0))),
+        reply_control=_bool("REPLY_CONTROL", True),
+        reply_quote=_bool("REPLY_QUOTE", True),
             owner_ids=tuple(
                 x.strip() for x in os.environ.get("OWNER_IDS", "").split(",") if x.strip()
             ),

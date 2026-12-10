@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import html
+import inspect
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from typing import Any, Awaitable, Callable
 from . import __version__
 from .brain import (
     Brain, BrainUnavailable, _format_ts, build_reply_messages, clean_reply, decide_messages,
-    offline_reply, parse_json,
+    is_direct_question, offline_reply, parse_control, parse_json,
 )
 from .config import Config
 from .conversation import chat_key, chat_route, shared_scope
@@ -33,7 +34,15 @@ from .report import stats_line
 from contextvars import ContextVar
 
 from .inbox import MessageInbox
+from .social import SocialConfig, Target
 from .store import STAGE_NAMES, STAGE_XP, Store
+
+
+class ReplySuperseded(Exception):
+    """模型思考期间同一个人又发来新消息：旧草稿作废，调用方应合并新消息后重算。"""
+
+
+PENDING_KEY = "proactive_pending"
 
 SendFn = Callable[[str], Awaitable[None]]
 
@@ -208,6 +217,7 @@ class Pet:
         self.route_verifier: Callable[[str], Awaitable[bool]] | None = None
         self.image_conv_sender: Callable[[bytes, str, str], Awaitable[bool]] | None = None
         self._sticker = ContextVar[str | None]("selected_sticker", default=None)
+        self._absorbed = ContextVar[tuple]("absorbed_receipts", default=())
         self.inbox = MessageInbox(store)
         self._lock = asyncio.Lock()
         self.started_at = time.time()
@@ -224,6 +234,11 @@ class Pet:
         # 适配器注入：告诉宠物「下一句会发到哪个会话」，主动消息才能记对账
         self.conv_provider: Callable[[], str] | None = None
         self.owner_provider: Callable[[], str] | None = None
+        # 家庭与社交配置：家人角色 / 群策略 / 主动目标池 / 屏蔽名单（面板保存即热生效）
+        self.social = SocialConfig(cfg, store)
+        self.content.owner_ids_provider = self.social.owner_qqs
+        # 适配器注入：返回某会话里「最近一条带链接的原消息 ID」，阅读完成汇报时引用它
+        self.origin_provider: Callable[[str], str] | None = None
         self.content.db.report_destination = lambda: (self.content.delivery_route(), self.owner_conv())
         self.brain.usage_hook = self._on_usage
 
@@ -269,10 +284,26 @@ class Pet:
         except Exception:
             return False
 
-    async def _send_text(self, text: str, conv: str = "") -> bool:
-        """有明确会话时走定向发送，禁止后台通知回退到随机群。"""
+    async def _send_text(self, text: str, conv: str = "", *, allow_at: bool = True, reply_to: str = "") -> bool:
+        """有明确会话时走定向发送，禁止后台通知回退到随机群。
+
+        allow_at=False：纯自言自语，不转 @ 段；reply_to：要引用的原消息 ID。
+        只把发送器认得的选项传过去，老的两参数发送器照常工作。
+        """
         if conv and self.conv_sender is not None:
-            return bool(await self.conv_sender(text, conv))
+            wanted: dict[str, Any] = {}
+            if not allow_at:
+                wanted["allow_at"] = False
+            if reply_to:
+                wanted["reply_to"] = reply_to
+            if wanted:
+                try:
+                    params = inspect.signature(self.conv_sender).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                open_ended = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                wanted = {k: v for k, v in wanted.items() if open_ended or k in params}
+            return bool(await self.conv_sender(text, conv, **wanted))
         if conv:
             return False
         await self.send(text)
@@ -287,10 +318,11 @@ class Pet:
             if conv.startswith("private:"):
                 return conv
         route = self.content.delivery_route()
-        if self.cfg.owner_ids and route.startswith("onebot:"):
-            return chat_key(route, "private", self.cfg.owner_ids[0]) if route[7:].isdigit() else ""
-        if self.cfg.owner_ids and not route:
-            return f"private:{self.cfg.owner_ids[0]}"
+        owners = self.social.owner_qqs()
+        if owners and route.startswith("onebot:"):
+            return chat_key(route, "private", owners[0]) if route[7:].isdigit() else ""
+        if owners and not route:
+            return f"private:{owners[0]}"
         if self.cfg.adapter == "console":
             return "private:console"
         return ""
@@ -308,7 +340,13 @@ class Pet:
         """用户主动提交链接的完成通知：定向、不发表情包、不消耗主动额度。"""
         if not conv or conv in ("self", "journal"):
             return False
-        ok = await self._send_text(text, conv)
+        origin = ""
+        if callable(self.origin_provider):
+            try:
+                origin = str(self.origin_provider(conv) or "")
+            except Exception:
+                origin = ""
+        ok = await self._send_text(text, conv, reply_to=origin)
         if not ok:
             return False
         self.store.add_history("assistant", text, conv=conv)
@@ -585,8 +623,20 @@ class Pet:
     async def reply(
         self, user_text: str, scene: str = "private", speaker: str = "", conv: str = "",
         image_urls: list[str] | None = None, message_ts: float | None = None,
-        request_id: str = "", receipt: int = 0,
+        request_id: str = "", receipt: int = 0, *,
+        absorbed: tuple[int, ...] = (), recheck: Callable[[], bool] | None = None,
+        outcome: dict[str, Any] | None = None, allow_silent: bool = False,
+        allow_wait: bool = False, nudge: str = "", at_me: bool = False, speaker_qq: str = "",
     ) -> str:
+        """生成并提交一次回复。
+
+        absorbed：被合并进这次回复的前序回执（与回复同一事务里结案）；
+        recheck：模型返回后、提交前调用，返回 True 表示又来了新消息（抛 ReplySuperseded）；
+        outcome：调用方传入的字典，写入 control = silent | wait；
+        allow_silent / allow_wait：允许模型输出 [SILENT] / [WAIT]（被 @ 或明确提问时强制关闭）。
+        """
+        self._absorbed.set(tuple(absorbed or ()))
+        outcome = outcome if outcome is not None else {}
         conv = (conv or "").strip() or self._default_conv(scene)
         scene = scene or scene_of_conv(conv)
         message_ts = time.time() if message_ts is None else float(message_ts)
@@ -669,8 +719,12 @@ class Pet:
             else:
                 timed = self.store.recall_timed(user_text, self.cfg.memory_recall, conv=conv)
             memories = [f"[{_format_ts(ts)}] {text}" for ts, text in timed]
+            guard = at_me or is_direct_question(user_text)
+            control_args = dict(social=self.social, speaker_qq=speaker_qq, nudge=nudge)
             messages = build_reply_messages(self.cfg, st, memories, history, shown_text, scene,
-                                            stickers, who, message_ts=message_ts)
+                                            stickers, who, message_ts=message_ts,
+                                            allow_silent=allow_silent and not guard,
+                                            allow_wait=allow_wait and not guard, **control_args)
             if vision:
                 messages[-1]["content"] = [
                     {"type": "text", "text": messages[-1]["content"]},
@@ -682,9 +736,28 @@ class Pet:
                 return "资料刚刚更新，请重新提问。"
             try:
                 raw = await asyncio.to_thread(self.brain.chat, messages, purpose="reply", conv=conv, scene=scene)
+                if recheck is not None and recheck():
+                    raise ReplySuperseded()
+                control = parse_control(raw)
+                if control and (guard or not (allow_silent if control == "silent" else allow_wait)):
+                    # 被 @ / 明确提问时不允许装死：要求模型正常回复一次
+                    retry = build_reply_messages(self.cfg, st, memories, history, shown_text, scene,
+                                                 stickers, who, message_ts=message_ts, must_reply=True,
+                                                 **control_args)
+                    raw = await asyncio.to_thread(self.brain.chat, retry, purpose="reply", conv=conv, scene=scene)
+                    control = ""
+                if control == "silent":
+                    self._commit_silent(receipt, conv, scene, user_text, image_urls, message_ts, who)
+                    outcome["control"] = "silent"
+                    return ""
+                if control == "wait":
+                    outcome["control"] = "wait"
+                    return ""
                 text = self._take_sticker_tag(clean_reply(raw))
                 if not text and not self._sticker.get():
                     raise BrainUnavailable("模型没有返回可用的回答正文")
+            except ReplySuperseded:
+                raise
             except Exception as exc:
                 return self._offline_reply(user_text, conv, scene, receipt, exc, evidence)
             text = self._decorate(text or "……")
@@ -721,6 +794,18 @@ class Pet:
             )
             return text
 
+    def _commit_silent(self, receipt: int, conv: str, scene: str, user_text: str,
+                       image_urls: list[str] | None, message_ts: float, who: str) -> None:
+        """模型选择「不回」：对方的话照样进上下文，回执结案为 ignored，不发消息、不写回复和记忆。"""
+        with self.store.atomic():
+            self.store.add_history("user", user_text + (" [图]" if image_urls else ""), conv=conv, ts=message_ts)
+            if receipt:
+                self.store.record_event("msg_in", conv=conv, scene=scene, chars=len(user_text),
+                                        detail=who[:180])
+                self.inbox.ignore(receipt, self._absorbed.get())
+            self.store.set_state({"last_user_msg": time.time(), "pending_reply": 0.0, "ignored_streak": 0.0})
+            self._clear_pending(conv)
+
     def _offline_reply(self, user_text: str, conv: str, scene: str, receipt: int,
                        error: Exception, evidence: ArticleEvidence | None = None) -> str:
         reason = str(error) if isinstance(error, BrainUnavailable) else type(error).__name__
@@ -744,9 +829,10 @@ class Pet:
 
     def _finish_reply(self, receipt: int, text: str, conv: str, user_text: str, *, stickers: bool = True) -> None:
         sticker = self._pick_sticker() if stickers else None
+        self._clear_pending(conv)
         if receipt:
             self.store.record_event("msg_in", conv=conv, scene=scene_of_conv(conv), chars=len(user_text))
-            self.inbox.prepare(receipt, text, sticker or "")
+            self.inbox.prepare(receipt, text, sticker or "", self._absorbed.get())
         else:
             self._sticker.set(sticker)
             self.store.record_event("msg_out", conv=conv, scene=scene_of_conv(conv), chars=len(text))
@@ -1030,7 +1116,7 @@ class Pet:
         return line, f"自己研究：{topic}", True
 
     async def _act_muse(self, conv: str) -> tuple[str, str, bool]:
-        pool = self.store.recall(f"{self.cfg.owner_name} 以前", 4, conv=conv)
+        pool = self.store.recall(f"{self._peer_name(conv)} 以前", 4, conv=conv)
         hint = "；".join(pool) if pool else "什么都想不起来"
         line = await self._narrate(
             self._self_system("你在翻旧记忆，语气要有点怀旧。"),
@@ -1114,13 +1200,19 @@ class Pet:
             return False
         return True
 
-    async def _say(self, text: str, kind: str = "talk", conv: str = "") -> bool:
+    async def _say(self, text: str, kind: str = "talk", conv: str = "", mention: str = "") -> bool:
         text = (text or "").strip()
         if not text:
             return False
         conv = (conv or "").strip() or self._peek_conv("self")
         scene = scene_of_conv(conv)
-        if not await self._send_text(text, conv):
+        if kind == "talk" and scene == "group":
+            # 群里主动找人：模型填了 mention 却没在正文里写 @，由系统补上，适配器再把它变成真 @
+            mention = (mention or "").strip().lstrip("@")
+            if mention and mention in set(self.social.family_map().values()) and f"@{mention}" not in text:
+                text = f"@{mention} {text}"
+        # 自言自语（play）绝不 @ 任何人；只有 talk（要对方回应）才会在群里转真 @
+        if not await self._send_text(text, conv, allow_at=(kind == "talk")):
             return False
         await self.maybe_sticker(conv=conv)
         st = self.store.state()
@@ -1134,11 +1226,74 @@ class Pet:
                 "pending_reply": 1.0 if kind == "talk" else 0.0,
             }
         )
+        if kind == "talk":
+            self._mark_pending(conv)
         self.store.add_history("assistant", text, conv=conv)
         self.store.add_memory("say", f"我主动说：{text}", 0.8, conv=conv)
         self.store.record_event("msg_out", conv=conv, scene=scene, chars=len(text))
 
         return True
+
+    # ---- 主动搜话目标：按面板权重抽一个具体的家人私聊 / 群 ----
+    def _pending_window(self) -> float:
+        return float(max(5, self.cfg.ignore_cooldown_minutes)) * 60
+
+    def _pending_map(self) -> dict[str, float]:
+        raw = self.store.state_value(PENDING_KEY)
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {k: float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float))}
+
+    def _mark_pending(self, conv: str) -> None:
+        now = time.time()
+        data = {k: v for k, v in self._pending_map().items() if now - v < self._pending_window()}
+        data[conv] = now
+        self.store.set_state({PENDING_KEY: json.dumps(data, ensure_ascii=False)})
+
+    def _clear_pending(self, conv: str) -> None:
+        """对方（或群里任何人）回应了主动搜话，该会话不再等回应。"""
+        if not conv:
+            return
+        data = self._pending_map()
+        if conv in data:
+            del data[conv]
+            self.store.set_state({PENDING_KEY: json.dumps(data, ensure_ascii=False)})
+
+    def pending_penalties(self) -> dict[str, float]:
+        """主动说过话、还没等到回应（未过冷静期）的会话：权重降到 15%，避免连环轰炸。"""
+        now = time.time()
+        return {c: 0.15 for c, ts in self._pending_map().items() if now - ts < self._pending_window()}
+
+    def _pick_proactive_target(self) -> Target | None:
+        route = self.content.delivery_route()
+        if not (route.startswith("onebot:") and route[7:].isdigit()):
+            return None
+        try:
+            return self.social.pick_target(route, penalized=self.pending_penalties())
+        except Exception:
+            return None
+
+    def _peer_name(self, conv: str) -> str:
+        label = self.social.conv_label(conv) or ""
+        if label.startswith("私聊·"):
+            return label.split("·", 1)[1]
+        return self.cfg.owner_name
+
+    def _target_context(self, target: Target) -> str:
+        if target.scene == "private":
+            who = target.role or target.label
+            text = (f"【场合】这次你要主动找「{who}」私聊，只有你和 TA。说话用「{who}」这个称呼，只聊和 TA 有关的事，"
+                    "别把其他家人的私事和群里的事搜过来。")
+            if target.note:
+                text += f"\n关于「{who}」的设定与相处方式：{target.note}"
+            return text
+        roles = "、".join(self.social.family_map().values())
+        return (f"【场合】这次你要在 QQ 群「{target.label}」里说话，群里有家人（{roles or '家人们'}）也可能有其他人。"
+                "说话收敛一点，只提这个群里发生过的事。")
 
     async def think_and_act(self) -> dict[str, Any]:
         self.stick()
@@ -1152,12 +1307,20 @@ class Pet:
             self._apply(mood=-0.2)
             return {"action": "idle", "text": "", "thought": "额度保护：暂停自主思考"}
 
-        conv = self._peek_conv("self")
-        scene = scene_of_conv(conv)
-        hint = "；".join(
-            self.store.recall(f"{self.cfg.owner_name} 今天", 4, conv=conv)
-        )
-        messages = decide_messages(self.cfg, st, hint)
+        target = self._pick_proactive_target()
+        if target is not None:
+            conv, scene = target.conv, target.scene
+            context = self._target_context(target)
+            hint_key = f"{target.role or target.label} 今天" if scene == "private" else "群里 今天"
+            speaker_qq = target.peer if scene == "private" else ""
+        else:
+            conv = self._peek_conv("self")
+            scene = scene_of_conv(conv)
+            context, speaker_qq = "", ""
+            hint_key = f"{self.cfg.owner_name} 今天"
+        hint = "；".join(self.store.recall(hint_key, 4, conv=conv))
+        messages = decide_messages(self.cfg, st, hint, scene=scene, social=self.social,
+                                   context=context, speaker_qq=speaker_qq)
         try:
             raw = await asyncio.to_thread(
                 self.brain.chat, messages,
@@ -1179,9 +1342,14 @@ class Pet:
             action = "play"
         if action == "talk" and float(st.get("ignored_streak", 0)) >= 3 and random.random() < 0.7:
             action = "idle"
+        mention = str(decision.get("mention") or "").strip()
+        if action == "talk" and target is not None and conv in self.pending_penalties():
+            # 刚主动找过这个会话、对方还没回：不在群里/私聊里重复催，改成自己玩
+            await self.play(announce=False, conv=conv)
+            return {"action": "play", "text": "", "thought": "上一句还没等到回应，先自己玩"}
 
         if action == "talk":
-            await self._say(text, kind="talk", conv=conv)
+            await self._say(text, kind="talk", conv=conv, mention=mention)
         elif action == "play":
             await self.play(announce=True, conv=conv)
         elif action == "diary":

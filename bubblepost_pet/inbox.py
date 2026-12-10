@@ -84,12 +84,48 @@ class MessageInbox:
                 "next_try_at=?,updated_at=? WHERE id=? AND status='processing'", (time.time()+5, time.time(), receipt),
             )
 
-    def ignore(self, receipt: int) -> None:
+    def ignore(self, receipt: int, absorbed=()) -> None:
         with self.store.atomic():
             self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',updated_at=? "
                             "WHERE id=? AND status='processing'", (time.time(), receipt))
+            self._absorb(absorbed)
 
-    def prepare(self, receipt: int, text: str, sticker: str = "") -> None:
+    def _absorb(self, receipts) -> None:
+        """连发合并：被并入同一次回复的前序回执在同一个事务里结案（只动还在排队的）。"""
+        for receipt in receipts or ():
+            self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',updated_at=? "
+                            "WHERE id=? AND status='queued'", (time.time(), int(receipt)))
+
+    def queued_after(self, account: str, conv: str, after: int) -> list[dict]:
+        """同一会话里比 after 更新、还在排队的消息（按到达顺序）。"""
+        with self.store._lock:
+            rows = self.db.execute(
+                "SELECT id,upstream,payload FROM message_receipt WHERE account=? AND conv=? AND id>? "
+                "AND status='queued' ORDER BY id", (account, conv, int(after)),
+            ).fetchall()
+        out = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                payload = {}
+            out.append({"id": int(row["id"]), "upstream": row["upstream"],
+                        "event": dict(payload, _receipt=row["id"], self_id=account)})
+        return out
+
+    def delivery_meta(self, receipt: int) -> dict:
+        """发送前取回引用/@ 决策需要的原消息信息（发送成功后 payload 会被清空）。"""
+        with self.store._lock:
+            row = self.db.execute("SELECT upstream,payload FROM message_receipt WHERE id=?", (receipt,)).fetchone()
+        if row is None:
+            return {}
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        return {"upstream": str(row["upstream"] or ""), "event": payload if isinstance(payload, dict) else {}}
+
+    def prepare(self, receipt: int, text: str, sticker: str = "", absorbed=()) -> None:
         with self.store.atomic():
             changed = self.db.execute(
                 "UPDATE message_receipt SET status='prepared',reply=?,sticker=?,updated_at=? "
@@ -97,6 +133,7 @@ class MessageInbox:
             ).rowcount
             if changed != 1:
                 raise RuntimeError("请求已结束，放弃本次业务变更")
+            self._absorb(absorbed)
             self.store.link_reading("message_receipt", receipt)
             sources = dependencies.source_ids(self.db, "message_receipt", [receipt])
             if sources:

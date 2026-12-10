@@ -574,7 +574,8 @@ class Store:
         with self._lock:
             rows = self.db.execute("SELECT key,value FROM state WHERE key NOT IN "
                                    "('content_url_tag_key','content_database_identity','content_legacy_review_through',"
-                                   "'account_conversations_v1','article_semantic_sessions')").fetchall()
+                                   "'account_conversations_v1','article_semantic_sessions',"
+                                   "'social_config','proactive_pending')").fetchall()
         out: dict[str, Any] = {}
         for r in rows:
             v = r["value"]

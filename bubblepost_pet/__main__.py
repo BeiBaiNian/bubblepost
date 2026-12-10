@@ -779,7 +779,7 @@ async def main_async(args: argparse.Namespace) -> int:
     persona_name = os.path.basename(persona_path) if os.path.exists(persona_path) else "内置人设"
     print(
         f"[bubblepost-pet] {cfg.pet_name} 启动｜版本={__version__}｜人格={persona_name}｜"
-        f"家人={'/'.join(cfg.family.values()) or '未配置'}｜"
+        f"家人={'/'.join(pet.social.family_map().values()) or '未配置'}｜"
         f"表情包={len(pet.sticker_catalog())} 张｜模型={cfg.model}",
         flush=True,
     )

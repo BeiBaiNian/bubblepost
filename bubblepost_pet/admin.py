@@ -42,6 +42,8 @@ from .memory_compression import CompressionError, MemoryCompression
 from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
 from .memory_filter import KIND_NAMES, memory_kind_label, memory_where, read_memory_filters
+from .social import SocialConfig, SocialError
+from .social_panel import parse_social_form, render_social_page
 from .store import Store
 from .qq_security import origin as qq_origin, request_origin, secure_request, password_request_allowed
 
@@ -201,12 +203,16 @@ def _parse_status(desc: str) -> list[tuple[str, str]]:
     return items
 
 
-def _conv_label(conv: str, family: dict[str, str]) -> str:
+def _conv_label(conv: str, family: dict[str, str], social: SocialConfig | None = None) -> str:
+    if social is not None:
+        label = social.conv_label(conv)
+        if label is not None:
+            return label
     if conv.startswith("private:"):
-        qq = conv.split(":", 1)[1]
+        qq = conv.rsplit(":", 1)[-1]
         return f"私聊·{family.get(qq, qq)}"
     if conv.startswith("group:"):
-        return f"群 {conv.split(':', 1)[1]}"
+        return f"群 {conv.rsplit(':', 1)[-1]}"
     return {"self": "自己的生活", "journal": "日记", "legacy": "老数据"}.get(conv, conv)
 
 
@@ -264,14 +270,18 @@ class AdminServer:
         self.qq_channel = qq_channel
         self.qq_csrf = secrets.token_urlsafe(32)
         self.panel_csrf = secrets.token_urlsafe(32)
+        self.social: SocialConfig = getattr(pet, "social", None) or SocialConfig(cfg, store)
         self.compression_panel = None
         if store is not None:
             self.compression = MemoryCompression(store, getattr(pet, "brain", None),
                                                  getattr(pet, "quota_guard_tripped", None))
             self.compression_panel = CompressionPanel(
                 self.compression, store, cfg.admin_token, self.panel_csrf,
-                lambda conv: _conv_label(conv, cfg.family),
+                self.conv_label,
             )
+
+    def conv_label(self, conv: str) -> str:
+        return _conv_label(conv, getattr(self.cfg, "family", {}) or {}, self.social)
 
     def start(self) -> ThreadingHTTPServer | None:
         if not self.cfg.admin_enabled:
@@ -379,18 +389,20 @@ class AdminServer:
                     "设置": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15 1.7 1.7 0 0 0 3.08 14H3v-4h.08A1.7 1.7 0 0 0 4.6 8.96a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3.08V3h4v.08A1.7 1.7 0 0 0 15.04 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.15.6.66 1 1.28 1H21v4h-.08A1.7 1.7 0 0 0 19.4 15z'/></svg>",
                 }
                 icons["内容"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 19.5A2.5 2.5 0 0 1 6.5 17H20'/><path d='M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z'/></svg>"
+                icons["家庭与社交"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' r='4'/><path d='M22 21v-2a4 4 0 0 0-3-3.87'/><path d='M16 3.13a4 4 0 0 1 0 7.75'/></svg>"
                 icons["QQ 通道"] = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linejoin='round'><path d='M20 12a8 8 0 0 1-8 8H4l1.5-4A8 8 0 1 1 20 12z'/><path d='M8 10h8M8 14h5'/></svg>"
                 items = [
                     ("概览", "/", ""), ("额度", "/quota", "nav-secondary"),
-                    ("记忆", "/memory", ""), ("指令", "/commands", "nav-secondary"),
-                    ("表情包", "/stickers", ""), ("人格", "/persona", "nav-secondary"),
-                    ("调参", "/tuning", "nav-secondary"), ("内容", "/content", "nav-secondary"),
-                    ("QQ 通道", "/qq", "nav-secondary"), ("设置", "/settings", "nav-settings"),
+                    ("记忆", "/memory", ""), ("家庭与社交", "/social", "nav-secondary"),
+                    ("指令", "/commands", "nav-secondary"), ("表情包", "/stickers", ""),
+                    ("人格", "/persona", "nav-secondary"), ("调参", "/tuning", "nav-secondary"),
+                    ("内容", "/content", "nav-secondary"), ("QQ 通道", "/qq", "nav-secondary"),
+                    ("设置", "/settings", "nav-settings"),
                 ]
 
                 def nav_class(label, extra):
                     classes = [extra] if extra else []
-                    if label == active or (label == "设置" and active in {"额度", "指令", "人格", "调参", "内容"}):
+                    if label == active or (label == "设置" and active in {"额度", "家庭与社交", "指令", "人格", "调参", "内容"}):
                         classes.append("active")
                     attrs = f" class='{' '.join(classes)}'" if classes else ""
                     if label == active:
@@ -446,6 +458,8 @@ class AdminServer:
                     self._compression("view", params, {})
                 elif u.path == "/settings":
                     self._settings()
+                elif u.path == "/social":
+                    self._social_get(params)
                 elif u.path == "/qq":
                     self._qq()
                 elif u.path == "/qq/status":
@@ -536,14 +550,22 @@ class AdminServer:
                         return
                 try:
                     length = int(self.headers.get("Content-Length", 0) or 0)
-                    if length < 0 or (u.path in ("/content/item/delete-preview", "/content/item/delete") and length > 16384):
+                    if (length < 0
+                            or (u.path in ("/content/item/delete-preview", "/content/item/delete") and length > 16384)
+                            or (u.path in ("/social", "/social/reset") and length > 128 * 1024)):
                         raise ValueError
                 except ValueError:
                     self._send("提交的表单大小无效", 400)
                     return
-                form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+                keep_blank = u.path in ("/social", "/social/reset")
+                form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
+                                             keep_blank_values=keep_blank)
                 if u.path == "/persona":
                     self._persona_post(form)
+                elif u.path == "/social":
+                    self._social_post(form)
+                elif u.path == "/social/reset":
+                    self._social_reset(form)
                 elif u.path == "/tuning":
                     self._tuning_post(form, params)
                 elif u.path == "/restart":
@@ -649,7 +671,7 @@ class AdminServer:
                     scopes = outer.store.memory_scopes()
                 for r in scopes:
                     total_mem += r["n"]
-                    label = _conv_label(r["conv"], fam)
+                    label = outer.conv_label(r["conv"])
                     link = f"/memory?conv={urllib.parse.quote(r['conv'])}&{q}"
                     rows.append(
                         f"<tr><td><a href='{link}'>{_esc(label)}</a></td>"
@@ -785,6 +807,7 @@ class AdminServer:
             def _settings(self):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 items = [
+                    ("家庭与社交", "/social", "管理家庭成员角色、群聊回复策略、主动搭话比例与屏蔽名单"),
                     ("QQ 通道", "/qq", "扫码登录、快速登录、查看在线状态与掉线恢复"),
                     ("额度", "/quota", "查看 5 小时、本周和本月额度，刷新官方数据"),
                     ("指令", "/commands", "管理自定义指令，隐藏或恢复内置指令"),
@@ -1032,7 +1055,7 @@ class AdminServer:
                     when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["ts"]))
                     role = _esc(record.get("role", ""))
                     default_conv = "journal" if table == "diary" else "legacy"
-                    conv = _esc(_conv_label(record.get("conv", default_conv), outer.cfg.family))
+                    conv = _esc(outer.conv_label(record.get("conv", default_conv)))
                     review = " · 待核对归属" if record.get("pg_visibility") == "review" else ""
                     body.append(f"<details><summary>#{record['id']} · {when} · {conv} {role}{review}</summary>"
                                 f"<pre class='memory-detail-text'>{_esc(record['text'])}</pre>"
@@ -1070,7 +1093,7 @@ class AdminServer:
                         f"<tr>"
                         f"<td class='mem-select'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}' aria-label='选择记忆 {r['id']}'></td>"
                         f"<td class='mem-time muted'>{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))}</td>"
-                        f"<td class='mem-conv'>{_esc(_conv_label(r['conv'], fam))}</td>"
+                        f"<td class='mem-conv'>{_esc(outer.conv_label(r['conv']))}</td>"
                         f"<td class='mem-kind'><span class='chip chip-cyan'>{_esc(memory_kind_label(r['kind']))}</span></td>"
                         f"<td class='mem-text'>{_esc(r['text'][:100])}{'...' if len(r['text']) > 100 else ''}</td>"
                         f"<td class='col-action'><a href='{detail_link}' class='btn btn-outline btn-sm memory-detail-link'>查看详情</a></td></tr>"
@@ -1079,7 +1102,7 @@ class AdminServer:
                 conversations = list(dict.fromkeys(r["conv"] for r in scopes))
                 if conv and conv not in conversations:
                     conversations.append(conv)
-                conv_options = [("", "全部会话")] + [(c, _conv_label(c, fam)) for c in conversations]
+                conv_options = [("", "全部会话")] + [(c, outer.conv_label(c)) for c in conversations]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==conv else ''}>{_esc(l)}</option>" for v, l in conv_options)
                 type_options = [("", "全部范围"), ("self", "自己"), ("private", "私聊"), ("group", "群聊"), ("journal", "日记")]
                 type_opts = "".join(f"<option value='{v}' {'selected' if v==filters.get('type', '') else ''}>{l}</option>" for v, l in type_options)
@@ -1155,7 +1178,7 @@ class AdminServer:
   <div class="card-title">记忆详情 #{mid}</div>
   <div class="memory-meta">
     <div><span class="memory-meta-label muted">日期</span><b>{when}</b></div>
-    <div><span class="memory-meta-label muted">会话</span><b>{_esc(_conv_label(row['conv'], fam))}</b></div>
+    <div><span class="memory-meta-label muted">会话</span><b>{_esc(outer.conv_label(row['conv']))}</b></div>
     <div><span class="memory-meta-label muted">记忆类型</span><b>{_esc(memory_kind_label(row['kind']))}</b></div>
     <div><span class="memory-meta-label muted">权重</span><b>{float(row['weight']):g}</b></div>
     {review}
@@ -1178,7 +1201,7 @@ class AdminServer:
                     return
                 fam = getattr(outer.cfg, "family", {}) or {}
                 scopes = outer.store.memory_scopes()
-                conv_options = [("", "其他"), (row["conv"], _conv_label(row["conv"], fam))] + [(r["conv"], _conv_label(r["conv"], fam)) for r in scopes if r["conv"] != row["conv"]]
+                conv_options = [("", "其他"), (row["conv"], outer.conv_label(row["conv"]))] + [(r["conv"], outer.conv_label(r["conv"])) for r in scopes if r["conv"] != row["conv"]]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==row['conv'] else ''}>{_esc(l)}</option>" for v, l in conv_options)
                 if "pg_reviewable" in row.keys() and row["pg_reviewable"]:
                     conv_opts = f"<option selected value='{_esc(row['conv'])}'>{_esc(row['conv'])}（在详情页复核）</option>"
@@ -2180,6 +2203,41 @@ class AdminServer:
                 })
                 outer.pet.content._next_auto_at = 0
                 self._content_get("自主阅读设置已保存，后台会使用新值。")
+
+            def _social_get(self, params, *, flash: str = "", error: str = "", draft: dict[str, Any] | None = None):
+                msg = flash or (params.get("flash") or [""])[0]
+                body = render_social_page(outer.social, outer.cfg.admin_token, outer.panel_csrf,
+                                          data=draft, flash=msg, error=error)
+                self._send(self._page("家庭与社交", body))
+
+            def _social_post(self, form):
+                csrf = (form.get("csrf") or [""])[0].encode("utf-8")
+                if not secrets.compare_digest(csrf, outer.panel_csrf.encode("ascii")):
+                    self._send("表单校验失败，请刷新页面后重试。", 403)
+                    return
+                raw = parse_social_form(form)
+                try:
+                    saved = outer.social.save(raw)
+                except SocialError as exc:
+                    self._social_get({}, error=str(exc), draft=raw)
+                    return
+                summary = (f"已保存：{len(saved['members'])} 位家庭成员、"
+                           f"{len(saved['groups'])} 个群聊、{len(saved['blocked'])} 个屏蔽账号，立即生效。")
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token, "flash": summary})
+                self.send_response(303)
+                self.send_header("Location", f"/social?{q}")
+                self.end_headers()
+
+            def _social_reset(self, form):
+                csrf = (form.get("csrf") or [""])[0].encode("utf-8")
+                if not secrets.compare_digest(csrf, outer.panel_csrf.encode("ascii")):
+                    self._send("表单校验失败，请刷新页面后重试。", 403)
+                    return
+                outer.social.reset()
+                q = urllib.parse.urlencode({"token": outer.cfg.admin_token, "flash": "已恢复为 .env 初始值。"})
+                self.send_response(303)
+                self.send_header("Location", f"/social?{q}")
+                self.end_headers()
 
             def _tuning_get(self, flash: str = ""):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})

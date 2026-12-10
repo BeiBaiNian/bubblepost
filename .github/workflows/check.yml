@@ -28,6 +28,7 @@ jobs:
           python tools/smoke_onebot.py
           python tools/smoke_chunked.py
           python tools/smoke_group.py
+          python tools/smoke_social_humanlike.py
           python tools/smoke_content.py
           python tools/smoke_content_edge.py
           python tools/smoke_rag_transition.py

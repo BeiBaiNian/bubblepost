@@ -68,9 +68,12 @@ DECIDE_RULES = """\
 3. 处于静默时段就选 sleep 或 idle。
 4. talk 必须给出要说的那句话（text），风格严格遵守人设，1～3 句短句。
 5. 只输出 JSON，不要任何解释、不要代码块围栏。
+6. 「场合」一栏会告诉你这次要对谁说话：私聊就只对那一个人说，用 TA 的称呼，别提别人的私事；
+   在群里要找某位家人时，把对方的称呼填进 mention（例如 "妈妈"），text 里正常说话即可，系统会替你 @ 对方；
+   没有明确要找谁、只是自言自语时 mention 留空。
 
 输出格式：
-{{"action":"talk|play|diary|sleep|idle","text":"要发给家里人的话，非 talk 时为空字符串","thought":"一句话说明为什么"}}
+{{"action":"talk|play|diary|sleep|idle","text":"要发给家里人的话，非 talk 时为空字符串","mention":"群里要找的家人称呼，没有就留空","thought":"一句话说明为什么"}}
 """
 
 
@@ -330,7 +333,8 @@ class Brain:
 SCENE_HINT = {
     "group": "\n你现在在一个 QQ 群里，除了家人还有别人在看。说话更短更收敛，别撒娇过头，别主动提私事。"
              "你记得的事按场合分开：这里只能提这个群里发生过的事，私聊里的内容一个字都不要说。"
-             "在群里叫他们时直接写 @爸爸 或 @妈妈，系统会把它变成真的 @提醒。\n",
+             "@ 的规矩像真人一样：正在跟你说话的那个人，你直接接话，不要在句首 @ 他；"
+             "只有话里要叫另一位没在说话的家人时，才写 @称呼（比如 @妈妈），系统会把它变成真的 @提醒。\n",
     "private": "\n这是私聊，只有你和对方。群里发生的事不用搬到这里来。\n",
 }
 
@@ -345,7 +349,8 @@ def memory_context(memories: list[str]) -> str:
 def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
                  scene: str = "private",
                  stickers: list[tuple[str, str]] | None = None,
-                 speaker: str = "") -> str:
+                 speaker: str = "", *, social: Any = None, speaker_qq: str = "",
+                 context: str = "") -> str:
     stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
     fields = dict(
         name=cfg.pet_name,
@@ -375,16 +380,29 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
         "也不要模仿「[时间] 某某说：」的消息格式，直接说你要说的话。\n"
     )
     base += SCENE_HINT.get(scene, "")
-    fam = getattr(cfg, "family", None) or {}
+    fam = (social.family_map() if social is not None else None) or getattr(cfg, "family", None) or {}
     share_family = fam and (scene == "private" or getattr(cfg, "family_in_group", True))
     if share_family:
         base += "\n你的家人：" + "、".join(fam.values()) + "。说到他们时用这些称呼。\n"
     if speaker:
         base += f"\n现在正在跟你说话的是「{speaker}」。\n"
+        note = social.note_of(speaker_qq) if social is not None and speaker_qq else ""
+        if note:
+            base += f"关于「{speaker}」的设定与相处方式：{note}\n"
     if share_family:
         bg = read_text(getattr(cfg, "family_file", "") or "")
         if bg:
             base += "\n" + bg + "\n"
+        if social is not None:
+            extra = social.data().get("family_note", "")
+            if extra:
+                base += "\n" + extra + "\n"
+            others = [f"- {m['role']}：{m['note']}" for m in social.members()
+                      if m["role"] and m["note"] and m["qq"] != speaker_qq]
+            if others:
+                base += "\n家人设定：\n" + "\n".join(others) + "\n"
+    if context:
+        base += "\n" + context + "\n"
     if stickers:
         lines = "\n".join(f"- {name}：{desc}" for name, desc in stickers)
         sent = int(float(state.get("stickers_sent", 0) or 0))
@@ -400,14 +418,54 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
     return base + memory_context(memories)
 
 
+CONTROL_RULES = """
+【特殊回复（可选）】你不必对每条消息都开口，像真人一样自己判断：
+{silent}{wait}只有在符合上面描述时才这么做；用的时候整条回复只写那个标记本身，不要带其他任何文字。
+"""
+SILENT_RULE = ("- 只回 [SILENT]：对方只是礼貌收尾（嗯、好、哦、88、晚安之后的回应、纯表情），"
+               "或这是群里家人之间在聊跟你无关的话，你插嘴反而奇怪，就安静不回。\n")
+WAIT_RULE = ("- 只回 [WAIT]：对方明显只抛了个引子、后面还有话没发完（比如「跟你说个事」「你猜怎么着」），"
+             "先等一等再回。\n")
+MUST_REPLY = "（这条必须正常回复，不要使用 [SILENT] 或 [WAIT]）"
+
+
+def control_rules(allow_silent: bool, allow_wait: bool) -> str:
+    if not (allow_silent or allow_wait):
+        return ""
+    return CONTROL_RULES.format(silent=SILENT_RULE if allow_silent else "",
+                                wait=WAIT_RULE if allow_wait else "")
+
+
+def parse_control(raw: str) -> str:
+    """模型整条回复只是 [SILENT] / [WAIT] 时返回 silent / wait，否则返回空串。"""
+    match = re.fullmatch(r"\s*[\[【]\s*(SILENT|WAIT)\s*[\]】][\s。.!！]*", raw or "", flags=re.I)
+    return match.group(1).lower() if match else ""
+
+
+def is_direct_question(text: str) -> bool:
+    """粗判「明确提问」：此时不允许装死不回。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if "?" in t or "？" in t:
+        return True
+    if re.search(r"(吗|呢|么|吧)[\s。.!！~～]*$", t) and len(t) > 2:
+        return True
+    return bool(re.search(r"是不是|有没有|能不能|可不可以|好不好|行不行|对不对|要不要|为什么|怎么|什么|谁|哪里|哪儿|几点|多少", t))
+
+
 def build_reply_messages(
     cfg: Config, state: dict[str, Any], memories: list[str],
     history: list[dict[str, Any]], user_text: str, scene: str = "private",
     stickers: list[tuple[str, str]] | None = None, speaker: str = "",
-    message_ts: float | None = None,
+    message_ts: float | None = None, *, social: Any = None, speaker_qq: str = "",
+    allow_silent: bool = False, allow_wait: bool = False, must_reply: bool = False,
+    nudge: str = "",
 ) -> list[dict[str, str]]:
-    msgs = [{"role": "system",
-             "content": build_system(cfg, state, memories, scene, stickers, speaker)}]
+    system = build_system(cfg, state, memories, scene, stickers, speaker,
+                          social=social, speaker_qq=speaker_qq)
+    system += control_rules(allow_silent and not must_reply, allow_wait and not must_reply)
+    msgs = [{"role": "system", "content": system}]
     for h in history:
         role = h["role"] if h["role"] in ("user", "assistant") else "assistant"
         ts = h.get("ts")
@@ -420,15 +478,20 @@ def build_reply_messages(
             "content": (
                 f"[{_format_ts(message_ts)}] {who}说：{user_text}\n"
                 "（只用 1~3 句短句回，别分点）"
+                + (MUST_REPLY if must_reply else "")
+                + (f"\n（{nudge}）" if nudge else "")
             ),
         }
     )
     return msgs
 
 
-def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str) -> list[dict[str, str]]:
+def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str, *,
+                    scene: str = "private", social: Any = None, context: str = "",
+                    speaker: str = "", speaker_qq: str = "") -> list[dict[str, str]]:
     stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
-    sys = build_system(cfg, state, [])
+    sys = build_system(cfg, state, [], scene, None, speaker, social=social,
+                       speaker_qq=speaker_qq, context=context)
     sys += "\n" + DECIDE_RULES.format()
     user = (
         f"当前数值：饥饿={float(state.get('hunger', 60)):.0f} 精力={float(state.get('energy', 80)):.0f} "
@@ -479,4 +542,5 @@ def clean_reply(text: str) -> str:
     t = re.sub(r"\n{2,}", "\n", t)
     t = re.sub(r"^(好的|当然|没问题)[，,。！!]\s*", "", t)
     t = re.sub(r"\[face:0\]", "", t)  # QQ「微笑」表情观感差，硬过滤
+    t = re.sub(r"[\[【]\s*(?:SILENT|WAIT)\s*[\]】]", "", t, flags=re.I)  # 控制标记不能漏给用户
     return t.strip()[:300]

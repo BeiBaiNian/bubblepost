@@ -117,6 +117,7 @@ class ContentService:
         self._source_cursor = 0
         self._last_daily_minute = ""
         self.delivery_route: Callable[[], str] = lambda: ""
+        self.owner_ids_provider: Callable[[], tuple[str, ...]] = lambda: tuple(cfg.owner_ids)
         self.db.shared_conversation = lambda: shared_scope(self.delivery_route())
 
     # ---------------- 配置 ----------------
@@ -354,7 +355,7 @@ class ContentService:
     def owner_conversations(self) -> set[str]:
         route = self.delivery_route()
         if route.startswith("onebot:") and route[7:].isdigit():
-            return {chat_key(route, "private", owner) for owner in self.cfg.owner_ids if str(owner).isdigit()}
+            return {chat_key(route, "private", owner) for owner in self.owner_ids_provider() if str(owner).isdigit()}
         return set()
 
     def _queue_owner_read(self, item: dict) -> None:
