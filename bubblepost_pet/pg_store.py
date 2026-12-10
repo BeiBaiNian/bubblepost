@@ -290,7 +290,8 @@ class PgConnection:
                 self.local.execute(f"INSERT INTO {table} ({names}) VALUES ({placeholders})", tuple(row.values()))
             if table in IDS:
                 seq = self.query(f"SELECT last_value,is_called FROM {SCHEMA}.{table}_id_seq")[0]
-                last = seq["last_value"] if seq["is_called"] else 0
+                # After RESTART WITH, an uncalled sequence's last_value is its next ID.
+                last = seq["last_value"] - int(not seq["is_called"])
                 self.local.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
                 self.local.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (table, last))
         finally:
@@ -418,8 +419,9 @@ class PgConnection:
                     highest = max(highest, row["id"])
             if highest:
                 seq = f"{SCHEMA}.{table}_id_seq"
-                self.query(f"SELECT setval(%s,%s,true) FROM {seq} WHERE last_value<%s OR NOT is_called",
-                           (seq, highest, highest))
+                self.query(f"SELECT setval(%s,%s,true) FROM {seq} WHERE last_value<%s "
+                           "OR (last_value=%s AND NOT is_called)",
+                           (seq, highest, highest, highest))
 
 
 def _check_review_destination(table, origin, destination, kind):

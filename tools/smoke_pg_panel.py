@@ -97,8 +97,13 @@ def exercise(cfg):
         assert "共 1 条" in page("/memory", q="<memory>")
         assert store.recall("", conv=first) == ["fresh <memory>"] and not store.recall("", conv=other)
         page("/memory/update", dict(id=mid, conv=first, text="after restart", kind="chat", weight=1))
-        store.add_history("user", "visible turn", first)
         store.add_history("user", "held turn", "group:1")
+        with store.db:
+            store.db.query("ALTER TABLE bubblepost_v1.history ALTER COLUMN id RESTART WITH 100")
+        store.add_history("user", "visible turn", first)
+        with store.db:
+            history_ids = store.db.query("SELECT id FROM bubblepost_v1.history ORDER BY id")
+            assert [row["id"] for row in history_ids] == [1, 100]
         store.add_diary("private journal", "journal:onebot:10")
         assert [r["content"] for r in store.history(conv=first, for_model=True)] == ["visible turn"]
         assert not store.history(conv=other) and not store.history(conv="group:1")
