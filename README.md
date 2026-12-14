@@ -55,7 +55,7 @@ Android App 使用手机可达的面板协议、主机、端口和同一个令�
 
 在 Linux 用 Python 3、Bash、Docker 和 Compose 插件部署。已有实例升级前，先核对原 Compose 项目目录、存储后端和实际数据挂载源。PG 与 SQLite 均使用下方启动脚本。[PG 接管与回退](#从-sqlite-导入空-pg)
 
-新建实例时在项目目录运行以下两条命令。第一条生成缺失密钥并启动 BubblePost 和 NapCat／QQNT，第二条在当前终端显示带管理令牌的本机面板地址，请在私人终端执行。
+新建实例时，在项目目录运行 `bash deploy/start.sh`。向导只问缺项，默认使用 SQLite。选择 PostgreSQL 时，先按[PG 首次初始化](#pg-首次初始化)准备证书和密钥。确认后，渲染器会把缺少的面板、NapCat 和 OneBot 令牌保存到数据目录的 `secrets/` 下。第二条命令会显示含管理令牌的本机面板地址，请只在私人终端执行。
 
 ```sh
 bash deploy/start.sh
@@ -215,7 +215,45 @@ python -m bubblepost_pet --reconcile-delivery reading 17 not_sent --reason "核�
 
 ### PG 首次初始化
 
-新建的 PostgreSQL 在应用连接前需要三步：导入结构并授权（`service` 模式首次启动自动完成，`host` 与 `external` 模式按下面的 `psql` 命令执行），再用迁移角色导入一份空快照，把 keyring 的密钥编号登记进数据库。这一步只需做一次，之后更新代码不需要重做。
+已有实例保留原来的 `.env`、数据卷和密钥，更新代码后直接运行 `bash deploy/start.sh`。如果要搬迁已有 SQLite 数据，请使用[一致快照导入流程](#从-sqlite-导入空-pg)。以下步骤仅适用于新建空库。
+
+```sh
+bash deploy/start.sh --dry-run     # 预览配置差异、文件和 Docker 命令，不写文件、不调用 Docker
+bash deploy/wizard.sh              # 可选，只准备配置，适合还没安装 Docker 的机器
+bash deploy/start.sh --init-pg     # 单独初始化，成功后退出
+bash deploy/start.sh               # 正式启动，配置完整时直接走预检
+```
+
+也可直接运行 `bash deploy/start.sh`，缺少配置时按提示填写。预检发现未登记密钥的空库会提示初始化。向导从 `/dev/tty` 读取选项，不能通过管道传入答案。确认前会列出文件和配置，写入前将原文件备份为 `.env.bak.<时间戳>`。向导只管理 `BP_STORAGE_BACKEND`、`BP_PG_NETWORK`、`BP_PG_SECRETS_DIR`、`BP_PG_SERVICE_DATA_DIR`。部署环境变量优先于 `.env`。
+
+选择 `postgres` 后，准备一个独立的密钥目录，默认 `/srv/bubblepost/secrets/pg`。三种方式都需要 `dsn`、`keyring.json` 和 `ca.pem`，允许应用 UID 10001 只读。首次创建密钥可运行 `python -m bubblepost_pet.pg_migrate keygen /srv/bubblepost/secrets/pg/keyring.json`，请离线保存副本。已有实例必须使用原密钥。证书由部署者提供。
+
+| 连接方式 | 部署前准备 |
+| --- | --- |
+| `host` | PG 监听 Docker 网桥可达的地址，应用和迁移 DSN 的主机名及证书 SAN 均使用 `host.docker.internal`。 |
+| `external` | 两份 DSN 使用同一远程主机、端口和数据库，主机名须匹配证书。 |
+| `service` | Compose 启动 PG 16，首次自动建角色、建表和授权。准备 SAN 含 `postgres` 的 `server.crt` 和 `server.key`。数据目录默认 `/srv/bubblepost/pgdata`，新建时必须为空，权限 `0700`。 |
+
+**host 和 external** 需要先在空库创建应用登录角色，再由迁移角色执行下列命令。将应用连接写到 `dsn`，迁移连接另存为同目录的 `dsn-migrate`，只在初始化时挂载。两份连接都显式指定主机、数据库、用户和 `sslmode=verify-full`，容器中的 CA 路径为 `/run/bubblepost-pg/ca.pem`。向导只接受文件路径。
+
+```sh
+psql -v ON_ERROR_STOP=1 -d bubblepost -f deploy/01_init.sql
+psql -v ON_ERROR_STOP=1 -v app_role=bubblepost_app -d bubblepost -f deploy/grants.sql
+```
+
+**service** 缺少密码时可选 A，用 `openssl rand` 生成 `postgres-superuser-password`、`app-password` 和匹配的 `dsn`，权限 `0400`。已有任一凭据时不会覆盖。选 B 可自行放好文件后回车复检。用 `docker run --rm postgres:16 id postgres` 确认数据库用户的 UID/GID，并按提示为数据目录、服务器证书和两份密码文件设置属主或读取权限。向导不会运行 sudo。没有 Docker 时可先保存配置，正式启动前仍要在目标服务器核对权限。
+
+**确认初始化** 时只接受大写 `YES`，回车即取消。已有任何业务行或 `crypto_key` 登记都会阻止导入，建表默认的未暂停控制行除外。向导在一次性容器中用应用建表逻辑生成临时空快照，使用迁移角色导入并验证，最后用应用角色重新预检。此容器不挂载应用数据目录。成功后再运行 `bash deploy/start.sh`。失败时请先核对目标、密钥与导入状态。
+
+| 参数 | 等效环境变量 | 用途 |
+| --- | --- | --- |
+| `--reconfigure` | `BP_SETUP_RECONFIGURE=1` | 用当前值作为默认值重新选择配置。已有 service 数据目录请直接走日常启动。 |
+| `--dry-run` | `BP_SETUP_DRY_RUN=1` | 只预演。 |
+| `--non-interactive` | `BP_SETUP_NONINTERACTIVE=1` | 缺项时退出。请预先放好数据库凭据和应用令牌文件。 |
+| `--init-pg` | `BP_SETUP_INIT_PG=1` | 只初始化，需要 Docker。无人值守时还须显式设置 `BP_SETUP_CONFIRM_INIT=YES`，仅对本次初始化有效。 |
+
+<details>
+<summary>已完成建表和授权时手动导入空快照</summary>
 
 ```sh
 # 1) 生成空快照（SQLite 结构，无业务数据）
@@ -225,7 +263,9 @@ python -m bubblepost_pet.pg_migrate import /安全目录/empty.db
 python -m bubblepost_pet.pg_migrate verify /安全目录/empty.db
 ```
 
-`host` 与 `external` 模式的结构与授权：`psql -v ON_ERROR_STOP=1 -d bubblepost -f deploy/01_init.sql`，再以迁移角色执行 `psql -v ON_ERROR_STOP=1 -v app_role=bubblepost_app -d bubblepost -f deploy/grants.sql`。隔离测试中，这三步对空库执行后，应用以 `verify-full` 连接并通过密钥校验；错误密钥、`sslmode=disable` 和缺少 CA 都会被拒绝。
+切换回应用角色后运行 `python -m bubblepost_pet.pg_migrate check`。
+
+</details>
 
 ### 从 SQLite 导入空 PG
 

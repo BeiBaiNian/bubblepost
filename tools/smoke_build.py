@@ -14,7 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> int:
-    tmp = Path(tempfile.mkdtemp(prefix="bubblepost-build-test-"))
+    with tempfile.TemporaryDirectory(prefix="bubblepost-build-test-") as tmp:
+        return run_checks(Path(tmp))
+
+
+def run_checks(tmp: Path) -> int:
     project = tmp / "project"
     (project / "tools").mkdir(parents=True)
     (project / "bubblepost_pet").mkdir()
@@ -26,7 +30,8 @@ def main() -> int:
         ".dockerignore", ".env.example", "README.md", "docs/family.example.md", "LICENSE",
         "requirements/auth.txt", "requirements/qq.txt", "requirements/pg.txt", "requirements/rag.txt",
         "docker-compose.yml", "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml",
-        "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",
+        "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml", "deploy/compose.pg-setup.yml",
+        "deploy/start.sh", "deploy/wizard.sh", "deploy/setup_wizard.py", "deploy/render_config.py",
     ):
         shutil.copy2(ROOT / name, project / name)
     (project / "docs" / "local-only.md").write_text("Local test fixture.\n", encoding="utf-8")
@@ -55,6 +60,9 @@ def main() -> int:
     result = run(first)
     checks.append(("首次正式打包成功", result.returncode == 0, result.stderr[-200:]))
     with tarfile.open(first, "r:gz") as archive:
+        checks.append(("部署包保留向导和独立 PG 预检配置", all(
+            f"bubblepost-pet/deploy/{name}" in archive.getnames() for name in
+            ("start.sh", "wizard.sh", "setup_wizard.py", "compose.pg-setup.yml", "render_config.py"))))
         checks.append(("部署包保留 Docker 构建排除规则",
                        archive.extractfile("bubblepost-pet/.dockerignore").read() == (ROOT / ".dockerignore").read_bytes()))
         markdown = {name for name in archive.getnames() if name.lower().endswith(".md")}
@@ -110,7 +118,6 @@ def main() -> int:
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}  {note}")
         ok_all = ok_all and ok
     print(f"\n{len(checks)} 项检查｜SMOKE: {'PASS' if ok_all else 'FAIL'}")
-    print(f"临时目录：{tmp}")
     return 0 if ok_all else 1
 
 

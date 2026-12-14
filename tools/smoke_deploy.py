@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, os.fspath(ROOT))
 from bubblepost_pet.config import Config
+from tools.smoke_wizard import wizard_checks
 
 spec = importlib.util.spec_from_file_location("render_config", ROOT / "deploy" / "render_config.py")
 module = importlib.util.module_from_spec(spec)
@@ -29,7 +30,7 @@ def check(name: str, ok: bool, note: str = "") -> None:
 
 
 PRIVATE_DIRS = ("data/", "secrets/", "backups/", "pg-keys/")
-PRIVATE_NAMES = {".env", "dsn", "server.key", "postgres-superuser-password", "app-password"}
+PRIVATE_NAMES = {".env", "dsn", "dsn-migrate", "server.key", "postgres-superuser-password", "app-password"}
 PRIVATE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".pem", ".key", ".p12", ".pfx", ".crt", ".pgpass", ".env")
 
 
@@ -178,6 +179,17 @@ def compose_configs(root: Path, command: list[str]) -> None:
               and env["BP_STORAGE_BACKEND"] == ("sqlite" if mode == "sqlite" else "postgres")
               and ("postgres" in services) == (mode == "service")
               and ("/run/bubblepost-pg/keyring.json" in mounts) == (mode != "sqlite"))
+        if mode != "sqlite":
+            flags[1] = "deploy/compose.pg-setup.yml"
+            result = subprocess.run([*command, "--project-directory", str(project), *flags,
+                                     "config", "--format", "json"], cwd=project, env=os.environ.copy(),
+                                    capture_output=True, check=True, timeout=30)
+            setup = json.loads(result.stdout)["services"]
+            probe = setup["bubblepost"]
+            check(f"Compose {mode} 预检隔离数据卷和应用令牌", "napcat" not in setup
+                  and probe["build"] == app["build"] and "ADMIN_TOKEN" not in probe["environment"]
+                  and {v["target"] for v in probe["volumes"]} == {
+                      "/run/bubblepost-pg/" + name for name in ("dsn", "ca.pem", "keyring.json")})
 
 
 def run_checks(root: Path, compose_bin: str | None) -> int:
@@ -194,6 +206,10 @@ def run_checks(root: Path, compose_bin: str | None) -> int:
     webui = json.loads(webui_path.read_text(encoding="utf-8"))
     onebot = json.loads(onebot_path.read_text(encoding="utf-8"))
     token = webui["token"]
+    check("渲染器只将新令牌的文件路径写入 .env",
+          all(value not in env for value in (token, first["admin_token"],
+              onebot["network"]["httpServers"][0]["token"]))
+          and all(key + "_FILE=data/secrets/" in env for key in module.TOKEN_FILES))
     check("首次生成管理凭据", len(token) >= 32 and len(first["admin_token"]) >= 32)
     check("Compose WebUI 仅容器监听", webui["host"] == "0.0.0.0" and webui["port"] == 6099
           and webui["enable2FA"] is False)
@@ -232,20 +248,18 @@ def run_checks(root: Path, compose_bin: str | None) -> int:
           and "/app/.config/QQ" in compose and "/app/napcat/config" in compose)
     check("NapCat 健康检查不依赖 Node", '["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6099"]' in compose
           and '["CMD", "node"' not in compose)
-    start_script = (ROOT / "deploy" / "start.sh").read_text(encoding="utf-8")
-    check("统一启动先渲染配置并指定 Compose 文件", "render_config.py" in start_script
-          and '-f "$ROOT/docker-compose.yml"' in start_script)
+    wizard_checks(root, check)
     pg_host = (ROOT / "deploy" / "compose.pg-host.yml").read_text(encoding="utf-8")
     pg_service = (ROOT / "deploy" / "compose.pg-service.yml").read_text(encoding="utf-8")
     pg_overlay = (ROOT / "deploy" / "compose.pg.yml").read_text(encoding="utf-8")
     check("PG 三种连接方式各有覆盖配置", "host.docker.internal:host-gateway" in pg_host
-          and "pg_internal" in pg_service and "service_healthy" in pg_service
-          and all(f"compose.pg-{mode}.yml" in start_script for mode in ("host", "service"))
-          and "BP_PG_NETWORK" in start_script and "external" in start_script)
+          and "pg_internal" in pg_service and "service_healthy" in pg_service)
     check("PG 服务模式不发布端口且只读挂载密钥", "ports:" not in pg_service
           and "read_only: true" in pg_service and "create_host_path: false" in pg_service)
-    check("PG 覆盖层不要求固定镜像，由源码构建", "image: ${BP_PG_IMAGE" not in pg_overlay
-          and "BP_PG_IMAGE" not in start_script and 'up -d --no-build' in start_script)
+    setup = (ROOT / "deploy" / "compose.pg-setup.yml").read_text(encoding="utf-8")
+    check("PG 预检同源码构建且隔离应用数据与令牌", "BP_PG_IMAGE" not in pg_overlay
+          and "dockerfile: deploy/Dockerfile" in setup and "env_file:" not in setup
+          and "volumes:" not in setup and "napcat:" not in setup)
     check("PG 服务只挂载自身需要的凭据", all(
         f"target: /run/bubblepost-pg/{name}" in pg_overlay and f"target: /run/bubblepost-pg/{name}" not in pg_service
         for name in ("dsn", "keyring.json", "ca.pem")) and all(

@@ -45,6 +45,7 @@ Thumbs.db
 **/*keyring*.json
 dsn
 **/dsn
+dsn-migrate
 **/secrets/
 
 # 服务器上的 PG 证书、密码文件与备份（路径由 .env 指定，永不进入仓库）

@@ -12,15 +12,17 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
+import tempfile
 from uuid import UUID, uuid4
 
-from .config import Config
+from .config import Config, read_secret_file
 from .conversation import chat_route
 from .legacy_audit import needs_context_review
 from .pg_records import CONTEXT, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, packed, projection
 from .pg_store import PgConnection, _empty_schema, pg_driver
 from .pg_tls import connect_verified
 from .qq_credentials import _private
+from .store import Store
 
 
 DDL = Path(__file__).resolve().parents[1] / "deploy" / "01_init.sql"
@@ -96,15 +98,75 @@ def inventory(source, keys):
     return counts, digests, sequences, fingerprint, defaults
 
 
-def begin_import(dsn, keys, fingerprint, *, ca_file=""):
+def require_fresh(cur, *, importing=False):
+    """首次登记比手动续迁更严格。应用角色不能读迁移表，两张表均外键引用 crypto_key。"""
+    business = set(KEYS) | {"content_version", "context_review", "article_index", "article_vector",
+                            "memory_index", "memory_vector"}
+    metadata = {"import_batch", "import_checkpoint"}
+    expected = business | metadata | {"schema_info", "crypto_key"}
+    cur.execute("SELECT relname FROM pg_catalog.pg_class WHERE relnamespace=to_regnamespace(%s) "
+                "AND relkind IN ('r','p','f')", (SCHEMA,))
+    if {r[0] for r in cur.fetchall()} != expected:
+        raise ValueError("PG 表结构与当前版本不一致，请人工核对")
+    if importing:
+        # 在迁移事务内阻止从预检到登记之间的并发写入。表名只来自程序常量。
+        tables = ", ".join(f"{SCHEMA}.{name}" for name in sorted(expected))
+        cur.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    cur.execute(f"SELECT format FROM {SCHEMA}.schema_info WHERE singleton")
+    if cur.fetchone() != (FORMAT,):
+        raise ValueError("PG 结构未就绪或有未完成的导入")
+    cur.execute(f"SELECT 1 FROM {SCHEMA}.crypto_key LIMIT 1")
+    if cur.fetchone():
+        raise ValueError("PG 已登记密钥，拒绝首次初始化")
+    tables_to_check = (business | metadata) if importing else business
+    for table in sorted(tables_to_check):
+        condition = " WHERE id IS DISTINCT FROM 1 OR paused IS DISTINCT FROM false" if table == "ingress_control" else ""
+        cur.execute(f"SELECT 1 FROM {SCHEMA}.{table}{condition} LIMIT 1")
+        if cur.fetchone():
+            raise ValueError("PG 已有业务或迁移记录，拒绝首次初始化")
+
+
+def database_identity(cur):
+    cur.execute("SELECT current_database(), inet_server_addr()::text, inet_server_port(), oid "
+                "FROM pg_catalog.pg_database WHERE datname=current_database()")
+    target = cur.fetchone()
+    if not target:
+        raise ValueError("无法确认 PG 目标数据库")
+    return target
+
+
+def check_runtime_role(cur):
+    cur.execute("SELECT current_setting('transaction_read_only') = 'off' "
+                "AND has_table_privilege(%s, 'INSERT') AND has_table_privilege(%s, 'UPDATE') "
+                "AND has_table_privilege(%s, 'INSERT')",
+                (f"{SCHEMA}.state", f"{SCHEMA}.state", f"{SCHEMA}.message_receipt"))
+    if not cur.fetchone()[0]:
+        raise ValueError("PG 连接只读或运行角色缺少状态、回执写入权限")
+
+
+def check_empty(dsn, ca_file):
+    with closing(connect_verified(dsn, ca_file, driver=pg_driver(), application_name="bubblepost-setup")) as raw:
+        with raw.cursor() as cur:
+            check_runtime_role(cur)
+            cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            require_fresh(cur)
+            return database_identity(cur)
+
+
+def begin_import(dsn, keys, fingerprint, *, ca_file="", fresh_target=None):
     """Publish the incomplete marker before committing any business row, including across restarts."""
     conn = connect_verified(dsn, ca_file, driver=pg_driver(), application_name="bubblepost-migrate")
     with closing(conn) as raw, raw.cursor() as cur:
-        cur.execute("SELECT to_regnamespace(%s)", (SCHEMA,))
-        if cur.fetchone()[0] is None:
-            cur.execute(DDL.read_text(encoding="utf-8-sig"))
+        if fresh_target is None:
+            cur.execute("SELECT to_regnamespace(%s)", (SCHEMA,))
+            if cur.fetchone()[0] is None:
+                cur.execute(DDL.read_text(encoding="utf-8-sig"))
         raw.autocommit = False
         cur.execute("SELECT pg_advisory_xact_lock(426184021, 1)")
+        if fresh_target is not None:
+            if database_identity(cur) != fresh_target:
+                raise ValueError("迁移与应用连接指向不同数据库")
+            require_fresh(cur, importing=True)
         cur.execute(f"SELECT format FROM {SCHEMA}.schema_info WHERE singleton")
         marker = cur.fetchone()
         if not marker or marker[0] not in (FORMAT, IMPORTING):
@@ -188,14 +250,15 @@ def verify_rows(db, counts, digests):
             raise ValueError(f"{table} 主键或业务行对账不符")
 
 
-def migrate(source_path, dsn, keys, *, ca_file="", verify_only=False):
+def migrate(source_path, dsn, keys, *, ca_file="", verify_only=False, fresh_target=None):
     uri = Path(source_path).resolve(strict=True).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as source:
         source.row_factory = sqlite3.Row
         source.execute("PRAGMA query_only=ON")
         source.execute("BEGIN")
         counts, digests, sequences, fingerprint, defaults = inventory(source, keys)
-        if not verify_only and begin_import(dsn, keys, fingerprint, ca_file=ca_file) is not None:
+        if not verify_only and begin_import(dsn, keys, fingerprint, ca_file=ca_file,
+                                            fresh_target=fresh_target) is not None:
             with closing(PgConnection(dsn, keys, ca_file=ca_file)):
                 return {"status": "already_imported", "tables": counts, "rows": sum(counts.values())}
         with closing(PgConnection(dsn, keys, ca_file=ca_file, importing=not verify_only)) as db:
@@ -225,10 +288,46 @@ def migrate(source_path, dsn, keys, *, ca_file="", verify_only=False):
     return {"status": "verified" if verify_only else "imported", "tables": counts, "rows": sum(counts.values())}
 
 
+def initialize(cfg, keys, credential, service):
+    """仅在一次性容器内读取迁移凭据并生成快照，不接收外部 SQLite 文件。"""
+    if os.environ.get("BP_SETUP_CONFIRM_INIT") != "YES":
+        raise ValueError("首次初始化需要 YES 确认")
+    target = check_empty(cfg.pg_dsn, cfg.pg_ca_file)
+    value = read_secret_file(credential, "迁移凭据")
+    driver = pg_driver()
+    if driver.__name__ == "psycopg":
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    else:
+        from psycopg2.extensions import parse_dsn as conninfo_to_dict, make_dsn as make_conninfo
+    try:
+        dsn = (make_conninfo(host="postgres", port=5432, dbname="bubblepost", user="postgres",
+                             password=value, sslmode="verify-full") if service else value)
+        app, migration = map(conninfo_to_dict, (cfg.pg_dsn, dsn))
+    except driver.Error:
+        raise ValueError("请检查迁移连接文件格式") from None
+    for name, default in (("host", ""), ("hostaddr", ""), ("port", "5432"), ("dbname", "")):
+        if app.get(name, default) != migration.get(name, default):
+            raise ValueError("应用与迁移连接的目标不一致")
+    if not app.get("dbname") or not migration.get("user") or "service" in migration:
+        raise ValueError("请明确指定数据库和迁移角色")
+    with tempfile.TemporaryDirectory(prefix="bubblepost-init-") as folder:
+        snapshot = Path(folder) / "empty.db"
+        print("1/4 生成临时空 SQLite 快照", flush=True)
+        Store(str(snapshot)).db.close()
+        print("2/4 pg_migrate import", flush=True)
+        migrate(snapshot, dsn, keys, ca_file=cfg.pg_ca_file, fresh_target=target)
+        print("3/4 pg_migrate verify", flush=True)
+        migrate(snapshot, dsn, keys, ca_file=cfg.pg_ca_file, verify_only=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("check", help="检查应用连接、库结构、密钥与运行角色，不启动业务服务")
+    commands.add_parser("check-empty", help="只读检查首次初始化条件")
+    init = commands.add_parser("init", help="部署向导专用：在同一临时容器内导入并验证空快照")
+    init.add_argument("credential", type=Path, help="只读挂载的迁移连接文件或 service 超级用户密码文件")
+    init.add_argument("--service", action="store_true")
     commands.add_parser("keygen").add_argument("path", type=Path, help="新 keyring 路径")
     for action in ("import", "verify"):
         commands.add_parser(action).add_argument("path", type=Path, help="只读 SQLite 快照")
@@ -240,14 +339,15 @@ def main():
     if cfg.storage_backend not in ("pg", "postgres", "postgresql") or not cfg.pg_dsn or not cfg.pg_keyring_file:
         raise ValueError("请配置目标 PG 后端、DSN 和 keyring")
     keys = RecordKeys(cfg.pg_keyring_file)
+    if args.action == "check-empty":
+        check_empty(cfg.pg_dsn, cfg.pg_ca_file)
+        return
+    if args.action == "init":
+        initialize(cfg, keys, args.credential, args.service)
+        return
     if args.action == "check":
-        with closing(PgConnection(cfg.pg_dsn, keys, ca_file=cfg.pg_ca_file)) as db, db:
-            access = db.query("SELECT current_setting('transaction_read_only') = 'off' "
-                              "AND has_table_privilege(%s, 'INSERT') AND has_table_privilege(%s, 'UPDATE') "
-                              "AND has_table_privilege(%s, 'INSERT') AS writable",
-                              (f"{SCHEMA}.state", f"{SCHEMA}.state", f"{SCHEMA}.message_receipt"))
-            if not access[0]["writable"]:
-                raise ValueError("PG 连接只读或运行角色缺少状态、回执写入权限")
+        with closing(PgConnection(cfg.pg_dsn, keys, ca_file=cfg.pg_ca_file)) as db, db.raw.cursor() as cur:
+            check_runtime_role(cur)
         print("PG 连接、业务密钥及基本运行权限通过检查")
         return
     print(json.dumps(migrate(args.path, cfg.pg_dsn, keys,

@@ -46,10 +46,10 @@ def setting(value):
 
 
 class LocalPostgres:
-    def __init__(self, root):
+    def __init__(self, root, *, port=None):
         self.root = root
         self.bin = Path(os.environ.get("PG_BIN") or Path(shutil.which("pg_ctl")).parent)
-        self.port = free_port()
+        self.port = port or free_port()
         self.password = secrets.token_urlsafe()
         certificate(root)
         self.ca = root / "cert.pem"

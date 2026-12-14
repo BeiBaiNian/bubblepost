@@ -16,6 +16,9 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bubblepost_pet.config import parse_env_line, read_secret_file
 
+TOKEN_FILES = {"NAPCAT_WEBUI_TOKEN": "napcat-webui-token", "ONEBOT_TOKEN": "onebot-token",
+               "ADMIN_TOKEN": "admin-token"}
+
 
 def _env_lines(path: Path) -> list[str]:
     if not path.exists():
@@ -70,11 +73,12 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False) -> dict[str, str]:
+def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False,
+           compose_env: dict[str, str] | None = None, generate: bool = True) -> dict[str, str]:
     root = root.resolve()
     env_path = root / ".env"
     example = root / ".env.example"
-    if not env_path.exists() and example.exists():
+    if compose_env is None and not env_path.exists() and example.exists():
         lines = _env_lines(example)
     else:
         lines = _env_lines(env_path)
@@ -106,10 +110,21 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
         path = setting(file_name)
         if path:
             return read_secret_file(host_file(path), file_name)
-        if name in os.environ:
-            raise ValueError(f"请取消空的环境变量 {name} 或设置 {file_name}，以免覆盖生成的令牌")
-        value = secrets.token_hex(24) if name == "ADMIN_TOKEN" else secrets.token_urlsafe(32)
-        lines = _upsert(lines, name, value)
+        target = secret_dir / TOKEN_FILES[name]
+        if target.exists():
+            value = read_secret_file(target, file_name)
+        else:
+            if not generate:
+                raise ValueError(f"缺少 {file_name}，未确认生成令牌")
+            value = secrets.token_hex(24) if name == "ADMIN_TOKEN" else secrets.token_urlsafe(32)
+            secret_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                out.write((value + "\n").encode())
+        # 启动脚本只给 Compose 传路径。独立渲染时保留可供本机进程读取的相对路径。
+        reference = "data/secrets/" + target.name
+        lines = _upsert(lines, file_name, reference)
+        if compose_env is not None:
+            compose_env[file_name] = "/app/" + reference
         return value
 
     napcat_token = token("NAPCAT_WEBUI_TOKEN")
@@ -124,7 +139,12 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
         ("ADMIN_ENABLED", "true"),
     ):
         lines = _upsert(lines, key, value, only_missing=True)
-    _write_private(env_path, "\n".join(lines).rstrip() + "\n")
+    if compose_env is None:
+        _write_private(env_path, "\n".join(lines).rstrip() + "\n")
+    else:
+        compose_env["NAPCAT_WEBUI_TOKEN"] = napcat_token
+        if not env_path.exists():
+            _write_private(env_path, "")
 
     auto_uin = setting("NAPCAT_AUTO_LOGIN_UIN")
     napcat_root = napcat_dir.resolve() if napcat_dir is not None else data_dir / "napcat"

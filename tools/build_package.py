@@ -18,7 +18,7 @@ REQUIRED_FILES = (
     ".dockerignore", ".env.example", "README.md", "docs/family.example.md", "LICENSE",
     "requirements/auth.txt", "requirements/qq.txt", "requirements/pg.txt", "requirements/rag.txt",
     "docker-compose.yml", "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml",
-    "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml",
+    "deploy/compose.pg-host.yml", "deploy/compose.pg-service.yml", "deploy/compose.pg-setup.yml",
 )
 PATTERNS = (
     "bubblepost_pet/*.py", "bubblepost_pet/web/*.html", "bubblepost_pet/web/*.css", "bubblepost_pet/web/*.js",

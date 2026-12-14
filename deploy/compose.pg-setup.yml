@@ -1,0 +1,17 @@
+# PG 预检和一次性登记共用应用镜像和数据库网络。这里不加载应用 .env、数据卷或 NapCat。
+name: bubblepost
+services:
+  bubblepost:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      args:
+        WITH_ARTICLE_RAG: "${WITH_ARTICLE_RAG:-false}"
+    networks:
+      - qq_internal
+      - egress
+
+networks:
+  qq_internal:
+    internal: true
+  egress:

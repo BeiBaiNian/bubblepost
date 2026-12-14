@@ -22,6 +22,7 @@ BACKPORT = (
     "deploy/01_init.sql", "deploy/grants.sql", "deploy/compose.pg.yml", "deploy/compose.pg-host.yml",
     "deploy/compose.pg-service.yml", "deploy/pg-init/00-app-role.sh", "deploy/pg-init/02-grants.sh",
     "deploy/Dockerfile", "deploy/start.sh", "deploy/render_config.py", "deploy/restore_wal.py",
+    "deploy/wizard.sh", "deploy/setup_wizard.py", "deploy/compose.pg-setup.yml",
     "tools/build_package.py", "tools/smoke_build.py",
 )
 
