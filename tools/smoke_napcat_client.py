@@ -173,6 +173,8 @@ def main() -> int:
             def log_message(self, *args) -> None:
                 pass
             def do_POST(self) -> None:
+                # 先读完请求，避免 Windows 在响应送达前因未读的请求体重置连接。
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 raw = b"not-json"
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))

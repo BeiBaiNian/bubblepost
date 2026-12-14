@@ -11,9 +11,11 @@ import json
 import re
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .brain import read_text
 from .config import Config
 from .conversation import chat_key
 
@@ -77,7 +79,10 @@ def normalize(raw: Any, strict: bool = False) -> dict[str, Any]:
         if not isinstance(item, dict):
             continue
         qq = _clean(item.get("qq"), 20)
-        role = _clean(item.get("role"), 12)
+        role = _clean(item.get("role"), 13)
+        if strict and len(role) > 12:
+            raise SocialError("家人称呼最多 12 个字")
+        role = role[:12]
         if not qq and not role and not _clean(item.get("note"), 1):
             continue  # 完全空白的行
         if not _QQ.fullmatch(qq):
@@ -150,13 +155,13 @@ def normalize(raw: Any, strict: bool = False) -> dict[str, Any]:
         blocked_ids.add(qq)
         blocked.append({"qq": qq, "note": _clean(item.get("note"), 60)})
     return {
-        "version": 1,
+        "version": 2,
         "members": members,
         "groups": groups,
         "blocked": blocked,
         "restrict_groups": _flag(raw.get("restrict_groups", False)),
         "default_mode": raw.get("default_mode") if raw.get("default_mode") in MODES else "at_only",
-        "family_note": _clean(raw.get("family_note"), 3000),
+        "family_note": str(raw.get("family_note") or "").replace("\r", "").strip(),
         "learned_imported": _flag(raw.get("learned_imported", False)),
     }
 
@@ -176,12 +181,16 @@ def seed_from_config(cfg: Config) -> dict[str, Any]:
     allow = tuple(getattr(cfg, "group_allow_ids", ()) or ())
     reply_all = tuple(getattr(cfg, "group_reply_all_ids", ()) or ())
     require_at = bool(getattr(cfg, "group_require_at", True))
-    ids = list(dict.fromkeys(allow + reply_all))
+    # 免 @ 是白名单内的回复策略，不能借此放行额外群号。
+    ids = list(dict.fromkeys(allow or reply_all))
     chance = float(getattr(cfg, "group_proactive_chance", 0.4))
     privates = sum(1 for m in members if m["proactive"])
     group_weight = 1.0
     if 0 < chance < 1 and privates and ids:
         group_weight = round(chance / (1 - chance) * privates / len(ids), 2) or 0.01
+    elif chance >= 1 and ids and cfg.group_enabled and cfg.onebot_group_reply:
+        for member in members:
+            member["proactive"] = False
     groups = []
     for gid in ids:
         free = gid in reply_all or not require_at
@@ -193,6 +202,7 @@ def seed_from_config(cfg: Config) -> dict[str, Any]:
         })
     return normalize({
         "members": members, "groups": groups, "blocked": [],
+        "family_note": read_text(cfg.family_file),
         "restrict_groups": bool(allow),
         "default_mode": "at_only" if require_at else "free",
     })
@@ -207,6 +217,7 @@ class SocialConfig:
         self._lock = threading.RLock()
         self._data: dict[str, Any] | None = None
         self._loaded_at = 0.0
+        self._customized = False
         self._fingerprint_seen: tuple = ()
         # 适配器注入：目前已观察到的群号（供面板「发现的群」一键加入）
         self.discovered: Callable[[], list[str]] | None = None
@@ -217,7 +228,7 @@ class SocialConfig:
         return (tuple((getattr(c, "family", None) or {}).items()), tuple(getattr(c, "owner_ids", ()) or ()),
                 tuple(getattr(c, "group_allow_ids", ()) or ()), tuple(getattr(c, "group_reply_all_ids", ()) or ()),
                 getattr(c, "group_require_at", True), getattr(c, "group_reply_chance", 0.7),
-                getattr(c, "group_cooldown", 6), getattr(c, "group_proactive_chance", 0.4))
+                getattr(c, "group_cooldown", 6), getattr(c, "group_proactive_chance", 0.4), c.family_file)
 
     def data(self) -> dict[str, Any]:
         with self._lock:
@@ -226,20 +237,24 @@ class SocialConfig:
             if (self._data is not None and now - self._loaded_at < CACHE_SECONDS
                     and fingerprint == self._fingerprint_seen):
                 return self._data
-            self._fingerprint_seen = fingerprint
-            raw = ""
-            if self.store is not None:
-                try:
-                    raw = self.store.state_value(STATE_KEY)
-                except Exception:
-                    raw = ""
-            parsed: Any = None
+        # 业务事务中也会查权限。缓存未命中和面板写入时统一先拿存储锁，避免相互等待。
+        with (self.store._lock if self.store is not None else nullcontext()), self._lock:
+            # 读取失败不能当成未配置，否则会悄悄放行已屏蔽账号、恢复已撤销的权限。
+            raw = self.store.state_value(STATE_KEY) if self.store is not None else ""
             if raw:
-                try:
-                    parsed = json.loads(raw)
-                except (TypeError, ValueError):
-                    parsed = None
-            self._data = normalize(parsed) if isinstance(parsed, dict) else seed_from_config(self.cfg)
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise SocialError("社交配置无法读取")
+                data = normalize(parsed)
+                # 旧面板只保存了补充说明。首次升级合并文件内容，之后以面板为准。
+                if parsed.get("version", 1) == 1:
+                    parts = (read_text(self.cfg.family_file), data["family_note"])
+                    data["family_note"] = "\n\n".join(part for part in parts if part)
+            else:
+                data = seed_from_config(self.cfg)
+            self._data = data
+            self._customized = bool(raw)
+            self._fingerprint_seen = fingerprint
             self._loaded_at = now
             return self._data
 
@@ -247,31 +262,30 @@ class SocialConfig:
         return copy.deepcopy(self.data())
 
     def is_customized(self) -> bool:
-        try:
-            return bool(self.store.state_value(STATE_KEY))
-        except Exception:
-            return False
+        self.data()
+        return self._customized
 
     def save(self, raw: Any) -> dict[str, Any]:
         """严格校验后持久化。保存后下一条消息即生效。"""
         data = normalize(raw, strict=True)
         data["learned_imported"] = True
-        self.store.set_state({STATE_KEY: json.dumps(data, ensure_ascii=False)})
-        with self._lock:
+        with self.store._lock, self._lock:
+            self.store.set_state({STATE_KEY: json.dumps(data, ensure_ascii=False)})
             self._data = data
+            self._customized = True
+            self._fingerprint_seen = self._fingerprint()
             self._loaded_at = time.monotonic()
         return copy.deepcopy(data)
 
     def reset(self) -> None:
-        with self.store._lock, self.store.db:
+        with self.store.atomic(), self._lock:
             self.store.db.execute("DELETE FROM state WHERE key=?", (STATE_KEY,))
-        with self._lock:
             self._data = None
 
     def import_learned_groups(self, group_ids: list[str]) -> None:
         """一次性把适配器历史上见过的群并进主动目标池，保证升级后主动群聊不丢。"""
         data = self.snapshot()
-        if data["learned_imported"] or self.store is None:
+        if data["learned_imported"] or data["restrict_groups"] or self.store is None:
             return
         known = {g["id"] for g in data["groups"]}
         chance = float(getattr(self.cfg, "group_proactive_chance", 0.4))
@@ -285,12 +299,9 @@ class SocialConfig:
                 added = True
         if not added:
             return
-        data["learned_imported"] = True
-        data = normalize(data)
-        self.store.set_state({STATE_KEY: json.dumps(data, ensure_ascii=False)})
-        with self._lock:
-            self._data = data
-            self._loaded_at = time.monotonic()
+        with self.store.atomic():
+            if not self.store.state_value(STATE_KEY):
+                self.save(data)
 
     # ---------------- 家人 ----------------
     def members(self) -> list[dict[str, Any]]:
@@ -314,8 +325,10 @@ class SocialConfig:
 
     def dm_allowed(self, qq: Any) -> bool:
         qq = str(qq or "")
+        if self.is_blocked(qq):
+            return False
         members = self.members()
-        if members:
+        if members or self.is_customized():
             member = self.member(qq)
             return bool(member and member["dm"])
         owners = tuple(getattr(self.cfg, "owner_ids", ()) or ())
@@ -325,11 +338,8 @@ class SocialConfig:
         return str(qq or "") in self.owner_qqs()
 
     def owner_qqs(self) -> tuple[str, ...]:
-        admins = tuple(m["qq"] for m in self.members() if m["admin"])
-        if admins:
-            return admins
-        if self.members():
-            return ()
+        if self.members() or self.is_customized():
+            return tuple(m["qq"] for m in self.members() if m["admin"] and not self.is_blocked(m["qq"]))
         return tuple(getattr(self.cfg, "owner_ids", ()) or ())
 
     def primary_owner(self) -> str:
@@ -371,15 +381,17 @@ class SocialConfig:
     # ---------------- 主动搭话目标池 ----------------
     def proactive_targets(self, route: str) -> list[Target]:
         out: list[Target] = []
-        for m in self.members():
-            if m["proactive"] and m["dm"] and m["weight"] > 0:
+        data = self.data()
+        blocked = {b["qq"] for b in data["blocked"]}
+        for m in data["members"]:
+            if m["proactive"] and m["dm"] and m["weight"] > 0 and m["qq"] not in blocked:
                 try:
                     conv = chat_key(route, "private", m["qq"])
                 except ValueError:
                     continue
                 out.append(Target(conv, "private", m["qq"], m["role"] or m["qq"], m["role"], m["note"], m["weight"]))
         if getattr(self.cfg, "group_enabled", True) and getattr(self.cfg, "onebot_group_reply", True):
-            for g in self.data()["groups"]:
+            for g in data["groups"]:
                 if g["proactive"] and g["mode"] != "silent" and g["weight"] > 0:
                     try:
                         conv = chat_key(route, "group", g["id"])

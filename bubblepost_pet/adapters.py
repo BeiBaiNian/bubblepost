@@ -13,7 +13,6 @@ import base64
 import hashlib
 import hmac
 import json
-import math
 import os
 import random
 import re
@@ -33,7 +32,7 @@ from .config import Config
 from .conversation import chat_key, chat_route, target_peer
 from .content import ContentError, canonicalize_url, extract_urls
 from .delivery import DeliveryUnknown
-from .humanlike import ActivityLog, MAX_DEBOUNCE_TOTAL, debounce_delay
+from .humanlike import ActivityLog, MAX_DEBOUNCE_TOTAL, debounce_delay, message_time, role_pattern
 from .inbox import InboxBusy
 from .life import Pet, ReplySuperseded
 from .social import SocialConfig
@@ -110,6 +109,10 @@ def _command(text: str) -> str:
     """'/stats@bot 参数' -> '/stats'"""
     head = (text or "").strip().split(" ", 1)[0]
     return head.split("@", 1)[0].lower()
+
+
+def _sender(event: dict) -> str:
+    return str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
 
 
 class ConsoleAdapter:
@@ -338,7 +341,7 @@ class OneBotAdapter:
         return self.pet.social if self.pet is not None else self._seed_social
 
     def owner_conv(self) -> str:
-        user = self._soc().primary_owner() or self.private_target.get("user_id")
+        user = self._soc().primary_owner()
         return chat_key(self.delivery_route(), "private", user) if self.self_id and user else ""
 
     async def verify_route(self, route: str) -> bool:
@@ -360,19 +363,14 @@ class OneBotAdapter:
         self.nickname = ""
         self.private_target: dict[str, Any] = {}
         self.group_targets: dict[str, Any] = {}
-        self.reply_ctx: dict[str, Any] | None = None
-        self.reply_ctx_at = 0.0
-        self._cached_target: dict[str, Any] | None = None
-        self._cached_at = 0.0
         self._targets_loaded = False
         self._accept_lock = threading.RLock()
         self._recovered: set[str] = set()
         self._last_group_reply: dict[str, float] = {}
         self._seed_social = SocialConfig(cfg, None)
-        # 拟人化：会话活动流水（引用判定）、回执的引用目标、链接原消息
         self.activity = ActivityLog()
-        self._reply_meta: dict[int, tuple[str, bool]] = {}
-        self._link_origin: dict[str, tuple[str, float]] = {}
+        self._group_turn: dict[str, tuple[str, int, bool]] = {}
+        self._arrivals: dict[str, asyncio.Event] = {}
 
     # ---- 目标持久化：重启后还能主动说话 ----
     def _target_path(self) -> str:
@@ -452,57 +450,28 @@ class OneBotAdapter:
         except OSError:
             pass
 
-    # ---- 目标选择：回复走上下文，主动说话随机挑 ----
-    def _pick_target(self) -> dict[str, Any] | None:
-        # 面板「家庭与社交」里勾选了主动搜话的家人私聊 / 群：按权重抽一个
-        if self.self_id:
-            picked = self._soc().pick_target(self.delivery_route())
-            if picked is not None:
-                if picked.scene == "group":
-                    return {"type": "group", "group_id": int(picked.peer)}
-                return {"type": "private", "user_id": int(picked.peer)}
-        groups = self.group_targets if self.cfg.group_enabled else {}
-        if groups and random.random() < self.cfg.group_proactive_chance:
-            gid = random.choice(list(groups))
-            return {"type": "group", "group_id": groups[gid].get("group_id", gid)}
-        if self.private_target:
-            return {"type": "private", **self.private_target}
-        if groups:
-            gid = random.choice(list(groups))
-            return {"type": "group", "group_id": groups[gid].get("group_id", gid)}
-        return None
-
-    def _active_target(self) -> dict[str, Any] | None:
-        """同一次回复 + 表情包 + 记忆记账必须打到同一个目标，所以缓存 20 秒。"""
-        now = time.time()
-        if not self._targets_loaded:
-            self._load_target()
-        if self.reply_ctx and now - self.reply_ctx_at < 30:
-            return self.reply_ctx
-        if self._cached_target and now - self._cached_at < 20:
-            return self._cached_target
-        target = self._pick_target()
-        self._cached_target, self._cached_at = target, now
-        return target
-
     def peek_target_conv(self) -> str:
-        """下一句会发到哪个会话；主动消息据此记账，避免串到别的会话。"""
+        """被动回复显式指定会话。主动消息只从启用的目标中抽取，不回退到最近联系人。"""
         with self._accept_lock:
-            target = self._active_target()
-            if target and self.self_id:
-                if target.get("type") == "group":
-                    return chat_key(self.delivery_route(), "group", target["group_id"])
-                if target.get("user_id"):
-                    return chat_key(self.delivery_route(), "private", target["user_id"])
-        return ""
+            if not self.self_id:
+                return ""
+            if not self._targets_loaded:
+                self._load_target()
+            penalties = self.pet.pending_penalties() if self.pet else {}
+            target = self._soc().pick_target(self.delivery_route(), penalized=penalties)
+            return target.conv if target else ""
 
     async def _post(self, target: dict[str, Any], message: Any) -> bool:
         if target.get("type") == "group":
-            if not self.cfg.onebot_group_reply:
+            policy = self._soc().group_policy(target["group_id"])
+            if (not self.cfg.onebot_group_reply or not self.cfg.group_enabled
+                    or not policy["allowed"] or policy["mode"] == "silent"):
                 _onebot_log("skipped", reason="group_reply_disabled")
                 return False
             action, dest = "send_group_msg", "group_id"
         elif target.get("type") == "private" and target.get("user_id"):
+            if not self._soc().dm_allowed(target["user_id"]) and not self._soc().is_admin(target["user_id"]):
+                return False
             action, dest = "send_private_msg", "user_id"
         else:
             _onebot_log("skipped", reason="invalid_target")
@@ -533,7 +502,7 @@ class OneBotAdapter:
         return None
 
     async def send_to_conv(self, text: str, conv: str, *, allow_at: bool = True,
-                           reply_to: str = "", speaker_qq: str = "") -> bool:
+                           reply_to: str = "", speaker_qq: str = "", speaker_names: tuple[str, ...] = ()) -> bool:
         """后台任务专用显式路由；无效目标宁可失败，也不回退到最近群聊。
 
         allow_at：群里是否把 @称呼 转成真 @（自言自语不转）；speaker_qq：正在接话的那个人，不对他 @；
@@ -545,12 +514,13 @@ class OneBotAdapter:
             _onebot_log("skipped", reason="invalid_conversation")
             return False
         scene = str(target["type"])
-        reply_to = reply_to if str(reply_to).isdigit() else ""
-        message = self._msg(text, scene=scene, speaker_qq=speaker_qq, allow_at=allow_at, reply_to=reply_to)
+        reply_to = str(reply_to) if re.fullmatch(r"[0-9]+", str(reply_to)) else ""
+        message = self._msg(text, scene=scene, speaker_qq=speaker_qq, speaker_names=speaker_names,
+                            allow_at=allow_at, reply_to=reply_to)
         ok = await self._post(target, message)
         if not ok and reply_to:
             _onebot_log("quote_fallback")
-            ok = await self._post(target, self._msg(text, scene=scene, speaker_qq=speaker_qq, allow_at=allow_at))
+            ok = await self._post(target, message[1:])
         if ok:
             self.activity.record(conv, "out")
         return ok
@@ -558,7 +528,7 @@ class OneBotAdapter:
     async def send(self, text: str) -> None:
         conv = self.peek_target_conv()
         if not conv:
-            print("[onebot] 还没有对话目标，先私聊它一句", flush=True)
+            print("[onebot] 没有可主动搭话的会话，请检查「家庭与社交」中的主动名单及冷却状态。", flush=True)
             return
         await self.send_to_conv(text, conv)
 
@@ -581,46 +551,59 @@ class OneBotAdapter:
         return ok
 
     def _msg(self, text: str, *, scene: str = "group", speaker_qq: str = "",
-             allow_at: bool = True, reply_to: str = "") -> Any:
+             speaker_names: tuple[str, ...] = (), allow_at: bool = True, reply_to: str = "") -> Any:
         """把 [face:14] 和 @称呼 转成 QQ 原生段，并按拟人规则处理 @ 与引用。
 
         - 私聊永不 @：模型写的 @爸爸 一律清成自然的「爸爸」；
         - 群里 allow_at=False（自言自语）同样不 @；
         - 群里接话：对正在说话的人（speaker_qq）不 @（句首的直接剥掉），只对被带到的第三人生成真 @。
         """
-        family = self._soc().family_map()
+        soc = self._soc()
+        family = soc.family_map()
         names = {role: qq for qq, role in family.items()}
         at_enabled = scene == "group" and allow_at
-        if names:
-            if at_enabled:
-                spk = family.get(str(speaker_qq or ""))
-                if spk:
-                    stripped = re.sub(rf"^\s*@{re.escape(spk)}[\s,，、:：~～]*", "", text)
-                    text = (stripped if stripped.strip() else spk).replace("@" + spk, spk)
-            else:
-                for role in sorted(names, key=len, reverse=True):
-                    text = text.replace("@" + role, role)
-        alts = ["\\[face:\\d+\\]"]
-        if names and at_enabled:
-            alts.append("@" + "|@".join(re.escape(n) for n in sorted(names, key=len, reverse=True)))
-        parts = re.split("(" + "|".join(alts) + ")", text)
+        speaker = str(speaker_qq or "")
+        if speaker:
+            names[speaker] = speaker
+            for name in speaker_names:
+                if name:
+                    names.setdefault(name, speaker)
+        if not at_enabled:
+            for qq in family:
+                names.setdefault(qq, qq)
+        pattern = role_pattern(names)
+        if pattern:
+            if at_enabled and speaker:
+                start = re.match(rf"^\s*@({pattern})[\s,，、:：~～]*", text)
+                if start and names[start[1]] == speaker:
+                    text = text[start.end():].strip() or family.get(speaker, "我在呢")
+
+            def clean_at(match: re.Match) -> str:
+                qq = names[match[1]]
+                if at_enabled and qq != speaker and not soc.is_blocked(qq):
+                    return match[0]
+                return family.get(qq, match[1])
+
+            text = re.sub(rf"@({pattern})", clean_at, text)
+        tokens = r"\[face:\d+\]" + (rf"|@(?:{pattern})" if at_enabled and pattern else "")
+        parts = re.split(f"({tokens})", text)
         segs: list[dict[str, Any]] = []
         for part in parts:
             if not part:
                 continue
-            if part.startswith("[face:"):
-                segs.append({"type": "face", "data": {"id": FACE_RE.match(part).group(1)}})
-            elif part.startswith("@") and names.get(part[1:]):
+            if face := FACE_RE.fullmatch(part):
+                segs.append({"type": "face", "data": {"id": face[1]}})
+            elif at_enabled and part.startswith("@") and names.get(part[1:]):
                 segs.append({"type": "at", "data": {"qq": names[part[1:]]}})
             elif segs and segs[-1]["type"] == "text":
                 segs[-1]["data"]["text"] += part
             else:
                 segs.append({"type": "text", "data": {"text": part}})
-        if reply_to and str(reply_to).isdigit():
+        if reply_to and re.fullmatch(r"[0-9]+", str(reply_to)):
             segs.insert(0, {"type": "reply", "data": {"id": str(reply_to)}})
         if not segs:
             return text
-        if all(seg["type"] == "text" for seg in segs):
+        if "[CQ:" not in text and all(seg["type"] == "text" for seg in segs):
             return "".join(seg["data"]["text"] for seg in segs)
         return segs
 
@@ -769,46 +752,52 @@ class OneBotAdapter:
         """Called under the acceptance lock, before the HTTP acknowledgement."""
         account = str(event.get("self_id") or self.self_id or "")
         group = event.get("group_id")
-        user = str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
+        user = _sender(event)
         upstream = event.get("message_id")
         if not account or not user or upstream is None or not str(upstream).strip():
             return event, "missing_identity"
         if (not account.isascii() or not account.isdigit() or not user.isascii() or not user.isdigit()
                 or (group and not re.fullmatch(r"[0-9]+", str(group)))):
             return event, "missing_identity"
+        soc = self._soc()
+        if soc.is_blocked(user):
+            return event, "blocked"  # 屏蔽名单：不记录、不回执、不调模型
         if account != self.self_id and (not self._fetch_self() or account != self.self_id):
             raise InboxBusy("account_changed")
-        soc = self._soc()
-        if user != account and soc.is_blocked(user):
-            return event, "blocked"  # 屏蔽名单：不记录、不回执、不调模型
+        if user == account:
+            return event, "self_message"
         if not group and not soc.dm_allowed(user):
             return event, "owner_not_allowed"
+        assert self.pet is not None
         text, at_me, _, _, _ = self._parse(event.get("message"))
         if group:
-            if not self.cfg.group_enabled:
+            if not self.cfg.group_enabled or not self.cfg.onebot_group_reply:
                 return event, "group_disabled"
             policy = soc.group_policy(group)
             if not policy["allowed"]:
                 return event, "group_not_allowed"
-            if user == account:
-                return event, "self_message"
             gid = str(group)
             group_conv = chat_key("onebot:" + account, "group", gid)
+            last_sender, last_receipt, addressed = self._group_turn.get(gid, ("", 0, False))
+            # 仅 @ 群里允许同一人补全刚才的 @ 提问。后文不能独立触发回复。
+            continuing = (last_sender == user and (policy["mode"] == "free" or addressed)
+                          and (self._debounce_on() or group_conv in self._arrivals)
+                          and not text.startswith("/") and self.pet.inbox.collecting(last_receipt))
             skipped = None
             if policy["mode"] == "silent":
                 skipped = "group_silent"
-            elif not at_me:
+            elif not at_me and not continuing:
                 if policy["mode"] != "free":
                     skipped = "require_at"
-                elif random.random() > policy["chance"]:
+                elif random.random() >= policy["chance"]:
                     skipped = "group_chance"
                 elif time.time() - self._last_group_reply.get(gid, 0) < policy["cooldown"]:
                     skipped = "group_cooldown"
             if skipped:
                 # 不回的群消息也要计入活动流水：之后回复时才知道「中间有人插话」
-                self.activity.record(group_conv, "in", user, str(upstream))
+                self.activity.record(group_conv, "in", user, str(upstream), ts=message_time(event))
                 return event, skipped
-        assert self.pet is not None
+            event = dict(event, _at_me=at_me, _coalesced=False)
         if account not in self._recovered:
             self.pet.inbox.recover(account)
             self._recovered.add(account)
@@ -821,9 +810,15 @@ class OneBotAdapter:
                 continue
         receipt, new = self.pet.inbox.accept(account, conv, str(upstream), event, reading_urls=urls)
         if new:
-            self.activity.record(conv, "in", user, str(upstream))
-        if group and new:
-            self._last_group_reply[str(group)] = time.time()
+            self.activity.record(conv, "in", user, str(upstream), ts=message_time(event))
+            if group:
+                self._last_group_reply[gid] = time.time()
+                if text.startswith("/"):
+                    self._group_turn.pop(gid, None)
+                else:
+                    self._group_turn[gid] = (user, receipt, at_me or (continuing and addressed))
+            if self.loop and (signal := self._arrivals.get(conv)):
+                self.loop.call_soon_threadsafe(signal.set)
         return dict(event, _receipt=receipt, self_id=account), "" if new else "duplicate"
 
     def _fetch_self(self) -> bool:
@@ -837,7 +832,7 @@ class OneBotAdapter:
             with self._accept_lock:
                 if account != self.self_id:
                     self.private_target, self.group_targets = {}, {}
-                    self.reply_ctx = self._cached_target = None
+                    self._group_turn.clear()
                     self._last_group_reply.clear()
                     self.self_id, self.nickname = account, ""
                     self._load_target()
@@ -913,7 +908,7 @@ class OneBotAdapter:
         message = (data or {}).get("data") or {}
         target = target_peer(conv, self.delivery_route())
         sender = str((message.get("sender") or {}).get("user_id") or "")
-        if not target or not sender or not message.get("message"):
+        if not target or not sender or self._soc().is_blocked(sender) or not message.get("message"):
             return "", [], []
         scene, peer = target
         if scene == "group":
@@ -947,7 +942,6 @@ class OneBotAdapter:
         pet.conv_sender = self.send_to_conv
         pet.image_conv_sender = self.send_image_to_conv
         pet.owner_provider = self.owner_conv
-        pet.origin_provider = self.origin_for
         pet.social.discovered = lambda: sorted(self.group_targets.keys())
         _onebot_log("identity_lookup")
         await asyncio.to_thread(self._fetch_self)
@@ -1013,8 +1007,8 @@ class OneBotAdapter:
                         self.queue.task_done()
                         continue
                     scheduled.add(event["_receipt"])
-                lane = (event.get("self_id"), "group", event["group_id"]) if event.get("group_id") else (
-                    event.get("self_id"), "private", event.get("user_id"))
+                lane = (str(event.get("self_id")), "group", str(event["group_id"])) if event.get("group_id") else (
+                    str(event.get("self_id")), "private", _sender(event))
                 lanes[lane] = asyncio.create_task(process(trace, kind, queued_at, event, lane, lanes.get(lane)))
                 active.add(lanes[lane])
                 lanes[lane].add_done_callback(active.discard)
@@ -1032,15 +1026,15 @@ class OneBotAdapter:
             await asyncio.shield(self.loop.run_in_executor(None, stop_listener))
 
     # ---- 单条消息的解析 / 策略 ----
-    def _policy_reason(self, event: dict[str, Any], account: str) -> str:
+    def _policy_reason(self, event: dict[str, Any], account: str, *, followup: bool = False) -> str:
         """处理时再核一遍屏蔽 / 私聊白名单 / 群策略（面板可能在排队期间改过配置）。"""
         soc = self._soc()
-        user_id = str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
+        user_id = _sender(event)
         group_id = event.get("group_id")
         if user_id and user_id != account and soc.is_blocked(user_id):
             return "blocked"
         if group_id:
-            if not self.cfg.group_enabled:
+            if not self.cfg.group_enabled or not self.cfg.onebot_group_reply:
                 return "group_disabled"
             policy = soc.group_policy(group_id)
             if not policy["allowed"]:
@@ -1049,21 +1043,19 @@ class OneBotAdapter:
                 return "self_message"
             if policy["mode"] == "silent":
                 return "group_silent"
+            text, at_me, *_ = self._parse(event.get("message"))
+            if (policy["mode"] == "at_only" and not at_me and not followup
+                    and not (event.get("_coalesced") and event.get("_at_me"))):
+                return "require_at"
+            if (_command(text) in ("/quota", "/memory") or Pet.is_quota_command(text)) and not soc.is_admin(user_id):
+                return "owner_command"
         elif not soc.dm_allowed(user_id):
             return "owner_not_allowed"
         return ""
 
     async def _digest(self, event: dict[str, Any], conv: str) -> dict[str, Any]:
         """解析一条消息：文本（含引用内容）、图片、视频、是否 @ 我、时间戳。"""
-        message_ts = time.time()
-        try:
-            event_ts = float(event.get("time") or 0)
-            if event_ts > 10_000_000_000:  # 容忍毫秒时间戳
-                event_ts /= 1000
-            if math.isfinite(event_ts) and event_ts > 0:
-                message_ts = event_ts
-        except (TypeError, ValueError, OverflowError):
-            pass
+        message_ts = message_time(event)
         text, at_me, images, videos, reply_id = self._parse(event.get("message"))
         _onebot_log("parsed", scene="group" if event.get("group_id") else "private",
                     at=int(at_me), images=len(images), videos=len(videos))
@@ -1084,53 +1076,52 @@ class OneBotAdapter:
     def _debounce_on(self) -> bool:
         return self.cfg.reply_debounce_short > 0 or self.cfg.reply_debounce_long > 0
 
-    async def _collect_more(self, pet: Pet, account: str, conv: str, user_id: str,
-                            batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """取出同一会话里、同一个人紧接着发来的排队消息；遇到别人的消息就停（顺序不能乱）。"""
-        added: list[dict[str, Any]] = []
-        for item in await asyncio.to_thread(pet.inbox.queued_after, account, conv, batch[-1]["receipt"]):
-            event = item["event"]
-            sender = str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
-            if sender != user_id:
-                break
-            if self._policy_reason(event, account):
-                # 排队期间被屏蔽/策略拦下的后续消息：直接并入结案，不参与回复
-                added.append({"event": event, "receipt": item["id"], "upstream": item["upstream"],
-                              "text": "", "at_me": False, "images": [], "videos": [],
-                              "quoted": False, "ts": time.time(), "dropped": True})
-                continue
-            added.append(await self._digest(event, conv))
-        return added
+    def _can_merge(self, event: dict, user_id: str) -> bool:
+        """只接同一人连续发来的后文，斜杠指令单独处理，不能跨人或跨指令合并。"""
+        return _sender(event) == user_id and not self._parse(event.get("message"))[0].startswith("/")
 
     async def _coalesce(self, pet: Pet, account: str, conv: str, user_id: str,
-                        batch: list[dict[str, Any]]) -> None:
-        """零 Token 的自适应缓冲：按文本特征决定等多久，期间同一人继续发的消息并入同一批。"""
-        started = time.monotonic()
-
-        def delay_for(item: dict[str, Any]) -> float:
-            return debounce_delay(item["text"], bool(item["images"] or item["videos"]),
+                        batch: list[dict[str, Any]], *, wait: float | None = None) -> bool:
+        """用新回执信号唤醒等待，数据库负责顺序与重启恢复。后文到达后重新按句子完整度计时。"""
+        def delay(item: dict[str, Any]) -> float:
+            # 单独的 @ 也是一句呼唤，等对方补上正文。
+            text = item["text"] or ("@" if item["at_me"] else "")
+            return debounce_delay(text, bool(item["images"] or item["videos"]),
                                   self.cfg.reply_debounce_short, self.cfg.reply_debounce_long)
 
-        deadline = time.monotonic() + delay_for(batch[-1])
-        while time.monotonic() < min(deadline, started + MAX_DEBOUNCE_TOTAL):
-            await asyncio.sleep(0.2)
-            more = await self._collect_more(pet, account, conv, user_id, batch)
-            if more:
-                batch.extend(more)
-                live = [m for m in more if not m.get("dropped")]
-                if live:
-                    deadline = time.monotonic() + delay_for(live[-1])
-            elif not await asyncio.to_thread(pet.inbox.queued_after, account, conv, batch[-1]["receipt"]):
-                continue
-            else:
-                break  # 后面排着别人的消息：不再为这个人等下去
+        initial = len(batch)
+        now = time.monotonic()
+        deadline = now + (delay(batch[-1]) if wait is None else wait)
+        limit = now + (wait or 0) + MAX_DEBOUNCE_TOTAL
+        signal = self._arrivals[conv] = asyncio.Event()
+        try:
+            while True:
+                # 先清信号再读队列，读库期间新到的回执仍会唤醒下一轮。
+                signal.clear()
+                more = await asyncio.to_thread(pet.inbox.queued_after, account, conv, batch[-1]["receipt"])
+                for item in more:
+                    event = item["event"]
+                    if not self._can_merge(event, user_id) or self._policy_reason(event, account, followup=True):
+                        return len(batch) > initial
+                    batch.append(await self._digest(event, conv))
+                if more:
+                    deadline = time.monotonic() + delay(batch[-1])
+                remaining = min(deadline, limit) - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(signal.wait(), remaining)
+                except asyncio.TimeoutError:
+                    break
+        finally:
+            self._arrivals.pop(conv, None)
+        return len(batch) > initial
 
     @staticmethod
     def _merge(batch: list[dict[str, Any]]) -> dict[str, Any]:
-        live = [m for m in batch if not m.get("dropped")] or batch[:1]
-        texts = [m["text"] for m in live if m["text"]]
-        images = [u for m in live for u in m["images"]]
-        videos = [u for m in live for u in m["videos"]]
+        texts = [m["text"] for m in batch if m["text"]]
+        images = [u for m in batch for u in m["images"]]
+        videos = [u for m in batch for u in m["videos"]]
         text = "\n".join(texts)
         if not text:
             if images:
@@ -1139,24 +1130,8 @@ class OneBotAdapter:
                 text = "（发来一个视频；视频内容我看不了，只能聊这件事本身）"
             else:
                 text = "（@了你一下，没说话）"
-        last = live[-1]
-        return {"text": text, "images": images, "videos": videos, "at_me": any(m["at_me"] for m in live),
-                "quoted": any(m["quoted"] for m in live), "ts": last["ts"], "upstream": last["upstream"],
-                "has_content": bool(texts or images or videos)}
-
-    async def _hold_for_more(self, pet: Pet, account: str, conv: str, user_id: str,
-                             batch: list[dict[str, Any]], seconds: float) -> bool:
-        """模型判断对方还没说完（[WAIT]）：再挂起一段时间等后文。等到返回 True。"""
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            await asyncio.sleep(0.5)
-            more = await self._collect_more(pet, account, conv, user_id, batch)
-            if more:
-                batch.extend(more)
-                return True
-            if await asyncio.to_thread(pet.inbox.queued_after, account, conv, batch[-1]["receipt"]):
-                return False  # 别人插话了，别再等
-        return False
+        return {"text": text, "images": images, "at_me": any(m["at_me"] for m in batch),
+                "ts": batch[-1]["ts"], "has_content": bool(texts or images or videos)}
 
     async def _handle_message(self, pet: Pet, event: dict[str, Any]) -> str | None:
         """处理一条消息。被策略过滤时返回可记录的固定原因。"""
@@ -1190,24 +1165,21 @@ class OneBotAdapter:
                 return None
             if group_id:
                 self.group_targets[str(group_id)] = {"group_id": group_id, "user_id": user_id}
-                self.reply_ctx = {"type": "group", "group_id": group_id}
             else:
                 self.private_target = {"user_id": user_id}
-                self.reply_ctx = {"type": "private", "user_id": user_id}
             self._save_target()
-            self.reply_ctx_at = time.time()
 
+        pet.acknowledge(conv, str(user_id))
         batch = [first]
-        if self._debounce_on() and not _command(first["text"]).startswith("/"):
+        if self._debounce_on() and not first["text"].startswith("/"):
             await self._coalesce(pet, account, conv, str(user_id), batch)
-        merged = self._merge(batch)
-        text = merged["text"]
+        if reason := self._policy_reason(event, account):
+            return reason
+        text = self._merge(batch)["text"]
         soc = self._soc()
         speaker = soc.role_of(user_id)
 
         cmd = _command(text) if len(batch) == 1 else ""
-        if cmd in ("/quota", "/memory") and scene == "group" and not soc.is_admin(user_id):
-            return "owner_command"
         _onebot_log("reply_start", scene=scene, merged=len(batch))
         reply = None
         if cmd == "/state":
@@ -1234,28 +1206,31 @@ class OneBotAdapter:
                 return None
 
         await self._generate(pet, account, conv, str(user_id), scene, batch, speaker)
-        await self._send_prepared(pet, receipt, account)
+        await self._send_prepared(pet, batch[-1]["receipt"], account)
         return None
 
     async def _generate(self, pet: Pet, account: str, conv: str, user_id: str, scene: str,
                         batch: list[dict[str, Any]], speaker: str) -> None:
-        """生成并提交回复：合并连发、思考中插队重算、[SILENT] / [WAIT] 自主停顿。"""
-        receipt = batch[0]["receipt"]
-        control_on = bool(self.cfg.reply_control)
+        """合并、重算与等待期间都不提交业务副作用，最终仅由最后一条回执发送。"""
+        control_on = self.cfg.reply_control
         waited = False
         nudge = ""
-        supersedes = 0
         while True:
             merged = self._merge(batch)
-            absorbed = tuple(m["receipt"] for m in batch[1:])
-            self._reply_meta[receipt] = (merged["upstream"], merged["quoted"])
-            last_id = batch[-1]["receipt"]
-            check_newer = self._debounce_on() and supersedes < 2
+            receipt = batch[-1]["receipt"]
+            absorbed = tuple(m["receipt"] for m in batch[:-1])
+            if account != self.self_id or self._policy_reason(batch[0]["event"], account):
+                pet.inbox.ignore(receipt, absorbed)
+                return
 
             def newer() -> bool:
-                return any(str((m["event"].get("user_id")
-                                or (m["event"].get("sender") or {}).get("user_id") or "")) == user_id
-                           for m in pet.inbox.queued_after(account, conv, last_id))
+                if account != self.self_id or self._policy_reason(batch[0]["event"], account):
+                    return True
+                if not self._debounce_on():
+                    return False
+                queued = pet.inbox.queued_after(account, conv, receipt)
+                return bool(queued and self._can_merge(queued[0]["event"], user_id)
+                            and not self._policy_reason(queued[0]["event"], account, followup=True))
 
             outcome: dict[str, Any] = {}
             try:
@@ -1263,57 +1238,47 @@ class OneBotAdapter:
                     merged["text"], scene=scene, conv=conv, speaker=speaker,
                     image_urls=merged["images"], message_ts=merged["ts"],
                     request_id=f"onebot:{receipt}", receipt=receipt, absorbed=absorbed,
-                    recheck=newer if check_newer else None, outcome=outcome,
+                    link_parents={url: f"onebot:{m['receipt']}" for m in batch for url in extract_urls(m["text"])},
+                    recheck=newer, outcome=outcome,
                     allow_silent=control_on and merged["has_content"],
                     allow_wait=control_on and not waited and self.cfg.reply_wait_seconds > 0,
                     nudge=nudge, at_me=merged["at_me"], speaker_qq=user_id,
                 )
             except ReplySuperseded:
-                supersedes += 1
-                more = await self._collect_more(pet, account, conv, user_id, batch)
-                batch.extend(more)
+                if account == self.self_id and not self._policy_reason(batch[0]["event"], account):
+                    await self._coalesce(pet, account, conv, user_id, batch, wait=0.0)
+                nudge = ""
                 _onebot_log("superseded", merged=len(batch))
                 continue
-            if outcome.get("control") == "wait":
-                waited = True
-                got = await self._hold_for_more(pet, account, conv, user_id, batch, self.cfg.reply_wait_seconds)
-                nudge = "" if got else "对方刚才话说到一半就停住了，一直没有下文；自然地追问一句或轻轻提醒，别提系统或等待。"
-                continue
-            break
-        # 链接消息：阅读完成后回来汇报时引用它
-        if any(m["text"] and extract_urls(m["text"]) for m in batch):
-            link = next(m for m in reversed(batch) if m["text"] and extract_urls(m["text"]))
-            self._remember_link_origin(conv, link["upstream"])
-
-    def _remember_link_origin(self, conv: str, upstream: str) -> None:
-        if not upstream or not upstream.isdigit():
-            return
-        self._link_origin[conv] = (upstream, time.time())
-        for old in sorted(self._link_origin, key=lambda c: self._link_origin[c][1])[:-200]:
-            del self._link_origin[old]
-
-    def origin_for(self, conv: str) -> str:
-        """阅读任务做完回来汇报时，要引用的那条带链接的原消息（一次性，24 小时内有效）。"""
-        if not self.cfg.reply_quote:
-            return ""
-        found = self._link_origin.pop(conv, None)
-        return found[0] if found and time.time() - found[1] < 86400 else ""
+            if outcome.get("control") != "wait":
+                return
+            waited = True
+            got = await self._coalesce(pet, account, conv, user_id, batch, wait=self.cfg.reply_wait_seconds)
+            nudge = "" if got else "对方刚才话说到一半就停住了，一直没有下文。请自然地追问一句，别提系统或等待。"
 
     async def _send_prepared(self, pet: Pet, receipt: int, account: str) -> None:
-        if self.self_id != account or not await self.verify_route("onebot:" + account):
-            return
         meta = pet.inbox.delivery_meta(receipt)
+        if not meta or self.self_id != account or not await self.verify_route("onebot:" + account):
+            return
+        event = meta["event"]
+        if self._policy_reason(event, account):
+            pet.inbox.discard_prepared(receipt)
+            return
         output = pet.inbox.claim_send(receipt, account)
         if output is None:
-            self._reply_meta.pop(receipt, None)
             return
-        upstream, quoted = self._reply_meta.pop(receipt, (str(meta.get("upstream") or ""), False))
-        event = meta.get("event") or {}
-        speaker_qq = str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
+        upstream = meta["upstream"]
+        quoted = bool(event.get("_coalesced") or self._parse(event.get("message"))[4])
+        speaker_qq = _sender(event)
         options: dict[str, Any] = {}
         if output["conv"].startswith("group:") and speaker_qq:
             options["speaker_qq"] = speaker_qq
-        if self.cfg.reply_quote and self.activity.should_quote(output["conv"], upstream, quoted=quoted):
+            sender = event.get("sender") or {}
+            names = tuple(str(sender[k]).strip() for k in ("card", "nickname") if sender.get(k))
+            if names:
+                options["speaker_names"] = names
+        if self.cfg.reply_quote and self.activity.should_quote(
+                output["conv"], upstream, quoted=quoted, original_ts=message_time(event, meta["received_at"])):
             options["reply_to"] = upstream
         try:
             sent = await self.send_to_conv(output["reply"], output["conv"], **options)

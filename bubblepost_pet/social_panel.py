@@ -5,11 +5,9 @@
 from __future__ import annotations
 
 import html
-import os
 import urllib.parse
 from typing import Any
 
-from .brain import read_text
 from .social import MODE_LABELS, MODES, PRESET_ROLES, SocialConfig
 
 
@@ -103,7 +101,7 @@ def _member_card(idx: int | str, m: dict[str, Any], *, template: bool = False) -
     qq = "" if template else m.get("qq", "")
     role = "" if template else m.get("role", "")
     note = "" if template else m.get("note", "")
-    weight = "1" if template else f"{float(m.get('weight', 1.0)):g}"
+    weight = "1" if template else m.get("weight", 1)
     dm = "checked" if (True if template else m.get("dm", True)) else ""
     pro = "checked" if (True if template else m.get("proactive", True)) else ""
     adm = "checked" if (False if template else m.get("admin", False)) else ""
@@ -112,13 +110,13 @@ def _member_card(idx: int | str, m: dict[str, Any], *, template: bool = False) -
   <input type="hidden" name="member_row" value="{_esc(rk)}">
   <div class="social-row-grid">
     <label class="social-field"><span>QQ 号</span>
-      <input type="text" name="member_qq" value="{_esc(qq)}" placeholder="例如 2930210286" inputmode="numeric" data-pool-qq>
+      <input type="text" name="member_qq" value="{_esc(qq)}" placeholder="请输入 QQ 号" inputmode="numeric" data-pool-qq>
     </label>
     <label class="social-field"><span>角色称呼（唯一，用于 @转换）</span>
-      <input type="text" name="member_role" list="preset-roles" value="{_esc(role)}" placeholder="如 爸爸 / 妈妈 / 奶奶" data-pool-label>
+      <input type="text" name="member_role" list="preset-roles" value="{_esc(role)}" maxlength="12" placeholder="如 爸爸 / 妈妈 / 奶奶" data-pool-label>
     </label>
     <label class="social-field"><span>主动搭话权重</span>
-      <input type="number" name="member_weight" value="{_esc(weight)}" min="0" max="1000" step="0.1" data-pool-weight>
+      <input type="number" name="member_weight" value="{_esc(weight)}" min="0" max="1000" step="any" data-pool-weight>
     </label>
     <div class="social-switches">
       <label class="social-check"><input type="checkbox" name="member_dm" value="{_esc(rk)}" {dm} data-pool-dm><span>允许私聊互动</span></label>
@@ -141,9 +139,9 @@ def _group_card(idx: int | str, g: dict[str, Any], *, template: bool = False) ->
     gid = "" if template else g.get("id", "")
     name = "" if template else g.get("name", "")
     mode = "at_only" if template else g.get("mode", "at_only")
-    chance = "0.7" if template else f"{float(g.get('chance', 0.7)):g}"
-    cooldown = "6" if template else str(int(g.get("cooldown", 6)))
-    weight = "1" if template else f"{float(g.get('weight', 1.0)):g}"
+    chance = "0.7" if template else g.get("chance", 0.7)
+    cooldown = "6" if template else g.get("cooldown", 6)
+    weight = "1" if template else g.get("weight", 1)
     pro = "checked" if (False if template else g.get("proactive", False)) else ""
     mode_opts = "".join(
         f"<option value='{m}' {'selected' if m == mode else ''}>{_esc(MODE_LABELS[m])}</option>"
@@ -154,7 +152,7 @@ def _group_card(idx: int | str, g: dict[str, Any], *, template: bool = False) ->
   <input type="hidden" name="group_row" value="{_esc(rk)}">
   <div class="social-row-grid">
     <label class="social-field"><span>群号</span>
-      <input type="text" name="group_id" value="{_esc(gid)}" placeholder="例如 1097298688" inputmode="numeric" data-pool-qq>
+      <input type="text" name="group_id" value="{_esc(gid)}" placeholder="请输入群号" inputmode="numeric" data-pool-qq>
     </label>
     <label class="social-field"><span>群名称备注</span>
       <input type="text" name="group_name" value="{_esc(name)}" placeholder="如 赛博小家" data-pool-label>
@@ -163,13 +161,13 @@ def _group_card(idx: int | str, g: dict[str, Any], *, template: bool = False) ->
       <select name="group_mode" data-pool-mode>{mode_opts}</select>
     </label>
     <label class="social-field"><span>免 @ 接话概率 (0~1)</span>
-      <input type="number" name="group_chance" value="{_esc(chance)}" min="0" max="1" step="0.05">
+      <input type="number" name="group_chance" value="{_esc(chance)}" min="0" max="1" step="any">
     </label>
     <label class="social-field"><span>同群冷却（秒）</span>
       <input type="number" name="group_cooldown" value="{_esc(cooldown)}" min="0" max="3600" step="1">
     </label>
     <label class="social-field"><span>主动搭话权重</span>
-      <input type="number" name="group_weight" value="{_esc(weight)}" min="0" max="1000" step="0.1" data-pool-weight>
+      <input type="number" name="group_weight" value="{_esc(weight)}" min="0" max="1000" step="any" data-pool-weight>
     </label>
     <div class="social-switches social-span-full">
       <label class="social-check"><input type="checkbox" name="group_proactive" value="{_esc(rk)}" {pro} data-pool-pro><span>允许群内主动说话 / 自言自语</span></label>
@@ -247,15 +245,8 @@ def render_social_page(social: SocialConfig, token: str, csrf: str, *,
         for m in MODES
     )
 
-    family_file = getattr(social.cfg, "family_file", "") or "data/family.md"
-    file_bg = read_text(family_file) if os.path.isfile(family_file) else ""
-    file_ref = ""
-    if file_bg:
-        file_ref = (
-            f"<details class='ref-box' style='margin-top:12px'>"
-            f"<summary>当前 {_esc(family_file)} 文件内容（只读，与下方补充说明共同注入提示词）</summary>"
-            f"<pre>{_esc(file_bg)}</pre></details>"
-        )
+    groups_enabled = social.cfg.group_enabled and social.cfg.onebot_group_reply
+    group_warning = "" if groups_enabled else "<p class='muted'>群聊总开关已关闭，群聊暂不参与主动搭话。</p>"
 
     flash_box = f"<div class='flash' role='status'>{_esc(flash)}</div>" if flash else ""
     error_box = f"<div class='flash social-flash-error' role='alert'>{_esc(error)}</div>" if error else ""
@@ -264,12 +255,12 @@ def render_social_page(social: SocialConfig, token: str, csrf: str, *,
 {flash_box}{error_box}{role_datalist}
 <div class="card">
   <div class="card-title">主动发送目标池与比例预览</div>
-  <p>{badge}</p>
-  <p class="muted" style="margin:8px 0 14px">每次触发自主搭话时，只从下方已启用主动搭话的家人私聊与群聊中按权重抽取（未回复冷静期内自动降权避让），并将具体目标身份与专属记忆传入大脑。</p>
+  <p>{badge}</p>{group_warning}
+  <p class="muted" style="margin:8px 0 14px">小鱼按权重选择主动聊天的对象。屏蔽账号不参与，等待对方回复期间会暂时跳过该会话。名单为空时暂停主动发言。</p>
   <div id="social-pool-preview" class="social-pool-grid">{pool_items}</div>
 </div>
 
-<form method="post" action="/social?{q}" id="social-form" data-social-form>
+<form method="post" action="/social?{q}" id="social-form" data-social-form data-groups-enabled="{int(groups_enabled)}">
 <input type="hidden" name="csrf" value="{_esc(csrf)}">
 
 <div class="card">
@@ -278,13 +269,13 @@ def render_social_page(social: SocialConfig, token: str, csrf: str, *,
     <span class="spacer"></span>
     <button type="button" class="btn-outline btn-sm" data-social-add="member">+ 添加家庭成员</button>
   </div>
-  <p class="muted" style="margin-bottom:14px">开启「允许私聊互动」即自动放行私聊白名单；不同成员的「角色称呼」请保持唯一，以便在群里把 <code>@称呼</code> 精准转换为 QQ 原生艾特。</p>
+  <p class="muted" style="margin-bottom:14px">保存后只有开启「允许私聊互动」的成员可以私聊小鱼。每位家人的称呼要唯一，方便小鱼在群里准确 @ 对方。管理员可使用群内敏感指令并接收专属通知。</p>
   <div id="social-members-list" class="social-list">{members_html}</div>
   <label class="social-field" style="margin-top:16px">
-    <span>家庭公共背景与相处总则补充（对话时自动拼入提示词）</span>
-    <textarea name="family_note" rows="4" style="min-height:100px" placeholder="例如：家里的私事只在私聊讲；大家忙的时候自己玩别刷屏...">{_esc(snap.get('family_note', ''))}</textarea>
+    <span>家庭公共背景与相处总则</span>
+    <textarea name="family_note" rows="4" style="min-height:100px" placeholder="家里的私事只在私聊讲，大家忙的时候自己玩。">{_esc(snap.get('family_note', ''))}</textarea>
+    <span class="muted">初始内容来自家庭背景文件。保存后以这里的内容为准，原文件保持不变。</span>
   </label>
-  {file_ref}
 </div>
 
 <div class="card">
@@ -320,7 +311,7 @@ def render_social_page(social: SocialConfig, token: str, csrf: str, *,
 
 <div class="card">
   <div class="card-title">恢复初始配置</div>
-  <p class="muted" style="margin-bottom:12px">清空面板保存的动态社交配置，回退到 <code>.env</code> 中的 <code>FAMILY_ROLES / OWNER_IDS / GROUP_*</code> 初始值。</p>
+  <p class="muted" style="margin-bottom:12px">清空面板保存的社交配置，恢复 <code>.env</code> 和家庭背景文件中的初始值。</p>
   <form method="post" action="/social/reset?{q}" onsubmit="return confirm('确认清空面板社交配置并回退到 .env 默认值？')">
     <input type="hidden" name="csrf" value="{_esc(csrf)}">
     <button type="submit" class="btn-outline">恢复 .env 默认值</button>

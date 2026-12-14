@@ -1833,7 +1833,7 @@ class AdminServer:
                     kind_label = report_kind_names.get(str(report.get("kind")), str(report.get("kind") or "汇报"))
                     report_rows.append(f"""<div class="content-item"><div class="content-item-head"><div><b>{_esc(kind_label)} · {_esc(report.get('period'))}</b><p class="muted">{_esc(report.get('last_error') or '已记录投递状态')}</p></div><span class="chip {'chip-green' if status == 'sent' else ('chip-red' if status in ('failed','unknown') else 'chip-violet')}">{_esc(status_label)}</span></div><div class="content-actions content-item-actions">{''.join(actions)}</div></div>""")
                 flash_html = f"<div class='flash'>{_esc(flash)}</div>" if flash else ""
-                owner_warning = "" if outer.pet.owner_conv() else "<p class='chip chip-red'>尚未发现主人私聊目标：请先配置 OWNER_IDS 或让主人私聊它一句，否则只保存笔记，不发送汇报。</p>"
+                owner_warning = "" if outer.pet.owner_conv() else "<p class='chip chip-red'>暂时没有可用的管理员私聊，当前仅保存笔记。请在「家庭与社交」中设置管理员，并确认 QQ 通道已登录。</p>"
                 receipt = flash_html if params else ""
                 body = f"""{'' if receipt else flash_html}
 <div class="card"><div class="card-title">自主阅读设置</div>

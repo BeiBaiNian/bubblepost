@@ -394,11 +394,11 @@ class Config:
             ),
             group_reply_chance=min(1.0, max(0.0, _float("GROUP_REPLY_CHANCE", 0.7))),
             group_cooldown=max(0, _int("GROUP_COOLDOWN", 6)),
-        reply_debounce_short=min(10.0, max(0.0, _float("REPLY_DEBOUNCE_SHORT", 2.0))),
-        reply_debounce_long=min(20.0, max(0.0, _float("REPLY_DEBOUNCE_LONG", 6.0))),
-        reply_wait_seconds=min(60.0, max(0.0, _float("REPLY_WAIT_SECONDS", 18.0))),
-        reply_control=_bool("REPLY_CONTROL", True),
-        reply_quote=_bool("REPLY_QUOTE", True),
+            reply_debounce_short=min(10.0, max(0.0, _float("REPLY_DEBOUNCE_SHORT", 2.0))),
+            reply_debounce_long=min(20.0, max(0.0, _float("REPLY_DEBOUNCE_LONG", 6.0))),
+            reply_wait_seconds=min(60.0, max(0.0, _float("REPLY_WAIT_SECONDS", 18.0))),
+            reply_control=_bool("REPLY_CONTROL", True),
+            reply_quote=_bool("REPLY_QUOTE", True),
             owner_ids=tuple(
                 x.strip() for x in os.environ.get("OWNER_IDS", "").split(",") if x.strip()
             ),

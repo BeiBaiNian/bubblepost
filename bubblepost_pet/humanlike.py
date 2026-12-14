@@ -4,10 +4,12 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from typing import Any
 
 from .brain import is_direct_question
@@ -17,6 +19,42 @@ MAX_DEBOUNCE_TOTAL = 12.0  # 秒：连发合并最多等多久，防止被一直
 _TRAILING_OPEN = re.compile(r"[,，、…~～]+$|\.{2,}$")
 _LEAD_IN = re.compile(r"(跟你说|告诉你|你猜|听我说|有件事|有个事|有个事儿|说个事|问你个事|你知道吗|那个|就是)[\s,，。!！~～]*$")
 _PUNCT = re.compile(r"[\s,，。.!！?？~～、…]+")
+
+
+def message_time(event: dict, fallback: float | None = None) -> float:
+    """OneBot 原消息时间可用秒或毫秒表示，缺失时按实际接收时间计算。"""
+    try:
+        ts = float(event.get("time") or 0)
+        if ts > 10_000_000_000:
+            ts /= 1000
+        if math.isfinite(ts) and ts > 0:
+            return ts
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return time.time() if fallback is None else fallback
+
+
+def role_pattern(roles: Iterable[str]) -> str:
+    """称呼允许前缀重叠，如「哥」和「哥哥」，优先匹配完整长称呼。"""
+    return "|".join(map(re.escape, sorted(roles, key=len, reverse=True)))
+
+
+def group_call(text: str, mention: str, family: dict[str, str]) -> tuple[str, set[str]]:
+    """只补明确的点名或句首呼唤，正文叙述「妈妈今天…」不触发提醒。"""
+    names = {role: qq for qq, role in family.items()}
+    if not names:
+        return text, set()
+    pattern = role_pattern(names)
+    role = mention.strip().lstrip("@")
+    start = re.match(rf"^({pattern})(?=[\s,，:：！!？?~～、]|$)", text)
+    if role not in names:
+        role = start[1] if start else ""
+    called = set(re.findall(rf"@({pattern})", text))
+    if role and role not in called:
+        leading = re.match(rf"^({pattern})", text)
+        text = "@" + text if leading and leading[1] == role else f"@{role} {text}"
+        called.add(role)
+    return text, {names[name] for name in called}
 
 
 def debounce_delay(text: str, has_media: bool, short: float, long: float) -> float:
@@ -52,21 +90,24 @@ class ActivityLog:
                                       "mid": str(mid or ""), "ts": time.time() if ts is None else ts})
 
     def should_quote(self, conv: str, mid: str, *, quoted: bool = False, now: float | None = None,
+                     original_ts: float | None = None,
                      window: float = QUOTE_WINDOW) -> bool:
         """
         不引用：对方刚发、且到回复之间没有任何别的消息插队、单人顺畅一问一答。
         引用：① 目标消息之后又出现了别的消息（他人、同人连发、小鱼自己刚发）；
               ② 近期有 ≥2 位不同的人在发言；③ 距离原消息已经很久；④ 对方本身就是用引用来提问的。
-        找不到目标消息（重启后丢失流水等）一律不引用，平滑降级。
+        重启后没有流水时，可通过持久回执的时间戳或引用标记判断。
         """
         mid = str(mid or "")
-        if not mid.isdigit():
+        if not mid.isascii() or not mid.isdigit():
             return False
         now = time.time() if now is None else now
         with self._lock:
             items = list(self._items.get(conv, ()))
         index = next((i for i in range(len(items) - 1, -1, -1)
                       if items[i]["kind"] == "in" and items[i]["mid"] == mid), -1)
+        if quoted or (original_ts is not None and now - original_ts > window):
+            return True
         if index < 0:
             return False
         target = items[index]
@@ -75,6 +116,4 @@ class ActivityLog:
         if now - target["ts"] > window:
             return True
         senders = {e["user"] for e in items if e["kind"] == "in" and now - e["ts"] <= window}
-        if len(senders) >= 2:
-            return True
-        return bool(quoted)
+        return len(senders) >= 2

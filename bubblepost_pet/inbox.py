@@ -86,15 +86,40 @@ class MessageInbox:
 
     def ignore(self, receipt: int, absorbed=()) -> None:
         with self.store.atomic():
+            self._promote_last(receipt, absorbed)
             self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',updated_at=? "
                             "WHERE id=? AND status='processing'", (time.time(), receipt))
-            self._absorb(absorbed)
 
-    def _absorb(self, receipts) -> None:
-        """连发合并：被并入同一次回复的前序回执在同一个事务里结案（只动还在排队的）。"""
-        for receipt in receipts or ():
-            self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',updated_at=? "
-                            "WHERE id=? AND status='queued'", (time.time(), int(receipt)))
+    def _promote_last(self, receipt: int, absorbed) -> None:
+        """生成期间保留首条锁住队首。与业务提交一起结清前序，最后一条承载投递和重试。"""
+        if not absorbed:
+            return
+        rows = self.db.execute(
+            "SELECT id,status,payload,work_attempts FROM message_receipt WHERE (account,conv)="
+            "(SELECT account,conv FROM message_receipt WHERE id=?) AND id BETWEEN ? AND ? "
+            "AND status IN ('queued','processing','prepared','sending') ORDER BY id",
+            (receipt, absorbed[0], receipt),
+        ).fetchall()
+        if (tuple(r["id"] for r in rows) != (*absorbed, receipt) or rows[0]["status"] != "processing"
+                or any(r["status"] != "queued" for r in rows[1:])):
+            raise RuntimeError("连发回执已变更，放弃本次合并")
+        sources = dependencies.source_ids(self.db, "message_receipt", absorbed)
+        if sources:
+            dependencies.link(self.db, "message_receipt", receipt, sources)
+        now = time.time()
+        self.db.executemany("UPDATE message_receipt SET status='ignored',payload='{}',updated_at=? WHERE id=?",
+                            [(now, item) for item in absorbed])
+        payload = json.loads(rows[-1]["payload"])
+        payload["_coalesced"] = True
+        payload["_at_me"] = any(json.loads(r["payload"]).get("_at_me") for r in rows)
+        self.db.execute("UPDATE message_receipt SET status='processing',payload=?,work_attempts=?,updated_at=? "
+                        "WHERE id=?", (json.dumps(payload, ensure_ascii=False), rows[0]["work_attempts"], now, receipt))
+
+    def collecting(self, receipt: int) -> bool:
+        """同群连发的后文沿用这轮的触发、概率与冷却判定。"""
+        with self.store._lock:
+            return self.db.execute("SELECT 1 FROM message_receipt WHERE id=? AND status IN ('queued','processing')",
+                                   (receipt,)).fetchone() is not None
 
     def queued_after(self, account: str, conv: str, after: int) -> list[dict]:
         """同一会话里比 after 更新、还在排队的消息（按到达顺序）。"""
@@ -116,24 +141,26 @@ class MessageInbox:
     def delivery_meta(self, receipt: int) -> dict:
         """发送前取回引用/@ 决策需要的原消息信息（发送成功后 payload 会被清空）。"""
         with self.store._lock:
-            row = self.db.execute("SELECT upstream,payload FROM message_receipt WHERE id=?", (receipt,)).fetchone()
+            row = self.db.execute("SELECT upstream,payload,received_at FROM message_receipt "
+                                  "WHERE id=? AND status='prepared'", (receipt,)).fetchone()
         if row is None:
             return {}
         try:
             payload = json.loads(row["payload"])
         except (TypeError, ValueError):
             payload = {}
-        return {"upstream": str(row["upstream"] or ""), "event": payload if isinstance(payload, dict) else {}}
+        return {"upstream": str(row["upstream"] or ""), "event": payload if isinstance(payload, dict) else {},
+                "received_at": row["received_at"]}
 
     def prepare(self, receipt: int, text: str, sticker: str = "", absorbed=()) -> None:
         with self.store.atomic():
+            self._promote_last(receipt, absorbed)
             changed = self.db.execute(
                 "UPDATE message_receipt SET status='prepared',reply=?,sticker=?,updated_at=? "
                 "WHERE id=? AND status='processing'", (text, sticker, time.time(), receipt),
             ).rowcount
             if changed != 1:
                 raise RuntimeError("请求已结束，放弃本次业务变更")
-            self._absorb(absorbed)
             self.store.link_reading("message_receipt", receipt)
             sources = dependencies.source_ids(self.db, "message_receipt", [receipt])
             if sources:
@@ -145,6 +172,12 @@ class MessageInbox:
                     self.db.execute("UPDATE content_dependency SET evidence_generation=? "
                                     "WHERE target='message_receipt' AND record_id=? AND item_id=?",
                                     (generation, str(receipt), item_id))
+
+    def discard_prepared(self, receipt: int) -> None:
+        """排队或重试期间权限被撤销，清空待发内容并释放该会话的队首。"""
+        with self.store.atomic():
+            self.db.execute("UPDATE message_receipt SET status='ignored',payload='{}',reply='',sticker='',"
+                            "updated_at=? WHERE id=? AND status='prepared'", (time.time(), receipt))
 
     def claim_send(self, receipt: int, account: str) -> dict | None:
         with self.store.atomic():

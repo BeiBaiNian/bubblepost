@@ -352,9 +352,10 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
                  speaker: str = "", *, social: Any = None, speaker_qq: str = "",
                  context: str = "") -> str:
     stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
+    owner = speaker if scene == "private" and speaker else cfg.owner_name
     fields = dict(
         name=cfg.pet_name,
-        owner=cfg.owner_name,
+        owner=owner,
         hunger=float(state.get("hunger", 60)),
         energy=float(state.get("energy", 80)),
         mood=float(state.get("mood", 70)),
@@ -365,7 +366,7 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
     )
     custom = load_persona_file(cfg)
     if custom:
-        base = custom.replace("{name}", cfg.pet_name).replace("{owner}", cfg.owner_name)
+        base = custom.replace("{name}", cfg.pet_name).replace("{owner}", owner)
         base += STATE_TMPL.format(**fields)
     else:
         base = PERSONA.format(extra=cfg.persona_extra or "", **fields)
@@ -380,23 +381,21 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
         "也不要模仿「[时间] 某某说：」的消息格式，直接说你要说的话。\n"
     )
     base += SCENE_HINT.get(scene, "")
-    fam = (social.family_map() if social is not None else None) or getattr(cfg, "family", None) or {}
-    share_family = fam and (scene == "private" or getattr(cfg, "family_in_group", True))
-    if share_family:
+    fam = social.family_map() if social is not None else (cfg.family or {})
+    share_family = scene == "private" or cfg.family_in_group
+    if fam and share_family:
         base += "\n你的家人：" + "、".join(fam.values()) + "。说到他们时用这些称呼。\n"
     if speaker:
-        base += f"\n现在正在跟你说话的是「{speaker}」。\n"
-        note = social.note_of(speaker_qq) if social is not None and speaker_qq else ""
+        if not context:
+            base += f"\n现在正在跟你说话的是「{speaker}」。\n"
+        note = social.note_of(speaker_qq) if share_family and social is not None and speaker_qq else ""
         if note:
             base += f"关于「{speaker}」的设定与相处方式：{note}\n"
     if share_family:
-        bg = read_text(getattr(cfg, "family_file", "") or "")
+        bg = social.data()["family_note"] if social is not None else read_text(cfg.family_file)
         if bg:
             base += "\n" + bg + "\n"
-        if social is not None:
-            extra = social.data().get("family_note", "")
-            if extra:
-                base += "\n" + extra + "\n"
+        if scene == "group" and social is not None:
             others = [f"- {m['role']}：{m['note']}" for m in social.members()
                       if m["role"] and m["note"] and m["qq"] != speaker_qq]
             if others:
@@ -411,7 +410,7 @@ def build_system(cfg: Config, state: dict[str, Any], memories: list[str],
             "[sticker:文件名]，系统会把它换成图片发出去。\n"
             "规则：一次最多一个；文件名必须从下面清单里原样抄；拿不准就别加，宁可不发。\n"
             f"你已经发过 {sent} 次，库里 {len(stickers)} 张。\n"
-            "表情包不够用的时候，可以主动开口要：跟爸爸说想要什么画面、什么情绪，"
+            "表情包不够用的时候，可以主动跟对方说想要什么画面、什么情绪，"
             "比如「想要一张生气的」「想要一张睡觉的」。要得具体一点，别泛泛地说「多做点」。\n"
             f"可用表情包：\n{lines}\n"
         )
@@ -449,7 +448,7 @@ def is_direct_question(text: str) -> bool:
         return False
     if "?" in t or "？" in t:
         return True
-    if re.search(r"(吗|呢|么|吧)[\s。.!！~～]*$", t) and len(t) > 2:
+    if re.search(r"(吗|呢|么)[\s。.!！~～]*$", t, re.M) and len(t) >= 2:
         return True
     return bool(re.search(r"是不是|有没有|能不能|可不可以|好不好|行不行|对不对|要不要|为什么|怎么|什么|谁|哪里|哪儿|几点|多少", t))
 
@@ -488,7 +487,8 @@ def build_reply_messages(
 
 def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str, *,
                     scene: str = "private", social: Any = None, context: str = "",
-                    speaker: str = "", speaker_qq: str = "") -> list[dict[str, str]]:
+                    speaker: str = "", speaker_qq: str = "",
+                    history: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
     stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
     sys = build_system(cfg, state, [], scene, None, speaker, social=social,
                        speaker_qq=speaker_qq, context=context)
@@ -501,10 +501,9 @@ def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str, *,
         f"最近的事：{memory_hint or '没什么特别的'}\n"
         "现在决定下一件事，只输出 JSON。"
     )
-    return [
-        {"role": "system", "content": sys},
-        {"role": "user", "content": user},
-    ]
+    recent = [{"role": row["role"], "content": f"[{_format_ts(row['ts'])}] {row['content']}"}
+              for row in history or [] if row["role"] in ("assistant", "user")]
+    return [{"role": "system", "content": sys}, *recent, {"role": "user", "content": user}]
 
 
 def parse_json(text: str) -> dict[str, Any]:

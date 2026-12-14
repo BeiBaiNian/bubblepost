@@ -19,6 +19,7 @@ from .content import (
 )
 from .content_auth import BLOCKED_CONTENT_STATUSES, ContentAuthService
 from .content_store import ContentStore
+from .social import SocialConfig
 from .store import Store, _tokens, day_start
 
 
@@ -101,7 +102,7 @@ def normalize_source(kind: str, value: str) -> dict[str, Any]:
 
 
 class ContentService:
-    def __init__(self, cfg: Config, store: Store, brain: Brain) -> None:
+    def __init__(self, cfg: Config, store: Store, brain: Brain, *, social: SocialConfig | None = None) -> None:
         self.cfg = cfg
         self.store = store
         self.brain = brain
@@ -117,7 +118,7 @@ class ContentService:
         self._source_cursor = 0
         self._last_daily_minute = ""
         self.delivery_route: Callable[[], str] = lambda: ""
-        self.owner_ids_provider: Callable[[], tuple[str, ...]] = lambda: tuple(cfg.owner_ids)
+        self.social = social or SocialConfig(cfg, store)
         self.db.shared_conversation = lambda: shared_scope(self.delivery_route())
 
     # ---------------- 配置 ----------------
@@ -199,7 +200,8 @@ class ContentService:
         self.store.set_state({"content_runtime": json.dumps(current, ensure_ascii=False)})
 
     # ---------------- 用户链接与追问 ----------------
-    def submit_links(self, text: str, conv: str, parent_id: str = "") -> list[dict[str, Any]]:
+    def submit_links(self, text: str, conv: str, parent_id: str = "", *,
+                     link_parents: dict[str, str] | None = None) -> list[dict[str, Any]]:
         if not self.cfg.content_enabled:
             return []
         items = []
@@ -207,7 +209,7 @@ class ContentService:
             canonical = canonicalize_url(raw)
             item, _created = self.db.enqueue(
                 canonical, conv, "user", _platform(canonical), request_text=text,
-                route=chat_route(conv) or self.delivery_route(), parent_id=parent_id,
+                route=chat_route(conv) or self.delivery_route(), parent_id=(link_parents or {}).get(raw, parent_id),
             )
             if item["status"] == "auth_required":
                 self._queue_owner_read(item)
@@ -355,7 +357,7 @@ class ContentService:
     def owner_conversations(self) -> set[str]:
         route = self.delivery_route()
         if route.startswith("onebot:") and route[7:].isdigit():
-            return {chat_key(route, "private", owner) for owner in self.owner_ids_provider() if str(owner).isdigit()}
+            return {chat_key(route, "private", owner) for owner in self.social.owner_qqs() if str(owner).isdigit()}
         return set()
 
     def _queue_owner_read(self, item: dict) -> None:
@@ -705,7 +707,8 @@ class ContentService:
         )[:22000]
         raw = self.brain.chat(
             [
-                {"role": "system", "content": build_system(self.cfg, self.store.state(), [], "private") + (
+                {"role": "system", "content": build_system(self.cfg, self.store.state(), [], "private",
+                                                           social=self.social) + (
                     "\n把今天自己读过的内容整理成给主人的日报。事实必须来自笔记，归并同主题，"
                     "先说一句总体收获，再列2~5条短要点，保持人格，不超过900字。"
                 )},
@@ -813,7 +816,8 @@ class ContentService:
                     if not self.db.begin_notification_delivery(notice):
                         return False
                     with self.store.reading_from((notice["id"],)):
-                        ok = await deliver(text, str(notice["binding_conv"]))
+                        options = {"reply_to": notice["reply_to"]} if notice.get("reply_to") else {}
+                        ok = await deliver(text, str(notice["binding_conv"]), **options)
                 except Exception as exc:
                     self.db.finish_notification_unknown(
                         int(notice["id"]), str(notice["binding_conv"]), str(exc),

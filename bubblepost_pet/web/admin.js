@@ -229,6 +229,7 @@ if (socialForm) {
   const preview = document.getElementById("social-pool-preview");
 
   function updateSocialPool() {
+    const blocked = new Set(Array.from(socialForm.querySelectorAll('[name="blocked_qq"]'), input => input.value.trim()));
     const entries = [];
     for (const row of socialForm.querySelectorAll('[data-social-row="member"]')) {
       const dm = row.querySelector("[data-pool-dm]");
@@ -236,7 +237,8 @@ if (socialForm) {
       const weight = Number(row.querySelector("[data-pool-weight]")?.value || 0);
       const label = (row.querySelector("[data-pool-label]")?.value || row.querySelector("[data-pool-qq]")?.value || "未命名家人").trim();
       const badge = row.querySelector("[data-pool-badge]");
-      const enabled = Boolean(dm?.checked && pro?.checked && weight > 0);
+      const qq = row.querySelector("[data-pool-qq]").value.trim();
+      const enabled = Boolean(/^\d{5,12}$/.test(qq) && !blocked.has(qq) && dm?.checked && pro?.checked && weight > 0);
       entries.push({ scene: "private", label, weight: enabled ? weight : 0, badge, enabled });
     }
     for (const row of socialForm.querySelectorAll('[data-social-row="group"]')) {
@@ -247,7 +249,8 @@ if (socialForm) {
       const gid = (row.querySelector("[data-pool-qq]")?.value || "").trim();
       const label = rawName || (gid ? `群${gid}` : "未命名群聊");
       const badge = row.querySelector("[data-pool-badge]");
-      const enabled = Boolean(mode !== "silent" && pro?.checked && weight > 0);
+      const enabled = Boolean(socialForm.dataset.groupsEnabled === "1" && /^\d{5,12}$/.test(gid) &&
+        mode !== "silent" && pro?.checked && weight > 0);
       entries.push({ scene: "group", label, weight: enabled ? weight : 0, badge, enabled });
     }
     const total = entries.reduce((acc, item) => acc + (item.enabled ? item.weight : 0), 0);

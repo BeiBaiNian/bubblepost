@@ -546,7 +546,7 @@ class ContentStore:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT i.*,r.conv binding_conv,r.attempts notify_attempts,r.requested_at binding_ts,"
-                "r.request_text,r.id request_generation,r.route FROM content_request r "
+                "r.request_text,r.id request_generation,r.route,r.parent_id FROM content_request r "
                 "JOIN content_binding b ON b.item_id=r.item_id AND b.conv=r.conv JOIN content_item i ON i.id=r.item_id "
                 "WHERE i.source_scope<>'legacy' AND r.route=? AND (?='' OR r.parent_id=?) "
                 "AND r.status='pending' AND r.next_notify_at<=? AND r.attempts<3 AND (i.status IN "
@@ -561,7 +561,17 @@ class ContentStore:
                 "UPDATE content_request SET status=?,attempts=attempts+1 WHERE id=?",
                 ("preparing" if prepare else "sending", row["request_generation"]),
             )
-        return dict(row)
+            notice = dict(row)
+            # parent_id 指向实际发链接的回执。即使同一会话有多个任务或重启，也能分别引用。
+            parent = notice["parent_id"]
+            if route.startswith("onebot:") and parent.startswith("onebot:"):
+                original = self.db.execute(
+                    "SELECT upstream FROM message_receipt WHERE id=? AND account=? AND conv=?",
+                    (parent.removeprefix("onebot:"), route.removeprefix("onebot:"), notice["binding_conv"]),
+                ).fetchone()
+                if original and original[0].isascii() and original[0].isdigit():
+                    notice["reply_to"] = original[0]
+        return notice
 
     def begin_notification_delivery(self, notice: dict) -> bool:
         with self.store.atomic():

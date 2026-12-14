@@ -590,6 +590,7 @@ class VerificationTests(Base):
 
 
 class ContractTests(unittest.TestCase):
+    @patch("bubblepost_pet.config.load_dotenv", lambda: None)
     def test_default_enabled_with_optional_contract_and_explicit_disable(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(Config.from_env().qq_password_enabled)

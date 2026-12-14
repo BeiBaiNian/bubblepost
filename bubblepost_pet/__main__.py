@@ -746,7 +746,7 @@ async def main_async(args: argparse.Namespace) -> int:
         if hasattr(adapter, "peek_target_conv"):
             conv = adapter.peek_target_conv()  # type: ignore[attr-defined]
         if adapter.name in ("onebot", "qq") and not conv:
-            print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
+            print("没有可主动搭话的 QQ 会话，请检查「家庭与社交」中的主动名单及冷却状态。", flush=True)
             return 1
         ok = await pet._say(args.say, conv=conv or "private:cli")
         print("已以宠物身份发出" if ok else "当前没有可投递的目标或通道确认失败。")
@@ -756,7 +756,7 @@ async def main_async(args: argparse.Namespace) -> int:
         if hasattr(adapter, "peek_target_conv"):
             conv = adapter.peek_target_conv()  # type: ignore[attr-defined]
         if adapter.name in ("onebot", "qq") and not conv:
-            print("还没有可用的 QQ 对话目标，请先私聊它一句", flush=True)
+            print("没有可主动搭话的 QQ 会话，请检查「家庭与社交」中的主动名单及冷却状态。", flush=True)
             return 1
         ok = await pet.maybe_sticker(force=True, conv=conv or "private:cli")
         print("已发送表情包" if ok else "未能从图库向当前会话发送表情。")
