@@ -32,6 +32,7 @@ from .content_service import ArticleEvidence, ContentService
 from .humanlike import group_call
 from .quota import Quota
 from .report import stats_line
+from .llm import ModelSettings
 from contextvars import ContextVar
 
 from .inbox import MessageInbox
@@ -222,6 +223,7 @@ class Pet:
         self.inbox = MessageInbox(store)
         self._lock = asyncio.Lock()
         self.started_at = time.time()
+        self.models = ModelSettings(cfg, store)
         self.quota = Quota(cfg, store)
         self.social = SocialConfig(cfg, store)
         self.content = ContentService(cfg, store, brain, social=self.social)
@@ -516,7 +518,7 @@ class Pet:
         if t in ("内容状态", "阅读状态", "看看内容状态"):
             return self.content.status_text(conv, receipt)
 
-        # Go 额度面板：本地累计秒回；要官方接口数据用 /quota
+        # 快捷指令在事务内只读本地数据，/quota 可在事务外刷新官方接口。
         if self.is_quota_command(t):
             from .report import quota_text
 
@@ -646,7 +648,7 @@ class Pet:
                 detail=(who + (f" [图x{len(image_urls)}]" if image_urls else ""))[:180],
             )
         if getattr(self.brain, "mock", False):
-            return self._offline_reply(user_text, conv, scene, receipt, BrainUnavailable("未配置 LLM_API_KEY"))
+            return self._offline_reply(user_text, conv, scene, receipt, BrainUnavailable("未配置模型 API Key"))
         # 纯图消息：按概率收藏表情包，收了就自己回一句（不走模型）
         if image_urls and user_text.strip() in ("", "（发来一张图片）"):
             collected = await self._maybe_collect_sticker(image_urls, conv, who, user_text, message_ts, receipt)
@@ -706,6 +708,7 @@ class Pet:
                     self.inbox.ignore(receipt, absorbed)
                     return "资料刚刚更新，请重新提问。"
                 self.store.link_reading("message_receipt", receipt)
+        request_target = None
         if evidence and evidence.direct:
             text = evidence.direct
         else:
@@ -731,6 +734,8 @@ class Pet:
                 if receipt:
                     self.inbox.ignore(receipt, absorbed)
                 return "资料刚刚更新，请重新提问。"
+            # 等待回复期间切换了渠道或模型，旧请求不应覆盖新模型的连通状态。
+            request_target = self.cfg.model_target()
             try:
                 raw = await asyncio.to_thread(self.brain.chat, messages, purpose="reply", conv=conv, scene=scene)
                 control = parse_control(raw)
@@ -757,7 +762,7 @@ class Pet:
             except Exception as exc:
                 if recheck is not None and recheck():
                     raise ReplySuperseded()
-                return self._offline_reply(user_text, conv, scene, receipt, exc, evidence)
+                return self._offline_reply(user_text, conv, scene, receipt, exc, evidence, request_target)
             if control == "silent":
                 with self.store.atomic():
                     if recheck is not None and recheck():
@@ -774,7 +779,7 @@ class Pet:
                 if receipt:
                     self.inbox.ignore(receipt, absorbed)
                 return "资料刚刚更新，请重新提问。"
-            if not (evidence and evidence.direct):
+            if request_target is not None and self.cfg.model_target() == request_target:
                 self.store.set_state({"model_reply_status": f"{_format_ts()} · 已接通"})
             if evidence and evidence.citation:
                 text += "\n" + evidence.citation
@@ -813,7 +818,7 @@ class Pet:
             self.store.set_state({"last_user_msg": time.time(), "pending_reply": 0.0, "ignored_streak": 0.0})
 
     def _offline_reply(self, user_text: str, conv: str, scene: str, receipt: int,
-                       error: Exception, evidence: ArticleEvidence | None = None) -> str:
+                       error: Exception, evidence: ArticleEvidence | None = None, request_target=None) -> str:
         reason = str(error) if isinstance(error, BrainUnavailable) else type(error).__name__
         unconfigured = getattr(self.brain, "mock", False)
         article_ids = tuple(i for i, _ in evidence.versions()) if evidence else ()
@@ -826,7 +831,7 @@ class Pet:
             self.store.record_event("mock_reply" if unconfigured else "error", conv=conv, scene=scene,
                                     detail=f"reply: {reason}")
             updates: dict[str, Any] = {"last_user_msg": time.time(), "pending_reply": 0, "ignored_streak": 0}
-            if not unconfigured:
+            if not unconfigured and request_target == self.cfg.model_target():
                 updates["model_reply_status"] = f"{_format_ts()} · {reason}"
                 logging.getLogger(__name__).warning("聊天模型暂未接通（%s）", reason)
             self.store.set_state(updates)
@@ -1423,5 +1428,5 @@ class Pet:
             f"亲密 {float(st['bond']):.0f}｜经验 {float(st['xp']):.0f}｜"
             f"记忆 {self.store.memory_count()} 条｜收藏 {len(self.store.collect_list(999))} 个｜"
             f"今日主动 {int(float(st.get('proactive_today', 0)))}/{self.cfg.proactive_daily_cap}｜"
-            f"{stats_line(self.store)}"
+            f"{stats_line(self.store, cfg=self.cfg)}"
         )

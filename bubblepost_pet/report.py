@@ -66,32 +66,44 @@ def _row(cells: list[tuple[str, int, str]]) -> str:
     return "  ".join(pad(t, w, a) for t, w, a in cells).rstrip()
 
 
-def stats_line(store: Store, now: float | None = None) -> str:
+def fmt_cny(amount: float) -> str:
+    value = f"{amount:.8f}".rstrip("0").rstrip(".")
+    return "¥" + (f"{amount:.2f}" if "." not in value or len(value.split(".")[1]) < 2 else value)
+
+
+def stats_line(store: Store, now: float | None = None, *, cfg=None) -> str:
     """一行摘要，塞在 describe() 里。"""
     since = day_start(now)
     ev = store.event_summary(since)
-    us = store.usage_summary(since)
+    provider = cfg.model_target().provider if cfg else "opencode"
+    us = store.usage_summary(since, provider)
+    amount = "花费 " + fmt_cny(us["cost"]) if provider == "deepseek" else "额度 " + fmt_usd(us["allowance"])
     return (
         f"今日 收{ev['in']}/发{ev['out']} 句｜tokens {fmt_tokens(us['total_tokens'])}"
-        f"｜额度 {fmt_usd(us['allowance'])}"
+        f"｜{amount}"
     )
 
 
 def stats_text(
     store: Store, cfg: Config, now: float | None = None, full: bool = True
 ) -> str:
-    ov = store.overview(now)
+    target = cfg.model_target()
+    deep = target.provider == "deepseek"
+    ov = store.overview(now, target.provider)
+
+    def money(row):
+        return fmt_cny(row["cost"]) if deep else fmt_usd(row["allowance"])
     ts = time.localtime(ov["now"])
-    lines: list[str] = [f"—— {PROJECT_NAME}统计 · {time.strftime('%Y-%m-%d %H:%M', ts)} ——"]
+    lines: list[str] = [f"—— {PROJECT_NAME}统计 · {target.label} · {time.strftime('%Y-%m-%d %H:%M', ts)} ——"]
     today_ev = ov["windows"]["today"]["events"]
     today_us = ov["windows"]["today"]["usage"]
     lines.append(
         f"今天：你说了 {today_ev['in']} 句，它说了 {today_ev['out']} 句 · "
         f"表情 {today_ev['sticker']} · 调用 {today_us['calls']} 次 · "
-        f"{fmt_tokens(today_us['total_tokens'])} tokens · {fmt_usd(today_us['allowance'])}"
+        f"{fmt_tokens(today_us['total_tokens'])} tokens · {money(today_us)}"
     )
     lines.append("")
-    lines.append("各窗口（收/发句 · 调用 · tokens · 额度）：")
+    lines.append(f"各窗口（收/发句 · 调用 · tokens · {'花费' if deep else '额度'}）：")
     for key in WINDOW_ORDER:
         w = ov["windows"][key]
         ev, us = w["events"], w["usage"]
@@ -100,7 +112,7 @@ def stats_text(
             f" · 表情{fmt_int(ev['sticker'])}"
             f" · {fmt_int(us['calls'])} 次"
             f" · {fmt_tokens(us['total_tokens'])}"
-            f" · {fmt_usd(us['allowance'])}"
+            f" · {money(us)}"
         )
 
     if full:
@@ -110,7 +122,7 @@ def stats_text(
             for r in ov["by_conv"]:
                 lines.append(
                     f"· {r['conv'] or '(未标)'}：{fmt_int(r['calls'])} 次"
-                    f" · {fmt_tokens(r['tokens'])} tok · {fmt_usd(r['allowance'])}"
+                    f" · {fmt_tokens(r['tokens'])} tok · {money(r)}"
                 )
         else:
             lines.append("  （今天还没有模型调用）")
@@ -144,11 +156,14 @@ def stats_text(
                 when = time.strftime("%H:%M", time.localtime(r["ts"]))
                 lines.append(
                     f"  {when} {r['purpose'] or '?'} @ {r['conv'] or '-'}"
-                    f"：{fmt_tokens(r['total_tokens'])} tok · {fmt_usd(r['allowance'])}"
+                    f"：{fmt_tokens(r['total_tokens'])} tok · {money(r)}"
                     f" · {r['billing_source'] or '-'}"
                 )
 
     lines.append("")
+    if deep:
+        lines.append("花费按本实例已计价的 DeepSeek 调用累计，未设置单价的调用只统计用量。")
+        return "\n".join(lines)
     lines.append(
         "说明：额度=计入 OpenCode Go 的美元消耗（usage.opencode.allowance），"
         "不是扣余额的 cost。"
@@ -158,6 +173,25 @@ def stats_text(
 
 def quota_text(rep: dict[str, Any]) -> str:
     """窄行格式：手机 QQ 上没有等宽字体，表格会错位，改成一窗口一行。"""
+    if rep.get("provider") == "deepseek":
+        value = rep["balance"]
+        lines = [f"🐟 DeepSeek 额度 · {rep['model']}"]
+        if "is_available" in value:
+            when = time.strftime("%m-%d %H:%M", time.localtime(value["checked_at"]))
+            lines.append(f"账户{'可用' if value['is_available'] else '不可用'} · {when}")
+            for item in value["balances"]:
+                symbol = "¥" if item["currency"] == "CNY" else "$"
+                lines.append(f"余额 {symbol}{item['total_balance']} · 充值 {symbol}{item['topped_up_balance']} "
+                             f"· 赠送 {symbol}{item['granted_balance']}")
+        else:
+            lines.append("暂无余额数据，可用 /quota 刷新")
+        if value.get("error"):
+            lines.append(value["error"] + "，余额以最近一次成功查询为准")
+        for label, key in (("今日", "today"), ("本月", "month")):
+            usage = rep[key]
+            note = f"（{usage['unrated']} 次未计价）" if usage["unrated"] else ""
+            lines.append(f"{label}花费 {fmt_cny(usage['cost'])} · {usage['calls']} 次{note}")
+        return "\n".join(lines)
     lines = [
         "🐟 OpenCode Go 额度",
         f"套餐 {rep['plan']} · 模型 {rep['model']} · "

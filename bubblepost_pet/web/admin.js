@@ -71,6 +71,98 @@ async function refreshQuota(summary) {
 const quotaSummary = document.querySelector("[data-quota-url]");
 if (quotaSummary) refreshQuota(quotaSummary);
 
+// 选择来自当前渠道的候选项。提交时服务端再次核对当前配置和上游列表。
+const llmConfirm = document.getElementById("llm-confirm");
+if (llmConfirm) {
+  const accept = llmConfirm.querySelector("[data-accept]");
+  const cancel = llmConfirm.querySelector("[data-cancel]");
+  cancel.onclick = () => llmConfirm.close();
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    if (response.status === 403) throw new Error("校验失败，请刷新页面后重试");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "操作失败，请刷新页面");
+    return data;
+  }
+  for (const form of document.querySelectorAll("form[data-llm]")) {
+    const kind = form.dataset.llm;
+    const status = form.closest(".llm-card").querySelector(".llm-message");
+    const current = form.dataset.current;
+    const label = form.dataset.label;
+    const load = form.querySelector("[data-load-models]");
+    if (load) {
+      const models = form.querySelector("select");
+      const save = form.querySelector("[type=submit]");
+      models.onchange = () => { save.disabled = !models.value || models.value === current; };
+      load.onclick = async () => {
+        load.disabled = true;
+        models.hidden = save.hidden = true;
+        models.replaceChildren();
+        status.textContent = "正在查询 " + label + " 的可用模型…";
+        try {
+          const data = await request(load.dataset.loadModels);
+          for (const id of data.models) models.add(new Option(id, id));
+          models.value = current;
+          if (!models.value) models.add(new Option("请选择可用模型", "", true, true), 0);
+          models.onchange();
+          models.hidden = save.hidden = false;
+          load.textContent = "刷新列表";
+          status.textContent = "已获取 " + data.models.length + " 个模型";
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          load.disabled = false;
+        }
+      };
+    }
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const payload = new URLSearchParams(new FormData(form));
+      const reset = event.submitter && event.submitter.name === "reset";
+      if (reset) payload.set("reset", "1");
+      let prompt;
+      if (kind === "provider") {
+        prompt = "从 " + current + " 切换到 " + label + "？下一次模型调用将使用 " + label + " 的 Key 和额度。";
+      } else if (kind === "model") {
+        prompt = "将 " + label + " 的聊天模型从 " + current + " 切换为 " + payload.get("model") + "？下一次调用立即生效。";
+      } else {
+        prompt = "为 " + label + (reset ? " 恢复默认单价？" : " 保存固定单价？") + "已记录的花费不会改变。";
+      }
+      llmConfirm.querySelector("p").textContent = prompt;
+      accept.textContent = kind === "prices" ? "确认修改" : "确认切换";
+      accept.onclick = async () => {
+        accept.disabled = cancel.disabled = true;
+        payload.set("confirmed", "yes");
+        try {
+          await request(form.action, {method: "POST", body: payload, referrerPolicy: "strict-origin"});
+          window.location.reload();
+        } catch (error) {
+          llmConfirm.close();
+          status.textContent = error.message;
+        } finally {
+          accept.disabled = cancel.disabled = false;
+        }
+      };
+      llmConfirm.showModal();
+      cancel.focus();
+    });
+  }
+}
+
+const llmPlot = document.querySelector(".llm-plot");
+if (llmPlot) {
+  function highlight(event) {
+    const bar = event.target.closest("[data-day]");
+    if (!bar) return;
+    const previous = llmPlot.querySelector(".selected");
+    if (previous) previous.classList.remove("selected");
+    bar.classList.add("selected");
+    document.getElementById("llm-day").textContent = bar.dataset.day;
+  }
+  for (const type of ["pointerover", "focusin", "click"]) llmPlot.addEventListener(type, highlight);
+  llmPlot.scrollLeft = llmPlot.scrollWidth;
+}
+
 const editor = document.getElementById("stk-editor");
 if (editor) {
   const fields = editor.querySelector("form").elements;

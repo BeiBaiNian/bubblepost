@@ -1,4 +1,4 @@
-"""OpenCode Go 额度：5 小时 / 每周 / 每月 三个窗口还剩多少。
+"""DeepSeek 账户余额与本地花费，OpenCode Go 的 5 小时 / 每周 / 每月额度。
 
 官方规则（2026-11 核对）：
 - Go 的额度是「美元」而不是 token；每个模型有自己的月度上限。
@@ -12,16 +12,19 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+import hashlib
 import json
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
-from .config import Config
-from .store import Store, day_key, month_start
+from .config import DEEPSEEK_URL, Config, is_opencode
+from .llm import ModelError, get_json
+from .store import Store, day_key, day_start, month_start
 
 # Go 计划每模型月度额度（美元）。不在表里的模型按 fallback 估算。
 MODEL_MONTHLY_LIMIT: dict[str, float] = {
@@ -195,6 +198,55 @@ def parse_remote_usage(data: Any) -> dict[str, dict[str, float]]:
     return {k: v for k, v in out.items() if "used" in v}
 
 
+def parse_balance(data):
+    if not isinstance(data, dict) or not isinstance(data.get("is_available"), bool):
+        raise ModelError("余额接口没有返回可用状态")
+    balances = []
+    items = data.get("balance_infos") or []
+    if not isinstance(items, list):
+        raise ModelError("余额接口返回的账户列表无效")
+    for item in items:
+        if not isinstance(item, dict) or item.get("currency") not in ("CNY", "USD"):
+            continue
+        entry = {"currency": item["currency"]}
+        for name in ("total_balance", "topped_up_balance", "granted_balance"):
+            try:
+                amount = Decimal(str(item[name]))
+                if not amount.is_finite() or abs(amount) > 10**15:
+                    raise ValueError
+                entry[name] = format(amount, ".6f").rstrip("0").rstrip(".")
+                if "." not in entry[name] or len(entry[name].split(".")[1]) < 2:
+                    entry[name] = format(amount, ".2f")
+            except (KeyError, ValueError, InvalidOperation):
+                raise ModelError("余额接口返回的金额无效") from None
+        balances.append(entry)
+    if not balances and data["is_available"]:
+        raise ModelError("余额接口没有返回人民币或美元余额")
+    return {"is_available": data["is_available"], "balances": balances, "checked_at": time.time()}
+
+
+def spending(store, start: date, end: date):
+    count = (end - start).days + 1
+    if not 1 <= count <= 366:
+        raise ValueError("起始日期不能晚于结束日期，单次查询最多 366 天")
+
+    def empty():
+        return dict(calls=0, cost=0.0, prompt_tokens=0, completion_tokens=0, cached_tokens=0,
+                    reasoning_tokens=0, unrated=0)
+
+    daily = {(start + timedelta(days=i)).isoformat(): empty() for i in range(count)}
+    total, models, purposes = empty(), {}, {}
+    for row in store.deepseek_groups(start.isoformat(), end.isoformat()):
+        for group in (total, daily[row["day"]], models.setdefault(row["model"], empty()),
+                      purposes.setdefault(row["purpose"], empty())):
+            for key in ("calls", "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens"):
+                group[key] += int(row[key])
+            group["cost"] += float(row["cost"])
+            if row["billing_source"] == "deepseek_unrated":
+                group["unrated"] += int(row["calls"])
+    return dict(total=total, daily=daily, models=models, purposes=purposes)
+
+
 class Quota:
     def __init__(self, cfg: Config, store: Store) -> None:
         self.cfg = cfg
@@ -202,18 +254,18 @@ class Quota:
         self._refresh_lock = threading.Lock()
 
     # ---------- 上限 ----------
-    def monthly_limit(self) -> tuple[float, bool]:
+    def monthly_limit(self, target=None) -> tuple[float, bool]:
         """返回 (月度上限美元, 是否估算值)。GO_MONTHLY_LIMIT 优先。"""
         if float(getattr(self.cfg, "go_monthly_limit", 0) or 0) > 0:
             return float(self.cfg.go_monthly_limit), False
-        model = (self.cfg.model or "").strip().lower()
+        model = (target or self.cfg.model_target()).model.strip().lower()
         model = model.split("/")[-1]  # opencode-go/glm-5.3-flash -> glm-5.3-flash
         if model in MODEL_MONTHLY_LIMIT:
             return MODEL_MONTHLY_LIMIT[model], False
         return 60.0, True
 
-    def limits(self) -> dict[str, float]:
-        monthly, _ = self.monthly_limit()
+    def limits(self, target=None) -> dict[str, float]:
+        monthly, _ = self.monthly_limit(target)
         return {
             "5h": monthly * float(getattr(self.cfg, "go_limit_5h_ratio", 0.2)),
             "week": monthly * float(getattr(self.cfg, "go_limit_week_ratio", 0.5)),
@@ -226,39 +278,54 @@ class Quota:
         return self.store.usage_windows(now)
 
     # ---------- 远程（可选） ----------
-    def _http_get(self, url: str) -> Any:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {self.cfg.api_key}",
-                "Accept": "application/json",
-                "User-Agent": "bubblepost-pet/0.3.0",
-                **({"x-opencode-session": self.cfg.session_id} if self.cfg.session_id else {}),
-                # 官方客户端会带工作区头；个人 API Key 本身已绑定工作区，不配也行
-                **({"x-opencode-org-id": self.cfg.go_org_id}
-                   if getattr(self.cfg, "go_org_id", "") else {}),
-            },
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-        return json.loads(raw) if raw.strip() else {}
+    def _http_get(self, url, target):
+        return get_json(self.cfg, target, url)
 
-    def remote_enabled(self) -> bool:
-        return bool(self.cfg.api_key and (
-            self.cfg.go_usage_url or (self.cfg.go_usage_probe and "opencode" in self.cfg.base_url.lower())
-        ))
+    def remote_enabled(self, target=None) -> bool:
+        target = target or self.cfg.model_target()
+        return bool(target.api_key and (target.provider == "deepseek" or self.cfg.go_usage_url
+                                        or (self.cfg.go_usage_probe and is_opencode(target.base_url))))
 
-    def remote_windows(self, refresh: bool = False) -> dict[str, dict[str, float]]:
+    def cache_key(self, target):
+        identity = [target.base_url, target.api_key]
+        if target.provider == "opencode":
+            identity.extend((self.cfg.go_org_id, self.cfg.go_usage_url, target.model))
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+        return target.provider + "_quota_" + digest
+
+    def balance(self, target, refresh=False, allow_remote=True):
+        key = self.cache_key(target)
+        with self._refresh_lock if allow_remote else nullcontext():
+            cached = self.store.get_cache(key)
+            value = {}
+            if cached:
+                try:
+                    value = json.loads(cached[0])
+                except ValueError:
+                    pass
+            fresh = cached and time.time() - cached[1] < 120
+            if not allow_remote or not target.api_key or (not refresh and fresh):
+                return value
+            try:
+                base = DEEPSEEK_URL if target.base_url == DEEPSEEK_URL + "/v1" else target.base_url
+                payload = self._http_get(base + "/user/balance", target)
+                value = parse_balance(payload)
+            except ModelError as exc:
+                value["error"] = str(exc)
+            self.store.set_cache(key, json.dumps(value, ensure_ascii=False))
+            return value
+
+    def remote_windows(self, refresh: bool = False, target=None) -> dict[str, dict[str, float]]:
         """同时打开多个面板时，共用同一次刷新结果。"""
-        if not self.remote_enabled():
+        target = target or self.cfg.model_target()
+        if target.provider != "opencode" or not self.remote_enabled(target):
             return {}
         with self._refresh_lock:
-            return self._read_remote_windows(refresh)
+            return self._read_remote_windows(refresh, target)
 
-    def _read_remote_windows(self, refresh: bool) -> dict[str, dict[str, float]]:
+    def _read_remote_windows(self, refresh, target):
         ttl = max(30, int(getattr(self.cfg, "go_usage_cache_seconds", 300)))
-        cached = self.store.get_cache("go_usage")
+        cached = self.store.get_cache(self.cache_key(target))
         if cached and not refresh:
             payload, ts = cached
             if time.time() - ts < ttl:
@@ -273,18 +340,17 @@ class Quota:
         error = ""
         for url in urls:
             try:
-                payload = self._http_get(url)
+                payload = self._http_get(url, target)
                 # 官方 zen 结构优先（带 percent/resetsAt），认不出再走通用猜测解析
-                parsed = parse_zen_usage(payload, self.limits()) or parse_remote_usage(payload)
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-                    OSError, json.JSONDecodeError) as e:
-                error = str(e)[:160]
+                parsed = parse_zen_usage(payload, self.limits(target)) or parse_remote_usage(payload)
+            except (ModelError, OSError, ValueError, TypeError) as e:
+                error = str(e) if isinstance(e, ModelError) else "无法读取官方额度"
                 continue
             if parsed:
                 found = parsed
                 break
         self.store.set_cache(
-            "go_usage",
+            self.cache_key(target),
             json.dumps(
                 {"ok": bool(found), "windows": found, "error": error, "at": day_key()},
                 ensure_ascii=False,
@@ -293,12 +359,18 @@ class Quota:
         return found
 
     # ---------- 汇总 ----------
-    def report(self, refresh_remote: bool = False, allow_remote: bool = True) -> dict[str, Any]:
+    def report(self, refresh_remote: bool = False, allow_remote: bool = True, *, target=None) -> dict[str, Any]:
         now = time.time()
-        monthly, estimated = self.monthly_limit()
-        caps = self.limits()
+        target = target or self.cfg.model_target()
+        if target.provider == "deepseek":
+            return {"provider": target.provider, "model": target.model,
+                    "balance": self.balance(target, refresh_remote, allow_remote),
+                    "today": self.store.usage_summary(day_start(now), "deepseek"),
+                    "month": self.store.usage_summary(month_start(now), "deepseek")}
+        monthly, estimated = self.monthly_limit(target)
+        caps = self.limits(target)
         local = self.local_windows(now)
-        remote = self.remote_windows(refresh=refresh_remote) if allow_remote else {}
+        remote = self.remote_windows(refresh_remote, target) if allow_remote else {}
 
         windows: dict[str, dict[str, Any]] = {}
         remote_used = 0
@@ -338,13 +410,14 @@ class Quota:
 
         return {
             "plan": str(getattr(self.cfg, "go_plan", "go") or "go"),
-            "model": self.cfg.model,
+            "provider": target.provider,
+            "model": target.model,
             "monthly_limit": monthly,
             "limit_estimated": estimated,
             "windows": windows,
             "source": source,
             "checked_at": now,
-            "notes": self._notes(source, estimated),
+            "notes": self._notes(source, estimated, target.model),
         }
 
     def _reset_at(self, key: str, now: float, oldest: float | None) -> float | None:
@@ -376,7 +449,7 @@ class Quota:
             return f"{hours:.1f} 小时后释放"
         return f"{hours / 24:.1f} 天后释放"
 
-    def _notes(self, source: str, estimated: bool) -> list[str]:
+    def _notes(self, source: str, estimated: bool, model: str) -> list[str]:
         notes: list[str] = []
         if source == "local":
             notes.append("按本地 allowance 累计（每次响应 usage.opencode.allowance）")
@@ -386,20 +459,32 @@ class Quota:
         else:
             notes.append("5h/周/月来自官方接口 opencode.ai/zen/go/v1/usage；30天按本地累计")
         if estimated:
-            notes.append(f"模型 {self.cfg.model} 不在已知额度表，月度上限按 $60 估算，可用 GO_MONTHLY_LIMIT 覆盖")
+            notes.append(f"模型 {model} 不在已知额度表，月度上限按 $60 估算，可用 GO_MONTHLY_LIMIT 覆盖")
         return notes
 
     def guard_pct(self) -> float:
         """额度保护用：取 5 小时和本月里更紧张的那个（只读本地，不发网络请求）。"""
-        rep = self.report(allow_remote=False)
+        target = self.cfg.model_target()
+        if target.provider == "deepseek":
+            value = self.balance(target, allow_remote=False)
+            if value.get("is_available") is False:
+                return 1.0
+            for row in value.get("balances", []):
+                if row["currency"] == "CNY" and float(row["total_balance"]) < self.cfg.deepseek_min_balance:
+                    return 1.0
+            return 0.0
+        rep = self.report(allow_remote=False, target=target)
         w = rep["windows"]
         return max(float(w["5h"]["pct"]), float(w["month"]["pct"]))
 
     def remaining_5h(self) -> float:
-        return float(self.report(allow_remote=False)["windows"]["5h"]["remaining"])
+        return float(self.report(allow_remote=False).get("windows", {}).get("5h", {}).get("remaining", 0))
 
     def short_line(self) -> str:
         rep = self.report(allow_remote=False)
+        if rep["provider"] == "deepseek":
+            from .report import quota_text
+            return " · ".join(quota_text(rep).splitlines())
         parts = []
         for key in ("5h", "week", "month"):
             w = rep["windows"][key]

@@ -1,4 +1,4 @@
-"""大脑：DeepSeek 调用 + 人设/状态提示词拼装 + 动作决策。
+"""大脑：模型渠道调用、人设与状态提示词拼装、动作决策。
 
 设计要点：
 1. 全部用标准库 urllib，不装任何第三方包。
@@ -15,10 +15,11 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
-from . import __version__
-from .config import Config
+from .config import Config, ModelTarget
+from .llm import api_request, deepseek_prices
 from .store import STAGE_NAMES
 
 
@@ -144,7 +145,7 @@ class _UnsupportedResponseFormat(BrainUnavailable):
 
 
 class Brain:
-    """DeepSeek Chat Completions 客户端（OpenAI 兼容）。
+    """OpenCode Go 与 DeepSeek 的 Chat Completions 客户端。
 
     每次成功响应都会解析 OpenAI / Anthropic / Gemini 三种 usage 结构，
     取其中 OpenCode 的 `opencode.allowance`（计入 Go 额度的美元数），
@@ -158,21 +159,12 @@ class Brain:
         self.last_usage: dict[str, Any] = {}
 
     # ---------------- HTTP ----------------
-    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        url = f"{self.cfg.base_url}/chat/completions"
+    def _post(self, payload: dict[str, Any], target: ModelTarget) -> dict[str, Any]:
+        url = f"{target.base_url}/chat/completions"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.cfg.api_key}",
-            # 网关要求客户端自报身份，别用默认的 Python-urllib
-            "User-Agent": f"bubblepost-pet/{__version__}",
-        }
-        if getattr(self.cfg, "session_id", ""):
-            # OpenCode Go 要求每次请求带稳定的会话标识，用于路由和缓存
-            headers["x-opencode-session"] = self.cfg.session_id
         for attempt in range(3):
             try:
-                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                req = api_request(self.cfg, target, url, body)
                 with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
@@ -207,11 +199,12 @@ class Brain:
         scene: str = "",
     ) -> str:
         if self.mock:
-            raise BrainUnavailable("未配置 LLM_API_KEY")
+            raise BrainUnavailable("未配置模型 API Key")
+        target = self.cfg.model_target()
 
         def build(mt: int) -> dict[str, Any]:
             p: dict[str, Any] = {
-                "model": self.cfg.model,
+                "model": target.model,
                 "messages": messages,
                 "temperature": self.cfg.temperature if temperature is None else temperature,
                 "max_tokens": mt,
@@ -223,16 +216,16 @@ class Brain:
 
         meta = {"purpose": purpose, "conv": conv, "scene": scene}
         mt = self.cfg.max_tokens if max_tokens is None else max_tokens
-        text = self._request(build(mt), meta)
+        text = self._request(build(mt), meta, target)
         if not text:
             # 推理模型可能把预算全花在 reasoning 上，加预算再要一次
-            text = self._request(build(min(4096, max(mt * 3, 1200))), meta)
+            text = self._request(build(min(4096, max(mt * 3, 1200))), meta, target)
         if not text:
             raise BrainUnavailable("模型没有返回可用的回答正文")
         return text
 
     @staticmethod
-    def extract_usage(data: dict[str, Any], model: str = "") -> dict[str, Any]:
+    def extract_usage(data: dict[str, Any], model: str = "", *, provider="", prices=(), at=None) -> dict[str, Any]:
         """兼容三种 API 的 usage，统一成入库结构；没有 usage 时返回 {}。"""
         if not isinstance(data, dict):
             return {}
@@ -247,6 +240,21 @@ class Brain:
         prompt = u.get("prompt_tokens")
         completion = u.get("completion_tokens")
         total = u.get("total_tokens")
+        if provider == "deepseek" or (not provider and not oc and "prompt_cache_hit_tokens" in u):
+            model = model or str(data.get("model") or "")
+            details = u.get("prompt_tokens_details") or {}
+            hit = int(u.get("prompt_cache_hit_tokens", details.get("cached_tokens", 0)) or 0)
+            miss = int(u.get("prompt_cache_miss_tokens", max(0, int(prompt or 0) - hit)) or 0)
+            output = int(completion or 0)
+            rates = prices or deepseek_prices(model, at)
+            amount = sum(Decimal(price) * count for price, count in zip(rates, (hit, miss, output)))
+            return {
+                "model": model, "prompt_tokens": hit + miss, "cached_tokens": hit,
+                "completion_tokens": output, "total_tokens": int(total or hit + miss + output),
+                "reasoning_tokens": int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0),
+                "cost": float(amount / 1_000_000), "allowance": 0.0,
+                "billing_source": "deepseek" if rates else "deepseek_unrated",
+            }
         cached = 0
         reasoning = 0
 
@@ -284,7 +292,7 @@ class Brain:
             "reasoning_tokens": reasoning,
             "cost": float(u.get("cost") or 0.0),
             "allowance": float(oc.get("allowance") or 0.0),
-            "billing_source": str(oc.get("billing_source") or ""),
+            "billing_source": "go" if provider == "opencode" else str(oc.get("billing_source") or ""),
         }
 
     def _emit_usage(self, usage: dict[str, Any], meta: dict[str, str]) -> None:
@@ -310,18 +318,21 @@ class Brain:
                            and part.get("type") == "text" and isinstance(part.get("text"), str)).strip()
         return content.strip() if isinstance(content, str) else ""
 
-    def _request(self, payload: dict[str, Any], meta: dict[str, str]) -> str:
+    def _request(self, payload: dict[str, Any], meta: dict[str, str], target: ModelTarget) -> str:
+        at = time.time()
         try:
-            data = self._post(payload)
+            data = self._post(payload, target)
         except _UnsupportedResponseFormat:
             # 有些 OpenAI 兼容网关不支持 response_format，降级重试一次
             payload.pop("response_format", None)
-            data = self._post(payload)
+            data = self._post(payload, target)
         if not isinstance(data, dict) or "choices" not in data:
             raise BrainUnavailable("模型响应缺少 choices 字段")
         try:
-            usage = self.extract_usage(data, self.cfg.model)
-        except (TypeError, ValueError, OverflowError):
+            usage = self.extract_usage(data, target.model, provider=target.provider, prices=target.prices, at=at)
+            if usage:
+                usage["requested_at"] = at
+        except (TypeError, ValueError, OverflowError, AttributeError):
             usage = {}
         self._emit_usage(usage, meta)
         return self._extract(data)

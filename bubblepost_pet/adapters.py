@@ -1186,8 +1186,8 @@ class OneBotAdapter:
             reply = pet.describe()
         elif cmd == "/stats":
             reply = await asyncio.to_thread(pet.stats_text)
-        elif cmd == "/quota":
-            reply = await asyncio.to_thread(pet.quota_text, True)
+        elif cmd == "/quota" or (len(batch) == 1 and self.cfg.provider == "deepseek" and Pet.is_quota_command(text)):
+            reply = await asyncio.to_thread(pet.quota_text, cmd == "/quota")
         elif cmd == "/memory":
             from .report import memory_text
             reply = memory_text(pet.store, limit=6, conv=conv)

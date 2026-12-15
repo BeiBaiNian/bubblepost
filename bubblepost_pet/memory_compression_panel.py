@@ -121,7 +121,7 @@ class CompressionPanel:
                 label = "改用当前筛选结果（含所有页）" if filters else "改用全部记忆"
                 actions.append(self._form("prepare", "", f'<button class="btn-outline">{label}</button>',
                                           {**filters, "page": context["page"]}))
-            model = _h(draft["model"]) if draft["model"] else "未配置。请设置 LLM_API_KEY 并重新加载服务。"
+            model = _h(draft["model"]) if draft["model"] else "未配置。请设置 OPENCODE_API_KEY 或 DEEPSEEK_API_KEY 后重新加载服务。"
             return (f'<div class="card"><h2 class="card-title">压缩范围</h2>'
                     f'<p><b>{_h(context["selection"])}</b> · {count} 条记忆</p><p>模型 · {model}</p>'
                     f'<ul class="compression-groups">{group_list}</ul>'

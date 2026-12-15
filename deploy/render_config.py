@@ -130,9 +130,11 @@ def render(root: Path, *, napcat_dir: Path | None = None, loopback: bool = False
     napcat_token = token("NAPCAT_WEBUI_TOKEN")
     onebot_token = token("ONEBOT_TOKEN")
     admin_token = token("ADMIN_TOKEN")
-    api_file = setting("DEEPSEEK_API_KEY_FILE")
-    if api_file and not (setting("LLM_API_KEY") or setting("DEEPSEEK_API_KEY")):
-        read_secret_file(host_file(api_file), "DEEPSEEK_API_KEY_FILE")
+    for key in ("OPENCODE_API_KEY", "DEEPSEEK_API_KEY"):
+        file_key = key + "_FILE"
+        api_file = setting(file_key)
+        if api_file and not setting(key) and not (key == "DEEPSEEK_API_KEY" and setting("LLM_API_KEY")):
+            read_secret_file(host_file(api_file), file_key)
     for key, value in (
         ("NAPCAT_MANAGED", "true"),
         ("ADAPTER", "onebot"),

@@ -107,7 +107,8 @@ async def selftest() -> int:
           and not store.recall("", 4, conv="private:offline"))
 
     # 后面的检查需要一次成功的模型回复，用本地响应验证入库和隔离。
-    def fixture_response(payload):
+    def fixture_response(payload, target):
+        assert payload["model"] == target.model
         content = '{"action":"idle","text":"","thought":"歇一会儿"}' if "response_format" in payload else "我在数泡泡呢。"
         return {"choices": [{"message": {"content": content}}]}
 
@@ -774,7 +775,7 @@ async def main_async(args: argparse.Namespace) -> int:
         return _persona(args.persona)
 
     if brain.mock:
-        print("[模型] 尚未配置 API Key。可以先喂食和查状态。要聊天，请在 .env 填写 DEEPSEEK_API_KEY 后重启。", flush=True)
+        print("[模型] 尚未配置 API Key。要聊天，请在 .env 填写 OPENCODE_API_KEY 或 DEEPSEEK_API_KEY 后重启。", flush=True)
     persona_path = cfg.persona_file
     persona_name = os.path.basename(persona_path) if os.path.exists(persona_path) else "内置人设"
     print(
@@ -898,8 +899,8 @@ def main() -> int:
     p.add_argument("--diary", action="store_true", help="让它写一篇日记")
     p.add_argument("--state", action="store_true", help="打印当前状态")
     p.add_argument("--stats", action="store_true", help="打印今天/5小时/7天/本月用量与 token")
-    p.add_argument("--quota", action="store_true", help="查 OpenCode Go 额度（5h/周/月）")
-    p.add_argument("--refresh", action="store_true", help="配合 --quota：有 GO_USAGE_URL 时强制刷新官方用量")
+    p.add_argument("--quota", action="store_true", help="查当前渠道的 Go 额度或 DeepSeek 余额和花费")
+    p.add_argument("--refresh", action="store_true", help="配合 --quota 强制刷新官方数据")
     p.add_argument("--memory", action="store_true", help="看记忆分布（群/私聊隔离是否生效）")
     p.add_argument("--prune", action="store_true", help="清理超过 STATS_RETENTION_DAYS 的统计")
     p.add_argument("--say", type=str, help="以宠物身份主动发一条消息（测主动推送）")

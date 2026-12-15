@@ -104,7 +104,11 @@ class MemoryCompression:
     def model(self) -> str:
         if self.brain is None or getattr(self.brain, "mock", False):
             return ""
-        return getattr(getattr(self.brain, "cfg", None), "model", "") or ""
+        cfg = getattr(self.brain, "cfg", None)
+        if hasattr(cfg, "model_target"):
+            current = cfg.model_target()
+            return f"{current.provider}/{current.model}"
+        return getattr(cfg, "model", "") or ""
 
     def prepare(self, rows: Iterable[Any], context: dict[str, str]) -> str:
         sources = [{key: row[key] for key in _FIELDS} for row in rows]
@@ -220,6 +224,8 @@ class MemoryCompression:
                         return
                     if len(batch) < 2:
                         continue
+                    if self.model != draft["model"]:
+                        raise CompressionError("模型配置已改变，请重新核对范围")
                     if self.guard and self.guard():
                         raise CompressionError("已达到模型额度保护阈值")
                     calls += 1
@@ -229,6 +235,8 @@ class MemoryCompression:
                         json_mode=True, temperature=0.1, max_tokens=2000,
                         purpose="memory_compression", conv=group["conv"], scene=group["scope"],
                     )
+                    if self.model != draft["model"]:
+                        raise CompressionError("模型配置已改变，请重新核对范围")
                     group["proposals"].extend(_validate(raw, batch))
             self._finish(draft_id, "ready", groups)
         except Exception as exc:
@@ -273,6 +281,8 @@ class MemoryCompression:
                     return draft["result"]
                 if draft["status"] != "ready":
                     raise CompressionError("当前草稿不能替换记忆，请重新预览")
+                if self.model != draft["model"]:
+                    raise CompressionError("模型配置已改变，请重新核对范围")
                 groups = draft["groups"]
                 chosen = [g for g in groups if g["id"] in group_ids and g["proposals"]]
                 if (not chosen or any(type(i) is not int for i in group_ids)

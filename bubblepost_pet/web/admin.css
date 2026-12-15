@@ -639,3 +639,81 @@ nav a.nav-settings{display:none}
   .social-blocked-row{grid-template-columns:1fr}
   .social-save-bar button{width:100%}
 }
+
+/* 模型渠道和按日用量 */
+.llm-card{min-width:0;overflow-wrap:anywhere}
+.llm-card [hidden]{display:none!important}
+.llm-card .card-title>a,.llm-card .card-title>span{margin-left:auto}
+.llm-row,.llm-channel,.llm-chart-heading,.llm-periods,.llm-dates{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.llm-card form.llm-row,.llm-card summary+p,.llm-message:not(:empty),.llm-alert{margin-top:14px}
+.llm-card select{min-width:0;max-width:100%;flex:1 1 180px}
+.llm-card button:disabled,#llm-confirm button:disabled{opacity:.48;cursor:default}
+.llm-message,.llm-alert,#llm-day{font-size:13px;color:var(--text-2)}
+.llm-alert{color:var(--danger)}
+.llm-channel,.llm-metrics>div,.llm-periods{background:var(--inner-bg);border:1px solid var(--hairline);border-radius:var(--r-md)}
+.llm-channels,.llm-metrics,.llm-fields,.llm-balance{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.llm-channel{padding:15px 17px;justify-content:space-between}
+.llm-channel.active{background:color-mix(in oklab,var(--accent) 7%,transparent);border-color:color-mix(in oklab,var(--accent) 38%,transparent)}
+.llm-channel .chip{margin-left:9px}
+.llm-channel p{margin:5px 0 0}
+.llm-balance,.llm-fields{grid-template-columns:repeat(3,minmax(0,1fr));font-size:13px;color:var(--text-2);margin:18px 0}
+.llm-balance b,.llm-metrics b{display:block;font-size:clamp(18px,2vw,25px);font-weight:600;letter-spacing:-.025em;line-height:1.3;margin:6px 0;color:var(--text-1);font-variant-numeric:tabular-nums}
+.llm-balance>span:first-child b,.llm-metrics>div:first-child b{color:var(--accent)}
+.llm-metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:20px}
+.llm-metrics>div{padding:16px;font-size:13px;color:var(--text-2)}
+.llm-metrics small{font-size:12px}
+.llm-filters,.llm-chart-heading{justify-content:space-between}
+.llm-periods{padding:3px;gap:0}
+.llm-periods a{padding:6px 12px;border-radius:9px;color:var(--text-2);font-size:13px;text-align:center;white-space:nowrap}
+.llm-periods a:hover,.llm-periods .active{background:var(--inner-bg-hover);color:var(--accent);text-decoration:none}
+.llm-dates{font-size:13px;color:var(--text-2);gap:8px}
+.llm-dates input[type=date]{height:35px;font-size:13px;padding:4px 8px;min-width:0}
+.llm-chart-heading{margin:24px 0 6px}
+#llm-day{display:block;min-height:24px;font-variant-numeric:tabular-nums}
+.llm-plot,.llm-scroll{overflow-x:auto;scrollbar-width:thin;max-width:100%}
+.llm-plot{display:flex;gap:3px;background:repeating-linear-gradient(to top,var(--hairline) 0 1px,transparent 1px 25%) 0 0 / 100% calc(100% - 30px) no-repeat}
+.llm-plot button{position:relative;flex:1 0 46px;display:flex;align-items:center;justify-content:flex-end;flex-direction:column;gap:0;height:195px;padding:0;border-radius:0;transform:none}
+.llm-plot button,.llm-plot button:hover,.llm-plot button:active{background:none;box-shadow:none;filter:none}
+.llm-plot i{display:block;position:absolute;bottom:30px;width:66%;max-width:48px;height:calc(var(--bar-height)*.846);min-height:2px;border-radius:5px 5px 0 0;background:var(--accent);opacity:.72}
+.llm-plot button span{font-size:11px;font-weight:400;line-height:30px;color:var(--text-2)}
+.llm-plot button.selected i{opacity:1;background:var(--violet)}
+.llm-plot button.selected span{color:var(--violet)}
+@media(min-width:1100px){
+ .llm-plot.dense button{flex-basis:28px}
+ .llm-plot.dense button:nth-last-child(even) span{visibility:hidden}
+}
+.llm-breakdown{margin:22px 0}
+.llm-breakdown h3{font-size:15px;margin-bottom:10px}
+.llm-scroll table{min-width:570px;font-variant-numeric:tabular-nums}
+.llm-scroll :is(th,td):not(:first-child){text-align:right;white-space:nowrap}
+.llm-fields input{display:block;margin-top:7px;width:100%;min-width:0}
+.llm-card summary{cursor:pointer;font-weight:600}
+#llm-confirm{margin:auto;width:min(410px,92vw);border:1px solid var(--hairline);border-radius:var(--r-lg);padding:24px;color:var(--text-1);background:var(--surface-solid)}
+#llm-confirm::backdrop{background:rgba(0,0,0,.48)}
+#llm-confirm p{margin:16px 0 22px;color:var(--text-2);overflow-wrap:anywhere}
+#llm-confirm .llm-row{justify-content:flex-end}
+@media(max-width:760px){
+ .llm-channels,.llm-fields{grid-template-columns:1fr}
+ .llm-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .llm-metrics>div,.llm-channel{padding:12px}
+ .llm-balance{gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .llm-balance>span:first-child{grid-column:1/-1}
+ .llm-balance>span:first-child b{font-size:26px}
+ .llm-periods{width:100%}
+ .llm-periods a{flex:1;padding:7px 2px;font-size:12px}
+ .llm-dates{display:grid;width:100%;grid-template-columns:1fr auto 1fr;gap:6px}
+ .llm-dates input[type=date]{width:100%;padding:4px}
+ .llm-dates button{grid-column:1/-1}
+ .llm-plot button{flex-basis:calc((100% - 18px)/7);min-width:0}
+ .llm-plot button span{font-size:10px}
+ .llm-card:has(table) .llm-scroll table,.llm-scroll tbody{display:block;width:100%;min-width:0}
+ .llm-scroll thead{display:none}
+ .llm-scroll tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 16px;padding:12px;border:1px solid var(--hairline);border-radius:var(--r-md);margin-top:8px;background:var(--inner-bg)}
+ .llm-scroll td{display:block;padding:0;border:0;min-width:0}
+ .llm-scroll td:first-child,.llm-scroll td:last-child{font-weight:600}
+ .llm-scroll td:last-child{grid-area:1/2;color:var(--accent)}
+ .llm-scroll tr td[data-title]{font-variant-numeric:tabular-nums;text-align:left;white-space:normal}
+ .llm-scroll td[data-title]::before{content:attr(data-title);display:block;color:var(--text-2);font-size:11px}
+ .llm-scroll tr td:only-child{grid-area:1/1/2/3;color:var(--text-2);font-weight:400}
+ #llm-day{min-height:42px}
+}

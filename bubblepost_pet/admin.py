@@ -41,6 +41,8 @@ from .conversation import chat_route
 from .memory_compression import CompressionError, MemoryCompression
 from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
+from .llm import ModelError, list_models
+from .llm_panel import balance_view, channels, deepseek_page, model_card
 from .memory_filter import KIND_NAMES, memory_kind_label, memory_where, read_memory_filters
 from .social import SocialConfig, SocialError
 from .social_panel import parse_social_form, render_social_page
@@ -304,7 +306,7 @@ class AdminServer:
                 # 原生表单在 no-referrer 下发送 Origin: null。记忆页仅传 origin，
                 # 保留同源 POST 的校验能力，同时避免将查询串中的管理 token 用作 Referer。
                 path = urllib.parse.urlsplit(self.path).path
-                self.send_header("Referrer-Policy", "strict-origin" if path == "/memory" or
+                self.send_header("Referrer-Policy", "strict-origin" if path in ("/", "/quota", "/memory") or
                                  path.startswith("/memory/compress") or path == "/content" else "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
@@ -439,7 +441,22 @@ class AdminServer:
                     self.end_headers()
                     self.wfile.write(data)
                 elif u.path == "/quota/summary":
-                    self._send(self._quota_summary(outer.pet.quota.report()))
+                    target = outer.cfg.model_target()
+                    if "revision" in params and params["revision"][0] != (target.revision or "initial"):
+                        self._send("渠道已变化，请刷新页面", 409)
+                        return
+                    self._send(self._quota_summary(outer.pet.quota.report(target=target)))
+                elif u.path == "/llm/models":
+                    target = outer.cfg.model_target()
+                    try:
+                        if "revision" in params and params["revision"][0] != (target.revision or "initial"):
+                            raise ModelError("当前渠道已变化，请刷新页面")
+                        models = list_models(outer.cfg, target)
+                        if target != outer.cfg.model_target():
+                            raise ModelError("当前渠道已变化，请刷新页面")
+                        self._send_json({"models": models, "provider": target.provider})
+                    except ModelError as exc:
+                        self._send_json({"error": str(exc)}, 400)
                 elif u.path == "/":
                     self._home()
                 elif u.path == "/quota":
@@ -505,7 +522,8 @@ class AdminServer:
                     self._reject_unread_post("403")
                     return
                 if u.path.startswith("/memory/compress/") or u.path in (
-                        "/content/preview", "/content/semantic-sessions", "/memory/review"):
+                        "/content/preview", "/content/semantic-sessions", "/memory/review",
+                        "/llm/model", "/llm/provider", "/llm/prices"):
                     if not self._same_origin():
                         self._reject_unread_post("请求来源校验失败")
                         return
@@ -521,7 +539,19 @@ class AdminServer:
                     if not secrets.compare_digest(csrf, outer.panel_csrf.encode("ascii")):
                         self._send("表单校验失败，请刷新页面。", 403)
                         return
-                    if u.path == "/content/preview":
+                    if u.path.startswith("/llm/"):
+                        if form.get("confirmed") != ["yes"] or any(len(v) != 1 for v in form.values()):
+                            self._send_json({"error": "请先确认本次变更"}, 400)
+                            return
+                        try:
+                            target = outer.pet.models.change(u.path.split("/")[-1], {k: v[0] for k, v in form.items()})
+                        except ModelError as exc:
+                            self._send_json({"error": str(exc)}, 400)
+                        except Exception:
+                            self._send_json({"error": "设置未能保存，请检查存储状态后重试"}, 500)
+                        else:
+                            self._send_json({"ok": True, "provider": target.provider, "model": target.model})
+                    elif u.path == "/content/preview":
                         self._content_preview(form)
                     elif u.path == "/content/semantic-sessions":
                         if "sessions" not in form:
@@ -699,12 +729,14 @@ class AdminServer:
                     for k, v in status_items
                 )
                 quota = outer.pet.quota
-                quota_url = f" data-quota-url='/quota/summary?{q}'" if quota.remote_enabled() else ""
-                quota_summary = self._quota_summary(quota.report(allow_remote=False))
-                if outer.cfg.api_key:
+                target = outer.cfg.model_target()
+                quota_url = (f" data-quota-url='/quota/summary?{q}&revision={target.revision or 'initial'}'"
+                             if quota.remote_enabled(target) else "")
+                quota_summary = self._quota_summary(quota.report(allow_remote=False, target=target))
+                if target.api_key:
                     model_status = outer.store.state_value("model_reply_status") or "已配置，等待首次聊天调用"
                 else:
-                    model_status = "尚未配置。请在 .env 填写 DEEPSEEK_API_KEY 或 LLM_API_KEY 后重启。"
+                    model_status = "尚未配置。请设置 OPENCODE_API_KEY 或 DEEPSEEK_API_KEY 后重启。"
                 body = f"""
 <div class="grid">
 <div class="stat"><div class="stat-val">{total_mem}</div><div class="stat-lbl">记忆总数</div></div>
@@ -715,9 +747,8 @@ class AdminServer:
 <p class="muted" style="margin:-8px 2px 20px">内存占比 = {_esc(PROJECT_NAME)}主进程工作集 ÷ 服务器物理内存，不含 NapCat / QQ 等其他进程。{_esc(memory_detail)}</p>
 <div class="card"><div class="card-title">数值系统</div>
 <div class="status-grid">{status_html}</div></div>
-<div class="card"><div class="card-title">聊天模型</div>
-<p>{_esc(outer.cfg.model)} · {_esc(model_status)}</p></div>
-<div class="card"><div class="card-title">OpenCode Go 额度<a href='/quota?{q}' class='muted'>详情 / 刷新官方 →</a></div>
+{model_card(target, model_status, q, outer.panel_csrf)}
+<div class="card llm-card"><div class="card-title">{target.label} 额度<a href='/quota?{q}' class='muted'>详情 / 刷新官方 →</a></div>
 <div{quota_url}>{quota_summary}</div></div>
 <div class="card"><div class="card-title">记忆分布</div>
 <p class="muted">存储位置：{_esc(outer.store.storage_label)}</p>
@@ -730,6 +761,8 @@ class AdminServer:
                 self._send(self._page("概览", body))
 
             def _quota_summary(self, report):
+                if report.get("provider") == "deepseek":
+                    return balance_view(report, compact=True)
                 label = {"remote": "官方接口", "local": "本地累计", "mixed": "官方+本地"}[report["source"]]
                 checked = time.strftime("%m-%d %H:%M:%S", time.localtime(report["checked_at"]))
                 return (f"<p class='muted quota-source'>数据源 {label} · 更新于 {checked}</p>"
@@ -765,7 +798,13 @@ class AdminServer:
             def _quota(self, params):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 refresh = (params.get("refresh") or [""])[0] == "1"
-                rep = outer.pet.quota.report(refresh_remote=refresh)
+                target = outer.cfg.model_target()
+                rep = outer.pet.quota.report(refresh_remote=refresh, target=target)
+                switch = channels(outer.cfg, target, q, outer.panel_csrf)
+                if target.provider == "deepseek":
+                    body = deepseek_page(outer.store, target, rep, params, outer.cfg.admin_token, outer.panel_csrf)
+                    self._send(self._page("额度", switch + body))
+                    return
                 source_cn = {"remote": "官方接口", "local": "本地累计", "mixed": "官方+本地"}
                 rows_html = self._quota_rows(rep)
                 checked = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rep["checked_at"]))
@@ -775,7 +814,7 @@ class AdminServer:
                     for n in rep.get("notes", [])
                 )
                 cache_hint = ""
-                cached = outer.store.get_cache("go_usage")
+                cached = outer.store.get_cache(outer.pet.quota.cache_key(target))
                 if cached:
                     payload, ts = cached
                     try:
@@ -802,14 +841,14 @@ class AdminServer:
 <p class="muted" style="font-size:12.5px;line-height:1.9">
 官方接口 <code>GET opencode.ai/zen/go/v1/usage</code> 直接返回 5小时 / 每周 / 每月三个窗口的已用百分比与重置时间（rolling / weekly / monthly）。
 「强制刷新」会绕过 300 秒缓存实时拉取；接口不可达时自动退回本地 allowance 累计。面板只展示官方提供的这三个窗口。</p></div>"""
-                self._send(self._page("额度", body))
+                self._send(self._page("额度", switch + body))
 
             def _settings(self):
                 q = urllib.parse.urlencode({"token": outer.cfg.admin_token})
                 items = [
                     ("家庭与社交", "/social", "管理家庭成员角色、群聊回复策略、主动搭话比例与屏蔽名单"),
                     ("QQ 通道", "/qq", "扫码登录、快速登录、查看在线状态与掉线恢复"),
-                    ("额度", "/quota", "查看 5 小时、本周和本月额度，刷新官方数据"),
+                    ("额度", "/quota", "切换模型渠道，查看 Go 额度或 DeepSeek 余额与花费"),
                     ("指令", "/commands", "管理自定义指令，隐藏或恢复内置指令"),
                     ("人格", "/persona", "编辑自定义人格，或恢复内置人格"),
                     ("调参", "/tuning", "调整喂食、休息和数值消耗参数"),

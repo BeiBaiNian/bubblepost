@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 import os
 from pathlib import Path
 import socket
@@ -15,6 +16,10 @@ from psycopg.conninfo import make_conninfo
 from check_pg_business_recovery import LocalPostgres, ROOT
 from bubblepost_pet.pg_migrate import begin_import, check_empty, new_keyring
 from bubblepost_pet.pg_records import RecordKeys
+from bubblepost_pet.pg_store import PgStore
+from bubblepost_pet.config import Config
+from bubblepost_pet.llm import ModelSettings
+from bubblepost_pet.quota import spending
 
 
 def exercise(pg, root):
@@ -98,6 +103,31 @@ def exercise(pg, root):
     run("check", ok=False)
     assert markers() == before
     print("PASS  空快照导入、验证、应用角色 verify-full 通过，重复初始化、错密钥、缺 CA、禁用 TLS 被拒绝")
+    store = PgStore(dsn, str(ring), ca_file=str(pg.ca))
+    try:
+        cfg = Config(opencode_api_key="fixture-go", deepseek_api_key="fixture-deep")
+        models = ModelSettings(cfg, store)
+        models.change("provider", {"target": "deepseek", "provider": "opencode", "revision": ""})
+        store.record_usage({"billing_source": "go", "allowance": .75, "model": "glm-5.3-flash"})
+        store.record_usage({"billing_source": "deepseek", "cost": .25, "prompt_tokens": 1000,
+                            "cached_tokens": 500, "model": "deepseek-flash"}, purpose="chat")
+        store.record_usage({"billing_source": "deepseek_unrated", "model": "new-model"}, purpose="diary")
+        assert store.usage_summary(0, "deepseek")["unrated"] == 1
+        assert store.usage_windows()["month"]["calls"] == 1
+        assert store.overview(provider="deepseek")["windows"]["today"]["usage"]["cost"] == .25
+        stats = spending(store, date.today(), date.today())
+        assert stats["models"]["deepseek-flash"]["cached_tokens"] == 500
+        assert stats["total"]["calls"] == 2 and stats["purposes"]["diary"]["unrated"] == 1
+    finally:
+        store.db.close()
+    reopened = PgStore(dsn, str(ring), ca_file=str(pg.ca))
+    try:
+        cfg = Config(opencode_api_key="fixture-go", deepseek_api_key="fixture-deep")
+        ModelSettings(cfg, reopened)
+        assert cfg.provider == "deepseek" and "fixture" not in reopened.state_value("llm_runtime")
+    finally:
+        reopened.db.close()
+    print("PASS  应用角色读写加密渠道设置、跨连接恢复、按渠道和日期统计用量")
 
 
 def main():

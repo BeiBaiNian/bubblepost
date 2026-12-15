@@ -575,7 +575,7 @@ class Store:
             rows = self.db.execute("SELECT key,value FROM state WHERE key NOT IN "
                                    "('content_url_tag_key','content_database_identity','content_legacy_review_through',"
                                    "'account_conversations_v1','article_semantic_sessions',"
-                                   "'social_config','proactive_pending')").fetchall()
+                                   "'social_config','proactive_pending','llm_runtime')").fetchall()
         out: dict[str, Any] = {}
         for r in rows:
             v = r["value"]
@@ -795,7 +795,7 @@ class Store:
         conv: str = "",
         scene: str = "",
     ) -> None:
-        now = time.time()
+        now = usage.get("requested_at") or time.time()
         with self._lock:
             self.db.execute(
                 "INSERT INTO usage(ts, day, purpose, conv, scene, model, prompt_tokens, "
@@ -807,7 +807,7 @@ class Store:
                     (purpose or "")[:32],
                     (conv or "")[:64],
                     (scene or "")[:16],
-                    str(usage.get("model") or "")[:64],
+                    str(usage.get("model") or "")[:128],
                     int(usage.get("prompt_tokens") or 0),
                     int(usage.get("completion_tokens") or 0),
                     int(usage.get("total_tokens") or 0),
@@ -873,7 +873,16 @@ class Store:
                     out["chars_out"] += int(r["chars"])
         return out
 
-    def usage_summary(self, since: float) -> dict[str, Any]:
+    @staticmethod
+    def _usage_filter(provider):
+        if provider == "deepseek":
+            return " AND billing_source IN ('deepseek','deepseek_unrated')"
+        if provider == "opencode":
+            # 早期网关有 allowance 但没有 billing_source。
+            return " AND (billing_source IN ('go','opencode') OR (billing_source='' AND allowance>0))"
+        return ""
+
+    def usage_summary(self, since: float, provider=None) -> dict[str, Any]:
         with self._lock:
             row = self.db.execute(
                 "SELECT COUNT(*) calls, "
@@ -883,12 +892,14 @@ class Store:
                 "COALESCE(SUM(cached_tokens),0) cached_tokens, "
                 "COALESCE(SUM(reasoning_tokens),0) reasoning_tokens, "
                 "COALESCE(SUM(cost),0) cost, "
+                "COUNT(CASE WHEN billing_source='deepseek_unrated' THEN 1 END) unrated, "
                 "COALESCE(SUM(allowance),0) allowance "
-                "FROM usage WHERE ts >= ?",
+                "FROM usage WHERE ts >= ?" + self._usage_filter(provider),
                 (since,),
             ).fetchone()
         return {
             "calls": int(row["calls"]),
+            "unrated": int(row["unrated"]),
             "prompt_tokens": int(row["prompt_tokens"]),
             "completion_tokens": int(row["completion_tokens"]),
             "total_tokens": int(row["total_tokens"]),
@@ -898,22 +909,34 @@ class Store:
             "allowance": float(row["allowance"]),
         }
 
-    def usage_by_conv(self, since: float, limit: int = 12) -> list[dict[str, Any]]:
+    def deepseek_groups(self, start, end):
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT day, model, purpose, billing_source, count(*) calls, sum(cost) cost, "
+                "sum(prompt_tokens) prompt_tokens, sum(completion_tokens) completion_tokens, "
+                "sum(cached_tokens) cached_tokens, sum(reasoning_tokens) reasoning_tokens "
+                "FROM usage WHERE day BETWEEN ? AND ?" + self._usage_filter("deepseek") +
+                " GROUP BY day,model,purpose,billing_source", (start, end)).fetchall()
+        return [dict(row) for row in rows]
+
+    def usage_by_conv(self, since: float, limit: int = 12, provider=None) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
                 "SELECT conv, COUNT(*) calls, COALESCE(SUM(total_tokens),0) tokens, "
-                "COALESCE(SUM(allowance),0) allowance FROM usage WHERE ts >= ? "
-                "GROUP BY conv ORDER BY calls DESC LIMIT ?",
+                "COALESCE(SUM(cost),0) cost, COALESCE(SUM(allowance),0) allowance FROM usage WHERE ts >= ? "
+                + self._usage_filter(provider) +
+                " GROUP BY conv ORDER BY calls DESC LIMIT ?",
                 (since, max(1, limit)),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def usage_by_purpose(self, since: float, limit: int = 10) -> list[dict[str, Any]]:
+    def usage_by_purpose(self, since: float, limit: int = 10, provider=None) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
                 "SELECT purpose, COUNT(*) calls, COALESCE(SUM(total_tokens),0) tokens, "
                 "COALESCE(SUM(allowance),0) allowance FROM usage WHERE ts >= ? "
-                "GROUP BY purpose ORDER BY calls DESC LIMIT ?",
+                + self._usage_filter(provider) +
+                " GROUP BY purpose ORDER BY calls DESC LIMIT ?",
                 (since, max(1, limit)),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -936,23 +959,23 @@ class Store:
                 buckets[h]["out"] = int(r["out_n"] or 0)
         return buckets
 
-    def recent_usage(self, limit: int = 8) -> list[dict[str, Any]]:
+    def recent_usage(self, limit: int = 8, provider=None) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
-                "SELECT ts, purpose, conv, model, total_tokens, allowance, billing_source "
-                "FROM usage ORDER BY id DESC LIMIT ?",
+                "SELECT ts, purpose, conv, model, total_tokens, cost, allowance, billing_source "
+                "FROM usage WHERE 1" + self._usage_filter(provider) + " ORDER BY id DESC LIMIT ?",
                 (max(1, limit),),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def oldest_usage_ts(self, since: float) -> float | None:
+    def oldest_usage_ts(self, since: float, provider=None) -> float | None:
         with self._lock:
             row = self.db.execute(
-                "SELECT MIN(ts) t FROM usage WHERE ts >= ?", (since,)
+                "SELECT MIN(ts) t FROM usage WHERE ts >= ?" + self._usage_filter(provider), (since,)
             ).fetchone()
         return float(row["t"]) if row and row["t"] is not None else None
 
-    def overview(self, now: float | None = None) -> dict[str, Any]:
+    def overview(self, now: float | None = None, provider=None) -> dict[str, Any]:
         """一次查询所有窗口，给 --stats / /stats 用。"""
         now = float(now or time.time())
         today0 = day_start(now)
@@ -968,16 +991,16 @@ class Store:
         out: dict[str, Any] = {
             "now": now,
             "windows": {},
-            "by_conv": self.usage_by_conv(today0),
+            "by_conv": self.usage_by_conv(today0, provider=provider),
             "hours": self.hourly_events(today0, now),
-            "purposes": self.usage_by_purpose(now - 7 * 86400),
-            "recent": self.recent_usage(6),
+            "purposes": self.usage_by_purpose(now - 7 * 86400, provider=provider),
+            "recent": self.recent_usage(6, provider),
         }
         for key, since in windows:
             out["windows"][key] = {
                 "since": since,
                 "events": self.event_summary(since),
-                "usage": self.usage_summary(since),
+                "usage": self.usage_summary(since, provider),
             }
         return out
 
@@ -992,14 +1015,14 @@ class Store:
         }
         out: dict[str, dict[str, Any]] = {}
         for key, since in spans.items():
-            u = self.usage_summary(since)
+            u = self.usage_summary(since, "opencode")
             out[key] = {
                 "since": since,
                 "allowance": u["allowance"],
                 "cost": u["cost"],
                 "tokens": u["total_tokens"],
                 "calls": u["calls"],
-                "oldest": self.oldest_usage_ts(since),
+                "oldest": self.oldest_usage_ts(since, "opencode"),
             }
         return out
 

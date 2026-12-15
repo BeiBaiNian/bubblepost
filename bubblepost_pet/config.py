@@ -5,9 +5,33 @@ import hashlib
 import os
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from . import PROJECT_NAME
+
+OPENCODE_URL = "https://opencode.ai/inference/go/v1"
+DEEPSEEK_URL = "https://api.deepseek.com"
+
+
+def is_opencode(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+@dataclass(frozen=True)
+class ModelTarget:
+    provider: str
+    base_url: str
+    api_key: str = field(repr=False)
+    model: str
+    prices: tuple[str, ...] = ()
+    revision: str = ""
+
+    @property
+    def label(self):
+        return "OpenCode Go" if self.provider == "opencode" else "DeepSeek"
 
 
 def _default_session() -> str:
@@ -120,13 +144,21 @@ def _hour_range(text: str) -> tuple[float, float]:
 @dataclass
 class Config:
     # ---- LLM ----
-    api_key: str = ""
-    base_url: str = "https://api.deepseek.com"
-    model: str = "deepseek-chat"
+    api_key: str = field(default="", repr=False)
+    base_url: str = DEEPSEEK_URL
+    model: str = "deepseek-flash"
     temperature: float = 0.95
     max_tokens: int = 900
     timeout: int = 60
     session_id: str = ""
+    opencode_api_key: str = field(default="", repr=False)
+    opencode_base_url: str = OPENCODE_URL
+    opencode_model: str = "glm-5.3-flash"
+    deepseek_api_key: str = field(default="", repr=False)
+    deepseek_base_url: str = DEEPSEEK_URL
+    deepseek_model: str = "deepseek-flash"
+    deepseek_min_balance: float = 1.0
+    provider: str = field(init=False)
 
     # ---- 人格 ----
     pet_name: str = PROJECT_NAME
@@ -264,16 +296,56 @@ class Config:
     debug: bool = False
     fields: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        self._llm_lock = threading.Lock()
+        self._prices = ()
+        self._revision = ""
+        if self.api_key and not (self.opencode_api_key or self.deepseek_api_key):
+            if is_opencode(self.base_url):
+                self.opencode_api_key, self.opencode_base_url, self.opencode_model = self.api_key, self.base_url, self.model
+            else:
+                self.deepseek_api_key, self.deepseek_base_url, self.deepseek_model = self.api_key, self.base_url, self.model
+        self.provider = "opencode" if self.opencode_api_key or not self.deepseek_api_key else "deepseek"
+        if self.opencode_api_key or self.deepseek_api_key:
+            self.publish_model(self.channel(self.provider))
+
+    def channel(self, name: str) -> ModelTarget:
+        if name not in ("opencode", "deepseek"):
+            raise ValueError("未知模型渠道")
+        return ModelTarget(name, getattr(self, name + "_base_url"), getattr(self, name + "_api_key"),
+                           getattr(self, name + "_model"))
+
+    def publish_model(self, target: ModelTarget):
+        with self._llm_lock:
+            self.provider, self.base_url, self.api_key, self.model = (
+                target.provider, target.base_url, target.api_key, target.model)
+            self._prices, self._revision = target.prices, target.revision
+
+    def model_target(self) -> ModelTarget:
+        with self._llm_lock:
+            return ModelTarget(self.provider, self.base_url, self.api_key, self.model, self._prices, self._revision)
+
     @classmethod
     def from_env(cls) -> "Config":
         load_dotenv()
         qh_text = os.environ.get("QUIET_HOURS", "23:30-07:30")
         web_enabled = _bool("WEB_FETCH_ENABLED", True)
+        legacy = os.environ.get("LLM_API_KEY", "").strip()
+        deep_key = legacy or _secret("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY_FILE", strict=True)
+        deep_url = os.environ.get("DEEPSEEK_BASE_URL", "").strip().rstrip("/") or DEEPSEEK_URL
+        deep_model = os.environ.get("DEEPSEEK_MODEL", "").strip()
+        go_key = _secret("OPENCODE_API_KEY", "OPENCODE_API_KEY_FILE", strict=True)
+        go_url = os.environ.get("OPENCODE_BASE_URL", "").strip().rstrip("/")
+        go_model = os.environ.get("OPENCODE_MODEL", "").strip()
+        # 老实例把整套 OpenCode 配置放在 DEEPSEEK_* 下，绝不把这把 Key 同时当成 DeepSeek Key。
+        if is_opencode(deep_url):
+            go_key, go_url, go_model = go_key or deep_key, go_url or deep_url, go_model or deep_model
+            deep_key, deep_url, deep_model = "", DEEPSEEK_URL, ""
         return cls(
-            api_key=(os.environ.get("LLM_API_KEY", "").strip()
-                     or _secret("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY_FILE", strict=True)),
-            base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
-            model=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+            opencode_api_key=go_key, opencode_base_url=go_url or OPENCODE_URL,
+            opencode_model=go_model or "glm-5.3-flash",
+            deepseek_api_key=deep_key, deepseek_base_url=deep_url, deepseek_model=deep_model or "deepseek-flash",
+            deepseek_min_balance=max(0.0, _float("DEEPSEEK_MIN_BALANCE", 1.0)),
             temperature=_float("LLM_TEMPERATURE", 0.95),
             max_tokens=_int("LLM_MAX_TOKENS", 420),
             timeout=_int("LLM_TIMEOUT", 60),

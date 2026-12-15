@@ -22,7 +22,7 @@ python -m bubblepost_pet
 
 看到「自检通过」后，第二条命令会打开聊天提示符。输入「显示饥饿度」查询数值，输入 `/quit` 退出。想单独和它聊一句，可以执行 `python -m bubblepost_pet --ask "今天过得怎么样？"`。
 
-需要模型回复时，将 `.env.example` 复制为 `.env`，填写 `DEEPSEEK_API_KEY` 后重新启动。已有 `.env` 的实例直接编辑原文件。也可设置 `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL` 和宠物昵称 `PET_NAME`。[完整配置示例](.env.example)
+需要模型回复时，将 `.env.example` 复制为 `.env`，填写 `OPENCODE_API_KEY` 或 `DEEPSEEK_API_KEY` 后重新启动。已有实例直接编辑原文件。两个渠道都配置时，首次默认使用 OpenCode Go。未配置 Key 时仍可喂食和查状态。[完整配置示例](.env.example)
 
 如果泡泡说「咕噜……我的小脑袋这回没接上，只吐出了个泡泡。🐟」，说明这次聊天没有收到可用的模型回答。它会换着说几句，这些提示不会写进聊天记忆或增加经验。初次使用请先配置 Key，已经配好可以到管理面板「概览 → 聊天模型」查看最近一次聊天调用的结果。
 
@@ -34,7 +34,7 @@ python -m bubblepost_pet
 | 管理记忆 | 按会话筛选记忆、历史和日记。勾选待压缩记忆可先预览原文、跳过分组，再确认替换。不同机器人、群和私聊各有自己的聊天记录。 |
 | 家庭与社交 | 在面板热配置家庭成员角色设定、群聊回复策略（仅 `@`／免 `@`／仅旁听）、多目标主动搭话权重比例与屏蔽名单；支持连发消息合并、智能 `@` 与引用回复。 |
 | 阅读与追问 | 发网页或视频链接后，摘要回到原会话。可按标题、文章编号或「刚才这篇」追问，回复附原文分块和可用的字幕时间。 |
-| 管理实例 | Web 与 Android 共用同一面板，可查看 QQ 通道、内容投递和模型用量。OpenCode Go 支持本地统计与官方额度查询。 |
+| 管理实例 | Web 与 Android 共用同一面板，可切换模型渠道、查看 QQ 通道、内容投递、Go 额度和 DeepSeek 余额与花费。 |
 
 ## 网页面板与 Android
 
@@ -71,11 +71,26 @@ Windows 使用 NapCat.Shell 和官方 QQNT 时，先在 NapCat 启用 OneBot HTT
 
 Compose 将宿主机的 `BP_DATA_DIR`（默认 `./data`）挂到 `/app/data`，其下的 `napcat/qq`、`napcat/config`、`napcat/plugins` 分别挂到 NapCat。SQLite 默认库是 `/app/data/bubblepost-pet.db`。已有实例迁目录时，先停收、停止写入并备份，保留权限复制整个数据目录，再修改 `BP_DATA_DIR`。BubblePost 的 UID/GID 为 `10001:10001`。
 
-可在 `.env` 设置 `BP_APP_SECRETS_DIR` 为仓库外的私有目录，应用以只读方式挂载到 `/run/bubblepost-secrets`。例如把现有 OneBot 令牌保存在该目录的 `onebot-token`，清空 `ONEBOT_TOKEN` 并设置 `ONEBOT_TOKEN_FILE=/run/bubblepost-secrets/onebot-token`。`ADMIN_TOKEN_FILE`、`DEEPSEEK_API_KEY_FILE` 用法相同，使用模型密钥文件时也要清空 `LLM_API_KEY`。文件需可由部署者和应用 UID 读取。NapCat 的收发配置由启动脚本同步。QQ 登录主密钥可用 `QQ_LOGIN_KEY_FILE` 指定，切换已有实例时应先停写并复制匹配的原密钥。裸机运行时这些文件变量直接填写本机路径。
+可在 `.env` 设置 `BP_APP_SECRETS_DIR` 为仓库外的私有目录，应用以只读方式挂载到 `/run/bubblepost-secrets`。例如把现有 OneBot 令牌保存在该目录的 `onebot-token`，清空 `ONEBOT_TOKEN` 并设置 `ONEBOT_TOKEN_FILE=/run/bubblepost-secrets/onebot-token`。`ADMIN_TOKEN_FILE`、`OPENCODE_API_KEY_FILE`、`DEEPSEEK_API_KEY_FILE` 用法相同，使用模型密钥文件时也要清空 `LLM_API_KEY`。文件需可由部署者和应用 UID 读取。NapCat 的收发配置由启动脚本同步。QQ 登录主密钥可用 `QQ_LOGIN_KEY_FILE` 指定，切换已有实例时应先停写并复制匹配的原密钥。裸机运行时这些文件变量直接填写本机路径。
 
 更新时保留服务器原有 `.env` 和数据目录，再运行 `bash deploy/start.sh`。看到空面板时先检查后端与实际挂载源。生产使用经过验证并固定版本或 digest 的 `NAPCAT_IMAGE`。面板的「重启应用」调用 systemd。
 
 </details>
+
+### 切换模型与查看用量
+
+在「额度 → 模型渠道」切换已配置的 Key。在「概览 → 聊天模型」点击「获取可用模型」，选中模型后再次确认。保存时会向当前渠道重新核对模型列表。下一次调用直接使用新的选择，正在处理的请求沿用原配置。两个渠道的模型和当前选择保存在数据库中，重启后仍生效。面板不会改写 `.env` 或保存 Key。
+
+| 渠道 | 网关与默认模型配置 | 额度页 |
+| --- | --- | --- |
+| OpenCode Go | `OPENCODE_BASE_URL`、`OPENCODE_MODEL` | 5 小时、本周、本月额度。优先查询官方数据，不可用时累计本实例的 allowance。 |
+| DeepSeek | `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL` | 官方账户余额和本实例的人民币花费。可按日期查看每日用量、模型和用途明细。 |
+
+新配置使用 [OpenCode Go 的模型接口](https://opencode.ai/docs/console/api/models) 和 [DeepSeek 的模型接口](https://api-docs.deepseek.com/zh-cn/api/list-models/)。旧配置中，`LLM_API_KEY` 仍优先于 `DEEPSEEK_API_KEY`。如果 `DEEPSEEK_BASE_URL` 指向 `opencode.ai`，原来的整套凭据会归入 OpenCode。要启用双渠道，请先将原值移到 `OPENCODE_*`，再将 `DEEPSEEK_BASE_URL` 恢复为 `https://api.deepseek.com`，配置独立的 DeepSeek Key 并清空旧别名。
+
+DeepSeek [官方余额](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) 按币种显示，缓存两分钟。区间花费根据本实例记录的缓存命中输入、未命中输入和输出，按[官方单价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)估算。内置 Flash 和 V4 Pro 费率按北京时间及 2026、2027 年节假日区分时段。新模型没有单价时只统计用量，可在「核对与调整单价」设置固定费率，仅影响后续调用。历史未标记渠道的记录不会被补算成人民币花费。
+
+QQ 管理员可发送「查额度」或 `/quota`。命令行运行 `python -m bubblepost_pet --quota --refresh` 强制刷新，`--stats` 查看当前渠道统计。开启 `QUOTA_GUARD` 后，DeepSeek 最近一次查询显示账户不可用或人民币余额低于 `DEEPSEEK_MIN_BALANCE`（默认 1 元）时，会暂停自主思考。充值后可点击「刷新余额」更新保护状态。
 
 ### QQ 账号密码登录
 

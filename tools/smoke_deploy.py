@@ -70,6 +70,7 @@ def file_settings(root: Path) -> None:
         "ADMIN_TOKEN": private / "admin",
         "ONEBOT_TOKEN": data / "secrets" / "onebot-token",
         "DEEPSEEK_API_KEY": private / "model",
+        "OPENCODE_API_KEY": private / "go-key",
     }
     for name, path in files.items():
         path.write_bytes(("\ufefffixture-" + name + "\r\n").encode())
@@ -78,7 +79,8 @@ def file_settings(root: Path) -> None:
         "BP_DATA_DIR='./unused'\nBP_APP_SECRETS_DIR='../private files'\n"
         "ADMIN_TOKEN_FILE=/run/bubblepost-secrets/admin\n"
         "ONEBOT_TOKEN_FILE=/app/data/secrets/onebot-token\n"
-        "DEEPSEEK_API_KEY_FILE=/run/bubblepost-secrets/model\n", encoding="utf-8",
+        "DEEPSEEK_API_KEY_FILE=/run/bubblepost-secrets/model\n"
+        "OPENCODE_API_KEY_FILE=/run/bubblepost-secrets/go-key\n", encoding="utf-8",
     )
     originals = {name: path.read_bytes() for name, path in files.items()}
     with patch.object(os, "environ", {"BP_DATA_DIR": ".."}):
@@ -96,7 +98,7 @@ def file_settings(root: Path) -> None:
         check("自定义数据卷用于渲染，环境覆盖 .env", Path(first["data_dir"]) == data
               and all((data / "napcat" / child).is_dir() for child in ("qq", "config", "plugins"))
               and not (project / "data").exists() and not (project / "unused").exists())
-        check("三个文件密钥均未写回 .env，重复渲染保留源文件", first == again
+        check("四个文件密钥均未写回 .env，重复渲染保留源文件", first == again
               and first["admin_token"] == "fixture-ADMIN_TOKEN" and env == env_path.read_bytes()
               and all(b"fixture-" not in line for line in env.splitlines())
               and all(path.read_bytes() == originals[name] for name, path in files.items()))
@@ -104,6 +106,17 @@ def file_settings(root: Path) -> None:
             config["network"][side][0]["token"] == "fixture-ONEBOT_TOKEN"
             for side in ("httpServers", "httpClients")))
         before = (data / "napcat/config/onebot11.json").read_bytes()
+        for key in ("OPENCODE_API_KEY", "DEEPSEEK_API_KEY"):
+            files[key].write_bytes(b"")
+            try:
+                module.render(project)
+            except ValueError as exc:
+                refused = key + "_FILE" in str(exc) and "fixture-" not in str(exc)
+            else:
+                refused = False
+            files[key].write_bytes(originals[key])
+            check(f"渲染器拒绝空 {key}_FILE，保留原配置", refused and env_path.read_bytes() == env
+                  and (data / "napcat/config/onebot11.json").read_bytes() == before)
         files["ONEBOT_TOKEN"].unlink()
         try:
             module.render(project)
@@ -119,15 +132,16 @@ def file_settings(root: Path) -> None:
     runtime["QQ_LOGIN_KEY_FILE"] = str(private / "qq.key")
     with patch.object(os, "environ", runtime), patch("bubblepost_pet.config.load_dotenv"):
         cfg = Config.from_env()
-        check("应用读取三种文件及 QQ 主密钥路径",
-              (cfg.admin_token, cfg.onebot_token, cfg.api_key) == tuple("fixture-" + name for name in files)
+        check("应用读取双渠道凭据，默认使用 OpenCode",
+              (cfg.admin_token, cfg.onebot_token, cfg.deepseek_api_key, cfg.opencode_api_key)
+              == tuple("fixture-" + name for name in files) and cfg.api_key == cfg.opencode_api_key
               and cfg.qq_login_key_file == runtime["QQ_LOGIN_KEY_FILE"])
         with patch.dict(os.environ, {name: "direct-" + name for name in files}):
             cfg = Config.from_env()
-            check("旧明文设置优先", (cfg.admin_token, cfg.onebot_token, cfg.api_key)
+            check("旧明文设置优先", (cfg.admin_token, cfg.onebot_token, cfg.deepseek_api_key, cfg.opencode_api_key)
                   == tuple("direct-" + name for name in files))
             with patch.dict(os.environ, {"LLM_API_KEY": "alias"}):
-                check("保留 LLM_API_KEY 优先级", Config.from_env().api_key == "alias")
+                check("保留 LLM_API_KEY 优先级", Config.from_env().deepseek_api_key == "alias")
         for bad in (b" \n", b"x" * 4097, b"\xff"):
             files["ONEBOT_TOKEN"].write_bytes(bad)
             try:
@@ -158,7 +172,8 @@ def compose_configs(root: Path, command: list[str]) -> None:
             f"BP_DATA_DIR='{data_setting}'\nBP_APP_SECRETS_DIR='{private_setting}'\n"
             "BP_PG_SECRETS_DIR=./pg-secrets\nBP_PG_SERVICE_DATA_DIR=./pg-data\nNAPCAT_WEBUI_TOKEN=fixture-ui\n"
             "ONEBOT_TOKEN_FILE=/app/data/secrets/onebot-token\nADMIN_TOKEN_FILE=/run/bubblepost-secrets/admin\n"
-            "DEEPSEEK_API_KEY_FILE=/run/bubblepost-secrets/model\n", encoding="utf-8")
+            "DEEPSEEK_API_KEY_FILE=/run/bubblepost-secrets/model\n"
+            "OPENCODE_API_KEY_FILE=/run/bubblepost-secrets/go-key\n", encoding="utf-8")
         flags = ["-f", "docker-compose.yml"]
         if mode != "sqlite":
             flags.extend(["-f", "deploy/compose.pg.yml"])
@@ -175,7 +190,8 @@ def compose_configs(root: Path, command: list[str]) -> None:
               and Path(site["source"]) == host_secrets and site["read_only"]
               and {Path(m["source"]) for m in services["napcat"]["volumes"]} == {
                   host_data / "napcat" / name for name in ("qq", "config", "plugins")}
-              and all(not env[name] and env[name + "_FILE"] for name in ("ADMIN_TOKEN", "ONEBOT_TOKEN", "DEEPSEEK_API_KEY"))
+              and all(not env[name] and env[name + "_FILE"] for name in
+                      ("ADMIN_TOKEN", "ONEBOT_TOKEN", "DEEPSEEK_API_KEY", "OPENCODE_API_KEY"))
               and env["BP_STORAGE_BACKEND"] == ("sqlite" if mode == "sqlite" else "postgres")
               and ("postgres" in services) == (mode == "service")
               and ("/run/bubblepost-pg/keyring.json" in mounts) == (mode != "sqlite"))
@@ -240,6 +256,11 @@ def run_checks(root: Path, compose_bin: str | None) -> int:
           and windows_onebot["network"]["httpClients"][0]["url"] == "http://127.0.0.1:5700/")
 
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    template = (ROOT / ".env.example").read_text(encoding="utf-8")
+    check("双渠道模型、网关和凭据配置穿透 Compose", all(
+        key + "=" in template and key + ": $" + "{" + key + ":-}" in compose
+        for provider in ("OPENCODE", "DEEPSEEK") for key in (
+            provider + "_API_KEY", provider + "_API_KEY_FILE", provider + "_BASE_URL", provider + "_MODEL")))
     check("NapCat 和 OneBot 不发布主机端口", compose.count("ports:") == 1
           and "${BUBBLEPOST_BIND:-127.0.0.1}" in compose and "6099:" not in compose and "3000:" not in compose)
     check("BubblePost 与 NapCat 数据持久化", "source: ${BP_DATA_DIR:-./data}" in compose
@@ -289,6 +310,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compose", help="用指定的独立 Compose v2 可执行文件校验配置")
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("BP_", "ADMIN_", "ONEBOT_", "NAPCAT_", "DEEPSEEK_", "LLM_", "BUBBLEPOST_", "COMPOSE_"))}
+        ("BP_", "ADMIN_", "ONEBOT_", "NAPCAT_", "OPENCODE_", "DEEPSEEK_", "LLM_", "BUBBLEPOST_", "COMPOSE_"))}
     with tempfile.TemporaryDirectory(prefix="bubblepost-deploy-") as tmp, patch.object(os, "environ", clean_env):
         raise SystemExit(run_checks(Path(tmp), parser.parse_args().compose))

@@ -632,26 +632,64 @@ class PgStore(Store):
             rows = [self.db.keys.open("history", r) for r in reversed(records)]
             return [dict(role=r["role"], content=r["text"], ts=float(r["ts"])) for r in rows]
 
-    def usage_summary(self, since):
+    def _pg_usage_filter(self, provider):
+        def tag(name):
+            return self.db.keys.tag("usage.billing_source", name)
+        if provider == "deepseek":
+            return " AND billing_source_tag IN (%s,%s)", (tag("deepseek"), tag("deepseek_unrated"))
+        if provider == "opencode":
+            return (" AND (billing_source_tag IN (%s,%s) OR (billing_source_tag=%s AND allowance>0))",
+                    (tag("go"), tag("opencode"), tag("")))
+        return "", ()
+
+    def usage_summary(self, since, provider=None):
         with self.db:
             if "usage" in self.db.touched:
-                return super().usage_summary(since)
+                return super().usage_summary(since, provider)
             counters = ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens")
             sums = ", ".join(f"COALESCE(SUM({k}),0) AS {k}" for k in (*counters, "cost", "allowance"))
-            row, = self.db.query(f"SELECT count(*) AS calls, {sums} FROM {SCHEMA}.usage WHERE ts >= %s", (since,))
+            where, args = self._pg_usage_filter(provider)
+            unrated = self.db.keys.tag("usage.billing_source", "deepseek_unrated")
+            row, = self.db.query(f"SELECT count(*) AS calls, {sums}, "
+                                 f"count(*) FILTER (WHERE billing_source_tag=%s) AS unrated "
+                                 f"FROM {SCHEMA}.usage WHERE ts >= %s{where}", (unrated, since, *args))
             for k in counters:
                 row[k] = int(row[k])
             return row
 
-    def oldest_usage_ts(self, since):
+    def deepseek_groups(self, start, end):
         with self.db:
             if "usage" in self.db.touched:
-                return super().oldest_usage_ts(since)
-            return self.db.query(f"SELECT min(ts) AS t FROM {SCHEMA}.usage WHERE ts >= %s", (since,))[0]["t"]
+                return super().deepseek_groups(start, end)
+            where, args = self._pg_usage_filter("deepseek")
+            # 按加密标签分组，每组只解密一条记录来取显示名。
+            groups = self.db.query(
+                "SELECT min(id) AS sample, day, count(*) AS calls, sum(cost) AS cost, "
+                "sum(prompt_tokens) AS prompt_tokens, sum(completion_tokens) AS completion_tokens, "
+                "sum(cached_tokens) AS cached_tokens, sum(reasoning_tokens) AS reasoning_tokens "
+                f"FROM {SCHEMA}.usage WHERE day BETWEEN %s AND %s{where} "
+                "GROUP BY day,model_tag,purpose_tag,billing_source_tag", (start, end, *args))
+            if groups:
+                rows = self.db.query(f"SELECT * FROM {SCHEMA}.usage WHERE id=ANY(%s::bigint[])",
+                                     ([g["sample"] for g in groups],))
+                names = {row["id"]: self.db.keys.open("usage", row) for row in rows}
+                for group in groups:
+                    row = names[group.pop("sample")]
+                    group.update(day=str(group["day"]), model=row["model"], purpose=row["purpose"],
+                                 billing_source=row["billing_source"])
+            return groups
 
-    def overview(self, now=None):
+    def oldest_usage_ts(self, since, provider=None):
         with self.db:
-            return super().overview(now)
+            if "usage" in self.db.touched:
+                return super().oldest_usage_ts(since, provider)
+            where, args = self._pg_usage_filter(provider)
+            return self.db.query(f"SELECT min(ts) AS t FROM {SCHEMA}.usage WHERE ts >= %s{where}",
+                                 (since, *args))[0]["t"]
+
+    def overview(self, now=None, provider=None):
+        with self.db:
+            return super().overview(now, provider)
 
     def usage_windows(self, now=None):
         with self.db:
