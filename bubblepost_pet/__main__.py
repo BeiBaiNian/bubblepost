@@ -468,7 +468,10 @@ async def selftest() -> int:
     r = pet.try_quick_command("吃麻辣香锅", conv="private:1")
     check("自定义数值指令生效", r is not None and "饥饿 +20" in r
           and abs(float(store.state()["hunger"]) - 70) < 0.01, (r or "")[:40])
-    check("纯动作指令不拦截", pet.try_quick_command("跳个舞", conv="private:1") is None)
+    before_action = (store.memory_count(), store.history_count(), store.db.execute("SELECT COUNT(*) FROM event").fetchone()[0])
+    action_reply = await pet.reply("跳个舞", conv="private:1")
+    check("纯动作独立回复，不写入记忆、历史或事件", bool(action_reply) and before_action ==
+          (store.memory_count(), store.history_count(), store.db.execute("SELECT COUNT(*) FROM event").fetchone()[0]))
     check("自定义指令不误伤相似聊天",
           pet.try_quick_command("我想吃麻辣香锅面", conv="private:1") is None)
     store.set_state({"custom_commands": "[]"})
@@ -661,9 +664,8 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f"已清理超过 {cfg.stats_retention_days} 天的数据：{removed}")
         return 0
     if args.ask:
-        quick = pet.try_quick_command(args.ask, conv="private:cli")
-        if quick is not None:
-            print(quick)
+        if pet.is_command(args.ask):
+            print(await pet.command_reply(args.ask, "private:cli"))
             return 0
         from uuid import uuid4
         request_id = uuid4().hex

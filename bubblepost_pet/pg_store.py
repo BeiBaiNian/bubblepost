@@ -18,7 +18,7 @@ import time
 from uuid import UUID, uuid4
 
 from . import article_dependencies
-from .conversation import chat_route, qualify_legacy, shared_scope, target_peer
+from .conversation import chat_route, onebot_key, qualify_legacy, shared_scope, target_peer
 from .pg_records import CONTEXT, ENVELOPE, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, projection, visibility
 from .pg_tls import connect_verified
 from .store import SCHEMA as LOGICAL_SCHEMA, Store, scope_of
@@ -79,7 +79,15 @@ def pg_driver():
     return driver
 
 
-def memory_scope_filter(keys, conv, legacy_recall=False):
+def memory_scope_filter(keys, conv, legacy_recall=False, *, before=None):
+    where, args = _memory_scope(keys, conv, legacy_recall)
+    if before is not None:
+        where = f"({where}) AND (m.kind_tag<>%s OR m.ts<%s)"
+        args.extend((keys.tag("memory.kind", "chat"), before))
+    return where, args
+
+
+def _memory_scope(keys, conv, legacy_recall):
     tag = keys.tag
     route = chat_route(conv)
     if route:
@@ -402,6 +410,7 @@ class PgConnection:
 
     def _flush(self):
         writes = defaultdict(list)
+        old_bindings = []
         for table in reversed(KEYS):
             for key in sorted(self.touched.get(table, ())):
                 where = " AND ".join(f'"{k}"=?' for k in KEYS[table])
@@ -409,6 +418,10 @@ class PgConnection:
                 previous = self.original.get(table, {}).get(key)
                 if row is not None:
                     writes[table].append((dict(row), previous))
+                elif (previous and table == "content_binding" and self.touched.get("content_request")
+                      and not self.touched.get("content_item")):
+                    # 先创建新绑定并移动请求，防止旧绑定的级联删除误删请求。
+                    old_bindings.append(previous)
                 elif previous:
                     self._delete(table, previous)
         for table in KEYS:
@@ -422,6 +435,8 @@ class PgConnection:
                 self.query(f"SELECT setval(%s,%s,true) FROM {seq} WHERE last_value<%s "
                            "OR (last_value=%s AND NOT is_called)",
                            (seq, highest, highest, highest))
+        for previous in old_bindings:
+            self._delete("content_binding", previous)
 
 
 def _check_review_destination(table, origin, destination, kind):
@@ -560,6 +575,28 @@ class PgStore(Store):
             self.record_event("pg_review_" + action, conv=destination if action == "release" else "",
                               detail=f"{table} #{record_id} v{version}")
 
+    def bind_old_context(self, route):
+        for table in ("memory", "history", "diary"):
+            managed = "context_review" in self.db.columns
+            exclude = (f" AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.context_review c WHERE c.{table}_id=r.id)"
+                       if managed else "")
+            rows = self.db.query(f"SELECT r.* FROM {SCHEMA}.{table} r WHERE "
+                                 f"r.visibility IN ('review','self','journal'){exclude} FOR UPDATE")
+            for previous in rows:
+                data = self.db.keys.open(table, previous)
+                old = data.get("conv") or ""
+                new = onebot_key(old, route)
+                if old == new:
+                    continue
+                if managed and previous["visibility"] == "review":
+                    origin = {k: data[k] for k in ("conv", "scope") if k in data}
+                    self.db.remember_review_origin(table, data["id"], origin)
+                data["conv"] = new
+                if table == "memory":
+                    data["scope"] = scope_of(new)
+                cols = projection(self.db.keys, table, data, self.db.columns[table])
+                self.db._write_envelope(table, data, cols, previous)
+
     def inherit_memory_review(self, merged_id, source_ids):
         # _replace runs in one transaction. The original FK rows still exist until _flush.
         if "context_review" in self.db.columns and self.db.query(
@@ -586,7 +623,7 @@ class PgStore(Store):
             self.db.query(f"DELETE FROM {SCHEMA}.memory WHERE id=ANY(%s::bigint[])", (list(ids),))
 
     def add_memory(self, kind, text, weight=1.0, conv="self"):
-        conv = (conv or "self").strip() or "self"
+        conv = onebot_key((conv or "self").strip() or "self", self.onebot_route)
         with self.db:
             # A plain INSERT can join the outer PG transaction until a caller has
             # materialized memory locally. Later logical reads will see the inserted row.
@@ -596,18 +633,18 @@ class PgStore(Store):
             self.db._save("memory", dict(id=mid, ts=time.time(), kind=kind, text=text[:2000],
                                          weight=float(weight), scope=scope_of(conv), conv=conv), None)
 
-    def _recall_candidates(self, conv):
+    def _recall_candidates(self, conv, before=None):
         route = chat_route(conv)
         with self.db:
             if self.db.depth > 1 or (not self.isolation and not route):
-                return super()._recall_candidates(conv)
-            where, args = memory_scope_filter(self.db.keys, conv, self.legacy_recall)
+                return super()._recall_candidates(conv, before)
+            where, args = memory_scope_filter(self.db.keys, conv, self.legacy_recall, before=before)
             records = self.db.query(f"SELECT m.* FROM {SCHEMA}.reviewed_memory m WHERE ({where}) AND NOT EXISTS "
                                     f"(SELECT 1 FROM {SCHEMA}.content_dependency d WHERE d.memory_object=m.object_id) "
                                     "ORDER BY ts DESC,id DESC LIMIT 400", args)
             return [self.db.keys.open("memory", r) for r in records]
 
-    def recall_timed(self, query, limit=6, conv=""):
+    def recall_timed(self, query, limit=6, conv="", *, before=None):
         index = self.memory_index
         conv = (conv or "").strip()
         if limit > 0 and index and index.mode(conv):
@@ -615,22 +652,28 @@ class PgStore(Store):
             with self.db.mutex:
                 nested = self.db.depth > 0
             if not nested:
-                return index.recall(query, limit, conv, super().recall_timed)
-        return super().recall_timed(query, limit, conv)
+                return index.recall(query, limit, conv, super().recall_timed, before=before)
+        return super().recall_timed(query, limit, conv, before=before)
 
-    def history(self, turns=12, conv="", *, for_model=False):
+    def history(self, turns=12, conv="", *, for_model=False, include_readings=True, versions=None):
         conv = (conv or "").strip()
         if not conv:
             return []
         with self.db:
             if self.db.depth > 1 or (not self.isolation and not chat_route(conv)):
-                return super().history(turns, conv, for_model=for_model)
-            exclude = (f" AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.content_dependency d "
-                       "WHERE d.history_object=h.object_id)") if for_model else ""
-            records = self.db.query(f"SELECT h.* FROM {SCHEMA}.reviewed_history h WHERE conv_tag=%s{exclude} "
+                return super().history(turns, conv, for_model=for_model, include_readings=include_readings,
+                                       versions=versions)
+            records = self.db.query(f"SELECT * FROM {SCHEMA}.reviewed_history WHERE conv_tag=%s "
                                     "ORDER BY id DESC LIMIT %s", (self.db.keys.tag("conversation", conv), max(1, turns)*2))
-            rows = [self.db.keys.open("history", r) for r in reversed(records)]
-            return [dict(role=r["role"], content=r["text"], ts=float(r["ts"])) for r in rows]
+            rows = [self.db.keys.open("history", r) for r in records]
+            sources = {}
+            if for_model and rows:
+                for link in self.db.query(
+                        f"SELECT h.id,d.item_id FROM {SCHEMA}.content_dependency d "
+                        f"JOIN {SCHEMA}.history h ON h.object_id=d.history_object WHERE h.id=ANY(%s::bigint[])",
+                        ([r["id"] for r in rows],)):
+                    sources.setdefault(str(link["id"]), set()).add(link["item_id"])
+            return self._history_rows(rows, sources, conv, include_readings, versions)
 
     def _pg_usage_filter(self, provider):
         def tag(name):

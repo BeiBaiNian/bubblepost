@@ -9,6 +9,7 @@ from uuid import uuid4
 from .article_encoder import ModelUnavailable
 from .conversation import chat_route, shared_scope
 from .pg_records import SCHEMA
+from .store import _tokens
 
 
 def _scopes(db, conv):
@@ -162,7 +163,7 @@ class PgArticleIndex:
                 raise RuntimeError("文章索引处理失败") from error
         return True
 
-    def search(self, question, conv, item_id=None):
+    def search(self, question, conv, item_id=None, *, implicit=False):
         if not conv:
             return None
         scopes, tags = _scopes(self.db, conv)
@@ -209,7 +210,15 @@ class PgArticleIndex:
         if runner_up is not None and score - runner_up < 0.04:
             return None
         hits = [row for s, row in scores if row["item_id"] == best["item_id"] and s >= score - 0.10][:3]
-        return self._excerpts(best, hits, scopes, tags)
+        result = self._excerpts(best, hits, scopes, tags)
+        if result and implicit and runner_up is None and score < 0.65:
+            # 只有一篇可见文章时无法用排名区分相关性，中等相似度还需要正文词组佐证。
+            item, chunks = result
+            terms = set(_tokens(question)) & set(_tokens(item["title"] + " " + " ".join(c["text"] for c in chunks)))
+            terms -= {"什么", "怎么", "如何", "哪个", "多少", "可以", "应该", "一下", "是不是", "为什么"}
+            if sum(len(w) >= 2 for w in terms) < 2:
+                return None
+        return result
 
     def _excerpts(self, best, hits, scopes, tags):
         item_id, revision = best["item_id"], best["revision"]

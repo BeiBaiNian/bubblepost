@@ -671,7 +671,7 @@ class SocialHumanlikeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("旁人聊天", question)
         _, reason = adapter._accept_message(dict(first, message_id=76, message="单独的闲聊"))
         self.assertEqual(reason, "require_at")
-        for command in ("/quota", "/memory", "查额度"):
+        for command in ("/quota", "/memory", "/memory\t1", "/diary\n今天", "/play", "/collect", "查额度"):
             event = dict(first, user_id=MOM, message=at + command)
             self.assertEqual(adapter._policy_reason(event, BOT), "owner_command")
             self.assertEqual(adapter._policy_reason(dict(event, user_id=DAD), BOT), "")

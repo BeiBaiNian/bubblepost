@@ -51,3 +51,19 @@ def shared_scope(route: str) -> str:
     if route.startswith(("onebot:", "telegram:")):
         return "self:" + route
     return "self"
+
+
+def onebot_key(conv: str, route: str) -> str:
+    """仅补全旧 QQ 会话，保留其他账号、Telegram、CLI 和未知来源。"""
+    if not route.startswith("onebot:") or not account_route(route):
+        return conv
+    if conv in ("self", "journal"):
+        return f"{conv}:{route}"
+    if re.fullmatch(r"(private|group):[1-9][0-9]{0,19}", conv):
+        return qualify_legacy(conv, route) or conv
+    return conv
+
+
+def short_key(conv: str, route: str) -> str:
+    peer = target_peer(conv, route)
+    return ":".join(peer) if peer else conv

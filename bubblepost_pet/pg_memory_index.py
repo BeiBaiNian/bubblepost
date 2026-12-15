@@ -219,14 +219,14 @@ class PgMemoryIndex:
         return [sum(a * b for a, b in zip(values, query_vector))
                 for values in struct.iter_unpack(f"<{self.encoder.dimension}f", packed)]
 
-    def search(self, query, limit, conv, *, counts=None, exact=True):
+    def search(self, query, limit, conv, *, counts=None, exact=True, before=None):
         """None signals technical fallback. An empty list is a valid semantic result."""
         if limit <= 0 or self.token_budget <= 0 or not query.strip() or target_peer(conv, chat_route(conv)) is None:
             return []
         if counts is None:
             counts = {}
         counts.update(candidates=0, pending=0, decrypted_vectors=0)
-        where, args = memory_scope_filter(self.db.keys, conv)
+        where, args = memory_scope_filter(self.db.keys, conv, before=before)
         with self.db:
             rows = self.db.query(
                 f"SELECT m.id,m.object_id,m.row_version,m.ts,m.weight,v.object_id AS vector_id "
@@ -331,11 +331,11 @@ class PgMemoryIndex:
         lines = [f"[{_format_ts(ts)}] {text}" for ts, text in sorted(hits, key=lambda hit: hit[0])]
         return self.encoder.token_count(memory_context(lines))
 
-    def recall(self, query, limit, conv, keyword):
+    def recall(self, query, limit, conv, keyword, *, before=None):
         start = time.monotonic()
         counts = {}
         try:
-            hits = self.search(query, limit, conv, counts=counts)
+            hits = self.search(query, limit, conv, counts=counts, before=before)
         except ModelUnavailable:
             counts["fallback_reason"] = "model_unavailable"
             hits = None
@@ -345,7 +345,7 @@ class PgMemoryIndex:
         if self.mode(conv) == "shadow":
             counts["semantic_ms"] = round((time.monotonic() - start) * 1000)
             start = time.monotonic()
-            baseline = keyword(query, limit, conv)
+            baseline = keyword(query, limit, conv, before=before)
             counts.update(fallback=hits is None, keyword_ms=round((time.monotonic() - start) * 1000),
                           keyword_hits=len(baseline), semantic_hits=len(hits or []),
                           common_hits=len(set(baseline).intersection(hits or [])))
@@ -356,4 +356,4 @@ class PgMemoryIndex:
                     pass
             print("[memory-shadow]", json.dumps(counts, sort_keys=True), flush=True)
             return baseline
-        return keyword(query, limit, conv) if hits is None else hits
+        return keyword(query, limit, conv, before=before) if hits is None else hits

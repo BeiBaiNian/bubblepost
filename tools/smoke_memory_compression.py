@@ -25,8 +25,7 @@ class Model:
 
     @staticmethod
     def merge(rows):
-        ids = [r["id"] for r in rows if r["text"].startswith("虚构重复偏好")]
-        return {"proposals": [{"source_ids": ids, "text": "  喜爱虚构的月刊  "}] if len(ids) > 1 else []}
+        return {"summary": "  喜爱虚构的月刊  "}
 
     def chat(self, messages, **options):
         self.calls.append((messages, options))
@@ -67,166 +66,101 @@ class CompressionTest(unittest.TestCase):
             time.sleep(0.005)
         self.fail("后台生成未完成")
 
-    def test_groups_validated_atomic_receipt(self):
-        for conv in ("private:a", "private:b", "group:x", "self", "legacy", "journal"):
-            self.row(conv, weight=3)
-            self.row(conv, weight=1)
-        self.row(text="后来改为只读虚构年刊")
-        self.row(kind="sticker")
-        with self.store._lock, self.store.db:
-            self.store.db.execute("UPDATE memory SET ts=id+1700000000")
-        before = self.sources()
+    def test_one_summary_for_100_records_and_manual_edit(self):
+        for i in range(100):
+            self.row(text=f"虚构第 {i} 件事", kind="chat" if i % 2 else "episodic")
+        originals = self.sources()
         draft = self.prepare()
-        self.assertEqual(self.model.calls, [])
         data = self.generate(draft)
-        self.assertEqual(self.sources(), before)
-        self.assertEqual(len(data["groups"]), 7)
-        all_rows = {r["id"]: r for r in before}
-        for messages, options in self.model.calls:
-            rows = [all_rows[r["id"]] for r in json.loads(messages[1]["content"])]
-            self.assertEqual({(r["conv"], r["scope"]) for r in rows}, {(options["conv"], options["scene"])})
-            self.assertEqual({r["kind"] for r in rows}, {"chat"})
-            self.assertEqual(options["purpose"], "memory_compression")
-            self.assertTrue(options["json_mode"])
-        selected = next(g for g in data["groups"] if g["conv"] == "private:a" and g["kind"] == "chat")
-        self.row(text="并发新增的虚构记录")
-        proposed = selected["proposals"][0]
-        self.assertEqual(proposed["source_ids"], [1, 2])
-        self.assertEqual(self.service.confirm(draft, [selected["id"]]), {"removed": 2, "inserted": 1})
-        after = self.sources()
-        self.assertEqual(after[:-2], before[2:])
-        self.assertEqual(after[-2]["text"], "并发新增的虚构记录")
-        self.assertEqual(after[-1], {**before[1], "id": after[-1]["id"], "weight": 3,
-                                     "text": proposed["text"]})
-        self.assertIn(proposed["text"], self.store.recall("月刊", 100, conv="private:a"))
-        self.assertNotIn(proposed["text"], self.store.recall("月刊", 100, conv="private:b"))
-        self.assertEqual(self.service.confirm(draft, [selected["id"]]), {"removed": 2, "inserted": 1})
-        self.assertEqual(after, self.sources())
-        # 模拟服务重启，重复确认读取事务一起保存的回执。
+        self.assertEqual(self.sources(), originals)
+        self.assertEqual(len(self.model.calls), 1)
+        messages, options = self.model.calls[0]
+        self.assertEqual([r["id"] for r in json.loads(messages[1]["content"])], list(range(1, 101)))
+        self.assertTrue(options["json_mode"])
+        self.assertEqual(options["conv"], "private:a")
+        self.assertEqual(data["groups"][0]["summary"], "喜爱虚构的月刊")
+        for text in ("", "   ", "很" * 401, None):
+            with self.assertRaises(CompressionError):
+                self.service.confirm(draft, text)
+        self.assertEqual(self.service.confirm(draft, "手工修订"), {"removed": 100, "inserted": 1})
+        row, = self.sources()
+        self.assertEqual((row["kind"], row["conv"], row["weight"], row["text"]),
+                         ("summary", "private:a", 1.2, "手工修订"))
+        self.assertEqual(row["ts"], originals[-1]["ts"])
         restarted = MemoryCompression(self.store, self.model)
-        self.assertEqual(restarted.confirm(draft, [selected["id"]]), {"removed": 2, "inserted": 1})
+        self.assertEqual(restarted.confirm(draft, "重复提交"), {"removed": 100, "inserted": 1})
+        self.assertEqual(self.sources(), [row])
 
-    def test_changed_source_aborts_all_groups(self):
-        for change in ("text='更正'", "conv='private:c'", "scope='journal'", "kind='say'", "ts=1", "weight=7", "delete"):
-            with self.subTest(change=change):
-                with self.store.db:
-                    self.store.db.execute("DELETE FROM memory")
-                for conv in ("private:a", "private:b"):
-                    self.row(conv)
-                    self.row(conv)
-                draft = self.prepare()
-                groups = self.generate(draft)["groups"]
-                changed_id = groups[-1]["sources"][0]["id"]
-                with self.store._lock, self.store.db:
-                    if change == "delete":
-                        self.store.db.execute("DELETE FROM memory WHERE id=?", (changed_id,))
-                    else:
-                        self.store.db.execute(f"UPDATE memory SET {change} WHERE id=?", (changed_id,))
-                before = self.sources()
-                with self.assertRaisesRegex(CompressionError, "来源"):
-                    self.service.confirm(draft, [groups[0]["id"]])
-                self.assertEqual(self.sources(), before)
-                self.assertEqual(self.service.get(draft)["status"], "conflict")
+    def test_reject_mixed_ownership_or_unbounded_input(self):
+        self.row()
+        for conv in ("private:b", "group:a", "self", "journal", "legacy"):
+            self.row(conv)
+            with self.assertRaises(CompressionError):
+                self.service.prepare([self.sources()[0], self.sources()[-1]], {})
+        for _ in range(101):
+            self.row(text="甲" * 2000)
+        for batch in (self.sources()[:1], self.sources()[-101:], self.sources()[-30:]):
+            with self.assertRaises(CompressionError):
+                self.service.prepare(batch, {})
+        self.assertEqual(self.model.calls, [])
 
-    def test_bounded_batches_and_late_batch_failure(self):
-        for _ in range(85):
-            self.row(text="虚构重复偏好：" + "月刊" * 300)
-        before = self.sources()
+    def test_changed_source_aborts(self):
+        self.row()
+        self.row()
         draft = self.prepare()
-        data = self.generate(draft)
-        self.assertGreater(len(self.model.calls), 2)
-        self.assertEqual(len(data["groups"]), 1)
-        for messages, options in self.model.calls:
-            self.assertLessEqual(len(messages[-1]["content"]), 12000)
-            self.assertLessEqual(options["max_tokens"], 2000)
-        self.assertEqual(self.sources(), before)
-        draft = self.prepare()
-        self.model.calls.clear()
-
-        def fail_later(rows):
-            if len(self.model.calls) == 3:
-                raise TimeoutError("私有网关消息")
-            return Model.merge(rows)
-
-        self.model.respond = fail_later
-        error = self.generate(draft, "failed")["error"]
-        self.assertIn("第 3 批", error)
-        self.assertNotIn("私有网关", error)
+        self.generate(draft)
+        self.store.delete_memory(1)
         with self.assertRaises(CompressionError):
-            self.service.confirm(draft, [1])
-        self.assertEqual(self.sources(), before)
+            self.service.confirm(draft, "改动")
+        self.assertEqual(self.service.get(draft)["status"], "conflict")
+        self.assertEqual(self.store.memory_count(), 1)
 
     def test_failed_draft_retries_frozen_sources(self):
-        for _ in range(30):
-            self.row()
+        self.row()
+        self.row()
         draft = self.prepare()
-        frozen = self.sources()
-        self.model.respond = lambda rows: self.model.merge(rows) if len(self.model.calls) == 1 else ""
+        self.model.respond = lambda rows: 1 / 0
         failed = self.generate(draft, "failed")
-        self.assertEqual(failed["groups"][0]["proposals"], [])
-        self.row(text="在失败草稿之后新增")
+        self.assertNotIn("ZeroDivisionError", failed["error"])
+        self.row(text="新增")
         self.model.respond = self.model.merge
-        retried = self.generate(draft)
-        self.assertEqual(retried["groups"][0]["sources"], frozen)
-        self.assertEqual(len(retried["groups"][0]["proposals"]), 2)
-        self.assertEqual(self.sources()[:-1], frozen)
-        with self.store.db:
-            self.store.db.execute("UPDATE memory_compression_draft SET expires_at=0 WHERE id=?", (draft,))
-        with self.assertRaises(CompressionError):
-            self.service.start(draft)
-        self.assertEqual(self.service.get(draft)["status"], "expired")
-        with self.assertRaises(CompressionError):
-            self.service.get(draft)
+        self.generate(draft)
+        self.assertEqual(self.model.calls[0][0], self.model.calls[1][0])
+        self.service.confirm(draft, "摘要")
+        self.assertEqual([r["text"] for r in self.sources()], ["新增", "摘要"])
 
     def test_invalid_model_output(self):
         self.row()
         self.row()
-        self.row("group:other")
-        before = self.sources()
-        for bad in ("", {}, {"proposals": None}, {"proposals": ["x"]},
-                    {"proposals": [{"source_ids": [1, 2], "text": "合并"}, {"source_ids": [1], "text": "重复"}]},
-                    *({"proposals": [{"source_ids": ids, "text": body}]} for ids, body in [
-                        ([1, 3], "跨组"), ([1, 999], "越界"), ([1, 1], "重复"), ([True, 2], "布尔"),
-                        ([], "空列表"), ([1, 2], ""), ([1, 2], "长" * 2001),
-                    ])):
+        for bad in ("", {}, {"summary": []}, {"summary": " "}, {"summary": "甲"*401},
+                    {"summary": "\ud800"}, {"proposals": []}, {"summary": "x", "ids": [1]}):
             self.model.respond = lambda rows: bad
             draft = self.prepare()
-            data = self.generate(draft, "failed")
-            self.assertIn("来源编号", data["error"])
-            self.assertEqual(self.sources(), before)
+            self.generate(draft, "failed")
             with self.assertRaises(CompressionError):
-                self.service.confirm(draft, [1])
+                self.service.confirm(draft, "无效")
+        self.assertEqual(len(self.sources()), 2)
 
-    def test_no_benefit_no_model_quota_expiry(self):
+    def test_model_quota_and_expiry(self):
         self.row()
         self.row()
-        before = self.sources()
-        for response in ({"proposals": []}, {"proposals": [{"source_ids": [1], "text": "短"}]},
-                         {"proposals": [{"source_ids": [1, 2], "text": "较长" * 80}]}):
-            self.model.respond = lambda rows: response
-            draft = self.prepare()
-            self.assertFalse(self.generate(draft)["groups"][0]["proposals"])
-            with self.assertRaises(CompressionError):
-                self.service.confirm(draft, [1])
-        self.model.mock = True
         draft = self.prepare()
-        self.assertEqual(self.service.get(draft)["model"], "")
-        with self.assertRaisesRegex(CompressionError, "配置模型"):
+        self.model.mock = True
+        with self.assertRaises(CompressionError):
             self.service.start(draft)
         self.model.mock = False
         self.guard = True
-        draft = self.prepare()
-        self.assertIn("额度", self.generate(draft, "failed")["error"])
+        self.generate(draft, "failed")
+        self.assertFalse(self.model.calls)
         self.guard = False
-        self.model.respond = self.model.merge
-        draft = self.prepare()
         self.generate(draft)
-        with self.store.db:
-            self.store.db.execute("UPDATE memory_compression_draft SET expires_at=0 WHERE id=?", (draft,))
-        self.assertEqual(self.service.get(draft)["status"], "expired")
+        self.model.cfg = SimpleNamespace(model="changed")
         with self.assertRaises(CompressionError):
-            self.service.confirm(draft, [1])
-        self.assertEqual(self.sources(), before)
+            self.service.confirm(draft, "修改")
+        with self.store.db:
+            self.store.db.execute("UPDATE memory_compression_draft SET expires_at=0")
+        self.assertEqual(self.service.get(draft)["status"], "expired")
+        self.assertEqual(len(self.sources()), 2)
 
     def test_cancel_while_call_in_flight(self):
         for _ in range(50):
@@ -255,7 +189,7 @@ class CompressionTest(unittest.TestCase):
         self.assertEqual(len(self.model.calls), 1)
         self.assertEqual(self.service.get(draft)["status"], "cancelled")
         with self.assertRaises(CompressionError):
-            self.service.confirm(draft, [1])
+            self.service.confirm(draft, "取消")
         self.assertEqual(self.sources(), before)
 
     def test_failed_sql_restores_rows_and_receipt(self):
@@ -268,14 +202,14 @@ class CompressionTest(unittest.TestCase):
             self.store.db.execute("CREATE TRIGGER stop_delete BEFORE DELETE ON memory WHEN OLD.id=3 "
                                   "BEGIN SELECT RAISE(ABORT, 'fixture'); END")
         with self.assertRaisesRegex(CompressionError, "回滚"):
-            self.service.confirm(draft, [1])
+            self.service.confirm(draft, "摘要")
         self.assertEqual(self.sources(), before)
         self.assertEqual(self.service.get(draft)["status"], "ready")
         with self.store.db:
             self.store.db.execute("DROP TRIGGER stop_delete")
         with self.assertRaises(CompressionError):
             self.service.confirm(draft, [42])
-        self.assertEqual(self.service.confirm(draft, [1]), {"removed": 4, "inserted": 1})
+        self.assertEqual(self.service.confirm(draft, "摘要"), {"removed": 4, "inserted": 1})
 
 
 if __name__ == "__main__":

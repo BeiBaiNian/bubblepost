@@ -20,6 +20,16 @@ class MessageInbox:
         self.db = store.db
         self.articles = ContentStore(store)
 
+    def allow_ephemeral(self, account: str, conv: str, upstream: str) -> bool:
+        """升级前已持久受理过的同一消息不能再次执行。只读，不创建指令回执。"""
+        with self.store._lock:
+            if self.db.execute("SELECT paused FROM ingress_control WHERE id=1").fetchone()[0]:
+                raise InboxBusy("maintenance")
+            return not self.db.execute(
+                "SELECT 1 FROM message_receipt WHERE account=? AND conv=? AND upstream=?",
+                (account, conv, upstream),
+            ).fetchone()
+
     def accept(self, account: str, conv: str, upstream: str, event: dict, *, reading_urls=()) -> tuple[int, bool]:
         now = time.time()
         with self.store.atomic():

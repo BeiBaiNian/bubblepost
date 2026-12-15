@@ -205,7 +205,9 @@ def exercise_review(store, server, page, cfg):
     assert "review fixture" in store.recall("", conv=group) and "review fixture" not in store.recall("", conv=other)
     released = store.admin_memory(mid)
     assert released["pg_version"] == row["pg_version"] + 1
-    draft = server.compression.prepare([released], {"selection": "测试"})
+    store.add_memory("chat", "same conversation", conv=group)
+    peer = store.admin_record_page("memory", 1, 1)[2][0]
+    draft = server.compression.prepare([released, peer], {"selection": "测试"})
     second = PgStore(cfg.pg_dsn, cfg.pg_keyring_file)
     try:
         assert "review fixture" in second.recall("", conv=group)
@@ -221,7 +223,7 @@ def exercise_review(store, server, page, cfg):
         store.add_memory("chat", "second review fixture", conv=other)
         sources = [r for r in store.admin_record_page("memory", 1, 10)[2] if r["conv"] == other]
         model = Model()
-        model.respond = lambda rows: {"proposals": [{"source_ids": [r["id"] for r in rows], "text": "合并后的复核记忆"}]}
+        model.respond = lambda rows: {"summary": "合并后的复核记忆"}
         compression = MemoryCompression(store, model)
         merged_draft = compression.prepare(sources, {"selection": "合成测试"})
         compression.start(merged_draft)
@@ -229,7 +231,7 @@ def exercise_review(store, server, page, cfg):
         while (details := compression.get(merged_draft))["status"] == "running" and time.monotonic() < deadline:
             time.sleep(0.01)
         assert details["status"] == "ready", details["error"]
-        assert compression.confirm(merged_draft, [details["groups"][0]["id"]]) == {"removed": 2, "inserted": 1}
+        assert compression.confirm(merged_draft, details["groups"][0]["summary"]) == {"removed": 2, "inserted": 1}
         merged = second.admin_record_page("memory", 1, 1)[2][0]
         assert merged["pg_reviewable"] and "合并后的复核记忆" in second.recall("", conv=other)
         assert not second.admin_memory(mid) and "合并后的复核记忆" not in second.recall("", conv=group)

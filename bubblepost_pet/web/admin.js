@@ -14,6 +14,56 @@ setTheme(localStorage.getItem("theme") === "light");
 
 function toggleAll(input) {
   for (const checkbox of document.querySelectorAll(".mem-cb")) checkbox.checked = input.checked;
+  input.dispatchEvent(new Event("change", {bubbles: true}));
+}
+
+const memoryForm = document.querySelector("#batchForm[data-selection]");
+if (memoryForm) {
+  const key = "memory-selection-" + memoryForm.dataset.selection;
+  const bar = document.getElementById("memory-selection");
+  const boxes = [...memoryForm.querySelectorAll(".mem-cb")];
+  const all = memoryForm.querySelector("thead input");
+  let selected = new Set();
+  try {
+    selected = new Set(JSON.parse(sessionStorage.getItem(key) || "[]"));
+  } catch { /* WebView 禁用存储时仍可勾选本页。 */ }
+  function updateSelection() {
+    for (const box of boxes) box.checked = selected.has(box.value);
+    const count = boxes.filter(box => box.checked).length;
+    all.checked = count > 0 && count === boxes.length;
+    all.indeterminate = count > 0 && !all.checked;
+    bar.hidden = !selected.size;
+    bar.querySelector("span").textContent = "待浓缩 " + selected.size + " 条（本页 " + count + " 条）";
+    try {
+      if (selected.size) sessionStorage.setItem(key, JSON.stringify([...selected]));
+      else sessionStorage.removeItem(key);
+    } catch { /* 仅保留内存中的选择。 */ }
+  }
+  updateSelection();
+  memoryForm.addEventListener("change", () => {
+    for (const box of boxes) {
+      if (box.checked) selected.add(box.value);
+      else selected.delete(box.value);
+    }
+    updateSelection();
+  });
+  bar.querySelector("button").onclick = () => { selected.clear(); updateSelection(); };
+  let compressing = false;
+  memoryForm.addEventListener("submit", event => {
+    compressing = event.submitter?.formAction.includes("/memory/compress/");
+    if (compressing && (selected.size > 100 || selected.size === 1)) {
+      event.preventDefault();
+      bar.querySelector("span").textContent = "已选 " + selected.size + " 条，请选择 2 至 100 条";
+      return;
+    }
+    try { sessionStorage.removeItem(key); } catch { /* 无存储权限。 */ }
+  });
+  memoryForm.addEventListener("formdata", event => {
+    if (!compressing) return;
+    event.formData.delete("ids");
+    for (const id of selected) event.formData.append("ids", id);
+    compressing = false;
+  });
 }
 
 const contentSelection = document.getElementById("content-selection");

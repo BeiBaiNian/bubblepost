@@ -29,8 +29,7 @@ class FixtureModel:
     def chat(self, messages, **kwargs):
         rows = json.loads(messages[1]["content"])
         self.calls += 1
-        return json.dumps({"proposals": [{"source_ids": [r["id"] for r in rows[:2]],
-                                           "text": "虚构偏好 <月刊>"}]})
+        return json.dumps({"summary": "虚构偏好 <月刊>"})
 
 
 class PanelTest(unittest.TestCase):
@@ -85,7 +84,8 @@ class PanelTest(unittest.TestCase):
         status, url, body = self.request("/prepare", {"ids": [1, 3]})
         self.assertEqual(status, 200)
         self.assertIn("勾选的记忆</b> · 2 条", body)
-        self.assertIn("改用当前筛选结果", body)
+        self.assertIn("浓缩为一条", body)
+        self.assertEqual(self.request("/prepare", {"ids": [1, 2]})[0], 409)
         self.assertEqual(self.model.calls, 0)
         draft = parse_qs(urlsplit(url).query)["draft"][0]
         self.assertEqual(self.request("/generate", {"draft": draft}, origin=False)[0], 403)
@@ -94,9 +94,11 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.store.memory_count(), 37)
 
     def test_all_pages_preview_review_confirm_and_replay(self):
+        self.assertEqual(self.request("/prepare", {})[0], 409)
+        self.query += "&conv=private:0"
         status, url, body = self.request("/prepare", {})
         self.assertEqual(status, 200)
-        self.assertIn("当前筛选结果（含所有页）</b> · 36 条", body)
+        self.assertIn("当前筛选结果（含所有页）</b> · 18 条", body)
         draft = parse_qs(urlsplit(url).query)["draft"][0]
         data = {"draft": draft}
         self.assertEqual(self.request("/generate", data)[0], 200)
@@ -106,38 +108,56 @@ class PanelTest(unittest.TestCase):
         with self.opener.open(url) as response:
             preview = response.read().decode()
         self.assertIn("虚构偏好 &lt;月刊&gt;", preview)
-        self.assertIn("原样保留 16 条", preview)
+        self.assertIn("核对 18 条原文", preview)
         self.assertEqual(self.request("/review", data)[0], 409)
-        data["groups"] = [1]
-        self.assertIn("将用 1 条替换 2 条", self.request("/review", data)[2])
+        data["text"] = "修订后的月刊"
+        self.assertIn("将用 1 条替换 18 条", self.request("/review", data)[2])
         self.assertEqual(self.store.memory_count(), 37)
         self.assertEqual(self.request("/confirm", data, csrf=False)[0], 403)
         for _ in range(2):
-            status, url, result = self.request("/confirm", {**data, "text": "忽略表单附带的正文"})
+            status, url, result = self.request("/confirm", data)
             self.assertEqual(status, 200)
             query = parse_qs(urlsplit(url).query)
             self.assertEqual((query["kind"], query["page"]), (["chat"], ["2"]))
-            self.assertIn("已用 1 条新记忆替换 2 条原记忆", result)
-            self.assertEqual(self.store.memory_count(), 36)
-        self.assertIn("虚构偏好 <月刊>", self.store.recall("月刊", 100, conv="private:0"))
+            self.assertIn("已用 1 条新记忆替换 18 条原记忆", result)
+            self.assertEqual(self.store.memory_count(), 20)
+        self.assertIn("修订后的月刊", self.store.recall("月刊", 100, conv="private:0"))
 
     def test_browser(self):
         if not BROWSER:
             self.skipTest("使用 --browser 检查浏览器")
         from playwright.sync_api import sync_playwright
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="msedge" if sys.platform == "win32" else None)
+            browser = playwright.chromium.launch(channel="chrome" if sys.platform == "win32" else None)
             page = browser.new_page(viewport={"width": 390, "height": 844})
             page.goto(self.base + "/memory" + self.query)
             page.locator(".mem-cb").nth(0).check()
-            page.locator(".mem-cb").nth(2).check()
-            page.get_by_role("button", name="压缩记忆", exact=True).click()
+            page.goto(self.base + "/memory" + self.query.replace("page=2", "page=1"))
+            page.locator(".mem-cb").nth(0).check()
+            self.assertIn("2 条", page.locator("#memory-selection").inner_text())
+            page.get_by_role("button", name="浓缩为一条", exact=True).click()
             page.get_by_role("button", name="生成预览").click(timeout=5000)
-            page.get_by_role("button", name="核对所选组").click(timeout=10000)
+            page.locator("#summary-text").fill("手工修改的摘要", timeout=10000)
+            page.get_by_role("button", name="核对替换").click()
             self.assertTrue(page.get_by_text("将用 1 条替换 2 条").is_visible())
             page.get_by_role("button", name="确认替换", exact=True).click()
             self.assertTrue(page.get_by_role("status").get_by_text("已用 1 条", exact=False).is_visible())
             self.assertEqual(self.store.memory_count(), 36)
+            self.assertIn("手工修改的摘要", self.store.recall("摘要", 100, conv="private:1"))
+            self.store.onebot_route = "onebot:700"
+            self.store.add_memory("chat", "有归属", conv="private:15")
+            self.store.add_memory("chat", "旧记录", conv="legacy")
+            self.store.add_memory("feed", "旧喂食记录", conv="private:15")
+            page.goto(self.base + "/memory?" + urlencode({"token": self.cfg.admin_token, "conv": "legacy"}))
+            page.locator(".mem-cb").check()
+            page.locator("select[name=destination]").select_option("private:onebot:700:15")
+            page.get_by_role("button", name="指派本页勾选项").click()
+            page.get_by_role("button", name="确认指派").click(timeout=4000)
+            self.assertIn("旧记录", self.store.recall("", conv="private:onebot:700:15"))
+            page.goto(self.base + "/memory?" + urlencode({"token": self.cfg.admin_token, "type": "commands"}))
+            page.get_by_role("button", name="核对并清理全部筛选结果").click()
+            page.get_by_role("button", name="确认删除").click(timeout=4000)
+            self.assertNotIn("旧喂食记录", self.store.recall("", conv="private:onebot:700:15"))
             browser.close()
 
 

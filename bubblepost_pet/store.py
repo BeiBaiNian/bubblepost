@@ -23,7 +23,7 @@ from typing import Any
 
 from . import article_dependencies as dependencies
 from .legacy_audit import LegacyReviewRequired, isolate_context, needs_context_review
-from .conversation import chat_route, qualify_legacy, shared_scope
+from .conversation import chat_route, onebot_key, qualify_legacy, shared_scope
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state (
@@ -505,6 +505,19 @@ class Store:
                 "notify_attempts,next_notify_at,last_error FROM content_binding WHERE origin='user'"
             )
 
+    onebot_route = ""
+
+    def bind_old_context(self, route):
+        for table in ("memory", "history", "diary"):
+            for row in self.db.execute(f"SELECT DISTINCT conv FROM {table}").fetchall():
+                old = row["conv"]
+                new = onebot_key(old, route)
+                if old != new:
+                    if table == "memory":
+                        self.db.execute("UPDATE memory SET conv=?,scope=? WHERE conv=?", (new, scope_of(new), old))
+                    else:
+                        self.db.execute(f"UPDATE {table} SET conv=? WHERE conv=?", (new, old))
+
     def _migrate_delivery_accounts(self) -> None:
         # An independently recorded delivery account can identify this request or
         # receipt. It cannot establish ownership of other historical messages.
@@ -574,7 +587,7 @@ class Store:
         with self._lock:
             rows = self.db.execute("SELECT key,value FROM state WHERE key NOT IN "
                                    "('content_url_tag_key','content_database_identity','content_legacy_review_through',"
-                                   "'account_conversations_v1','article_semantic_sessions',"
+                                   "'account_conversations_v1','onebot_context_v1','article_semantic_sessions',"
                                    "'social_config','proactive_pending','llm_runtime')").fetchall()
         out: dict[str, Any] = {}
         for r in rows:
@@ -596,7 +609,7 @@ class Store:
 
     # ---------- 记忆 ----------
     def add_memory(self, kind: str, text: str, weight: float = 1.0, conv: str = "self") -> None:
-        conv = (conv or "self").strip() or "self"
+        conv = onebot_key((conv or "self").strip() or "self", self.onebot_route)
         scope = scope_of(conv)
         if conv in ("self", "journal", "legacy"):
             scope = conv
@@ -610,11 +623,11 @@ class Store:
     def recall(self, query: str, limit: int = 6, conv: str = "") -> list[str]:
         return [text for _ts, text in self._recall(query, limit, conv)]
 
-    def recall_timed(self, query: str, limit: int = 6, conv: str = "") -> list[tuple[float, str]]:
+    def recall_timed(self, query: str, limit: int = 6, conv: str = "", *, before=None) -> list[tuple[float, str]]:
         """供聊天提示词使用：保留记忆时间，选中后按发生先后排列。"""
-        return self._recall(query, limit, conv)
+        return self._recall(query, limit, conv, before)
 
-    def _recall(self, query: str, limit: int, conv: str) -> list[tuple[float, str]]:
+    def _recall(self, query: str, limit: int, conv: str, before=None) -> list[tuple[float, str]]:
         """关键词 + 二元组重合度 + 时间衰减排序。
 
         只召回「自己的生活」+「当前会话」；legacy 默认不召回。
@@ -623,7 +636,7 @@ class Store:
         if limit <= 0:
             return []
         conv = (conv or "").strip()
-        rows = self._recall_candidates(conv)
+        rows = self._recall_candidates(conv, before)
         q = set(_tokens(query))
         now = time.time()
         scored: list[tuple[float, float, str]] = []
@@ -639,7 +652,7 @@ class Store:
         selected.sort(key=lambda x: x[1])
         return [(ts, text) for _score, ts, text in selected]
 
-    def _recall_candidates(self, conv):
+    def _recall_candidates(self, conv, before=None):
         params: list[Any] = []
         route = chat_route(conv)
         if route:
@@ -656,6 +669,9 @@ class Store:
             if self.legacy_recall:
                 conds.append("scope='legacy'")
             where = "(" + " OR ".join(conds) + ")"
+        if before is not None:
+            where += " AND (kind<>'chat' OR ts<?)"
+            params.append(before)
         with self._lock:
             return self.db.execute(
                 f"SELECT ts, text, weight FROM memory WHERE ({where}) AND {dependencies.without_readings('memory')} "
@@ -708,6 +724,7 @@ class Store:
 
     # ---------- 日记 / 收藏 ----------
     def add_diary(self, text: str, conv: str = "journal") -> None:
+        conv = onebot_key(conv, self.onebot_route)
         with self._lock, self.db:
             row = self.db.execute(
                 "INSERT INTO diary(ts,text,conv) VALUES(?,?,?)", (time.time(), text[:4000], conv)
@@ -742,7 +759,7 @@ class Store:
     def add_history(
         self, role: str, text: str, conv: str = "legacy", ts: float | None = None
     ) -> None:
-        conv = (conv or "legacy").strip() or "legacy"
+        conv = onebot_key((conv or "legacy").strip() or "legacy", self.onebot_route)
         with self._lock, self.db:
             row = self.db.execute(
                 "INSERT INTO history(ts, role, text, conv) VALUES(?,?,?,?)",
@@ -755,27 +772,43 @@ class Store:
                 (conv, conv, self.history_keep),
             )
 
-    def history(self, turns: int = 12, conv: str = "", *, for_model: bool = False) -> list[dict[str, Any]]:
+    def history(self, turns=12, conv="", *, for_model=False, include_readings=True, versions=None):
         conv = (conv or "").strip()
         if not conv:
             return []
         n = max(1, turns) * 2
-        reading_filter = " AND " + dependencies.without_readings("history") if for_model else ""
         with self._lock:
             if self.isolation or chat_route(conv):
-                rows = self.db.execute(
-                    f"SELECT role, text, ts FROM history WHERE conv=?{reading_filter} ORDER BY id DESC LIMIT ?",
-                    (conv, n),
-                ).fetchall()
+                where, args = "conv=?", (conv,)
             else:
-                rows = self.db.execute(
-                    "SELECT role,text,ts FROM history WHERE conv NOT GLOB '*:onebot:*' "
-                    f"AND conv NOT GLOB '*:telegram:*'{reading_filter} ORDER BY id DESC LIMIT ?", (n,)
-                ).fetchall()
-        return [
-            {"role": r["role"], "content": r["text"], "ts": float(r["ts"])}
-            for r in reversed(rows)
-        ]
+                where, args = "conv NOT GLOB '*:onebot:*' AND conv NOT GLOB '*:telegram:*'", ()
+            rows = self.db.execute(
+                f"SELECT id,role,text,ts,conv FROM history WHERE {where} ORDER BY id DESC LIMIT ?",
+                (*args, n),
+            ).fetchall()
+            sources = dependencies.source_map(self.db, "history", (r["id"] for r in rows)) if for_model else {}
+            return self._history_rows(rows, sources, conv, include_readings, versions)
+
+    def _history_rows(self, rows, sources, conv, include_readings, versions):
+        # 只在原会话使用仍有权阅读的公开资料。多来源记录须全部可见。
+        from .content_store import ContentStore
+        content = ContentStore(self)
+        checked, result = {}, []
+        for row in reversed(rows):
+            items = sources.get(str(row["id"]), ())
+            if items:
+                if not include_readings or row["conv"] != conv:
+                    continue
+                for item_id in items:
+                    if item_id not in checked:
+                        item = content.visible_item(item_id, conv)
+                        checked[item_id] = item["generation"] if item else None
+                if any(checked[i] is None for i in items):
+                    continue
+                if versions is not None:
+                    versions.update((i, checked[i]) for i in items)
+            result.append(dict(role=row["role"], content=row["text"], ts=float(row["ts"])))
+        return result
 
     def history_count(self, conv: str | None = None) -> int:
         sql = "SELECT COUNT(*) c FROM history"

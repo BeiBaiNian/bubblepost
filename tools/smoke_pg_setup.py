@@ -125,6 +125,9 @@ def exercise(pg, root):
         cfg = Config(opencode_api_key="fixture-go", deepseek_api_key="fixture-deep")
         ModelSettings(cfg, reopened)
         assert cfg.provider == "deepseek" and "fixture" not in reopened.state_value("llm_runtime")
+        from smoke_memory_governance import exercise as check_governance
+        check_governance(reopened, pg=True)
+        print("PASS  应用角色归并密文、索引重建、连续猜数和指令无痕")
     finally:
         reopened.db.close()
     print("PASS  应用角色读写加密渠道设置、跨连接恢复、按渠道和日期统计用量")

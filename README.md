@@ -31,7 +31,7 @@ python -m bubblepost_pet
 | 想做的事 | 用法 |
 | --- | --- |
 | 养宠物 | 聊天、喂食、看成长数值。宠物会玩游戏、写日记，面板可调整人格、作息、自定义指令和表情库。 |
-| 管理记忆 | 按会话筛选记忆、历史和日记。勾选待压缩记忆可先预览原文、跳过分组，再确认替换。不同机器人、群和私聊各有自己的聊天记录。 |
+| 管理记忆 | 在同一会话中跨页勾选 2 至 100 条记录，可浓缩为一条记忆。确认替换前能逐条核对原文、编辑摘要。私聊与各个群的记忆独立。 |
 | 家庭与社交 | 在面板热配置家庭成员角色设定、群聊回复策略（仅 `@`／免 `@`／仅旁听）、多目标主动搭话权重比例与屏蔽名单；支持连发消息合并、智能 `@` 与引用回复。 |
 | 阅读与追问 | 发网页或视频链接后，摘要回到原会话。可按标题、文章编号或「刚才这篇」追问，回复附原文分块和可用的字幕时间。 |
 | 管理实例 | Web 与 Android 共用同一面板，可切换模型渠道、查看 QQ 通道、内容投递、Go 额度和 DeepSeek 余额与花费。 |
@@ -69,7 +69,9 @@ python3 deploy/render_config.py --show-panel-url
 
 Windows 使用 NapCat.Shell 和官方 QQNT 时，先在 NapCat 启用 OneBot HTTP 服务，将事件上报地址指向 BubblePost 的监听端口。在 `.env` 设置 `ADAPTER=onebot`，核对 `ONEBOT_API`、`ONEBOT_LISTEN_PORT` 和两端的 `ONEBOT_TOKEN`，然后运行 `python -m bubblepost_pet`。从面板管理登录还需配置 `NAPCAT_MANAGED=true`、`NAPCAT_WEBUI_URL` 和 `NAPCAT_WEBUI_TOKEN_FILE`。Telegram 可设置 `ADAPTER=telegram` 和 `TELEGRAM_BOT_TOKEN`。[通道配置](.env.example)
 
-Compose 将宿主机的 `BP_DATA_DIR`（默认 `./data`）挂到 `/app/data`，其下的 `napcat/qq`、`napcat/config`、`napcat/plugins` 分别挂到 NapCat。SQLite 默认库是 `/app/data/bubblepost-pet.db`。已有实例迁目录时，先停收、停止写入并备份，保留权限复制整个数据目录，再修改 `BP_DATA_DIR`。BubblePost 的 UID/GID 为 `10001:10001`。
+Compose 将宿主机的 `BP_DATA_DIR`（默认 `./data`）挂到 `/app/data`，其下的 `napcat/qq`、`napcat/config`、`napcat/plugins` 分别挂到 NapCat。SQLite 默认库是 `/app/data/bubblepost-pet.db`。已有实例迁目录时，先停收、停止写入并备份，保留权限复制整个数据目录，再修改 `BP_DATA_DIR`。
+
+BubblePost 的 UID/GID 为 `10001:10001`。挂载数据目录时，请确认应用容器内的用户和组对该目录有读写权限。若启动时报权限错误，先核对实际挂载路径和目录属主，再检查数据库及密钥文件的访问权限。
 
 可在 `.env` 设置 `BP_APP_SECRETS_DIR` 为仓库外的私有目录，应用以只读方式挂载到 `/run/bubblepost-secrets`。例如把现有 OneBot 令牌保存在该目录的 `onebot-token`，清空 `ONEBOT_TOKEN` 并设置 `ONEBOT_TOKEN_FILE=/run/bubblepost-secrets/onebot-token`。`ADMIN_TOKEN_FILE`、`OPENCODE_API_KEY_FILE`、`DEEPSEEK_API_KEY_FILE` 用法相同，使用模型密钥文件时也要清空 `LLM_API_KEY`。文件需可由部署者和应用 UID 读取。NapCat 的收发配置由启动脚本同步。QQ 登录主密钥可用 `QQ_LOGIN_KEY_FILE` 指定，切换已有实例时应先停写并复制匹配的原密钥。裸机运行时这些文件变量直接填写本机路径。
 
@@ -137,7 +139,7 @@ python -m pip install -r requirements/rag.txt
 python -m bubblepost_pet --index-articles
 ```
 
-在「设置 → 内容 → 启用语义检索的会话」每行填写一个完整标识，如 `private:onebot:机器人QQ:对方QQ` 或 `group:onebot:机器人QQ:群号`，保存后可在同页输入问题预览出处。初始名单为空，清空即关闭。单独填写 `*` 可对所有会话启用，各会话仍按自己的绑定取文。`BP_ARTICLE_CANDIDATE_LIMIT` 范围为 1–1000，默认 1000，超过上限的查询跳过向量解密。
+在「设置 → 内容 → 启用语义检索的会话」每行填写一个会话。已确认机器人账号时可用 `private:对方QQ` 或 `group:群号`，也支持完整标识 `private:onebot:机器人QQ:对方QQ`。保存后可在同页输入问题预览出处。初始名单为空，清空即关闭。单独填写 `*` 可对所有会话启用，各会话仍按自己的绑定取文。`BP_ARTICLE_CANDIDATE_LIMIT` 范围为 1–1000，默认 1000，超过上限的查询跳过向量解密。
 
 </details>
 
@@ -165,7 +167,17 @@ python -m playwright install chromium
 
 ## 部署与维护
 
+### 旧会话、指令与记忆浓缩
+
+每个部署实例服务一个机器人。升级前备份数据库和密钥。OneBot 启动时会从已配置的账号、历史会话、投递记录或目标缓存识别机器人，也会在首次确认登录账号后尝试归并。能确定唯一账号时，旧的 `private:QQ号`、`group:群号`、`self`、`journal` 及公开文章绑定会在一个事务中归入该账号。PG 会重封装加密记录并自动排队更新索引。账号冲突、已撤销归属、登录摘录和来源未知的记录不会自动放行。
+
+- 在「记忆管理」按会话筛选「老数据」，勾选确知归属的记录，选择目标私聊或群聊，再核对并确认指派。日记和阅读资料需要单独核对。
+- 同一筛选条件下可以跨页勾选 2 至 100 条记忆，点击「浓缩为一条」。筛选单个会话后不勾选，会使用该会话的全部筛选结果。原文和时间等信息合计最多 48,000 字符。生成预览后可编辑 400 字以内的正文，确认时用这一条替换选中记录。摘要沿用最后一条的时间，并继承全部文章来源。删除其中任一来源会一并删除关联摘要。
+- 喂食、休息、查询、自定义互动和斜杠指令不写聊天历史、长期记忆、事件或消息回执。数值变化照常保存，涉及模型调用时仍计入用量。OneBot 在内存中保留最近 512 条指令的消息编号用于防重。重启后不会重放未发送的指令回复，也无法识别重启前的指令重投。要清理存量指令记忆，可按「会话范围 → 旧指令记忆」筛选并核对后删除。此操作仅清理 `feed`、`rest` 和 `custom` 类型的记忆。
+
 ### 长期聊天记忆检索
+
+聊天会优先参考同一会话的近聊。近期已经出现在上下文的聊天记忆不会重复召回。猜数反馈、单独数字等短接话仅保留在近聊。当前会话仍能查看的公开文章问答会保留在近聊，已撤权或删除的资料不会再提供给模型。明确提到标题、编号或「这篇文章」时可以继续追问原文。
 
 普通聊天默认从当前会话最近的 400 条可见记忆中按关键词取用。PG 实例可用本地 BGE 检索更早的记忆。升级时依次执行下节的 `deploy/01_init.sql` 和 `deploy/grants.sql`，把 `BP_ARTICLE_MODEL_DIR` 指向上文的本地模型目录。裸机安装 `requirements/rag.txt`，容器构建时启用 `WITH_ARTICLE_RAG=true`。回填命令可重复执行，中断后再次运行会继续处理队列。崩溃的 worker 租约在五分钟后可重新领取。
 
@@ -173,7 +185,7 @@ python -m playwright install chromium
 python -m bubblepost_pet --index-memories
 ```
 
-先在 `.env` 的 `BP_MEMORY_SHADOW_SESSIONS` 填写完整会话，例如 `group:onebot:700:42`。多个会话用逗号或空格分隔。重启应用后，影子会话沿用关键词结果，并在 `[memory-shadow]` 日志记录命中数、候选数、解密数、记忆段估算 token 和两条路径的耗时。确认质量和延迟后，把该会话移到 `BP_MEMORY_SEMANTIC_SESSIONS` 并重启。同一会话同时出现在两处时使用语义结果。清空两个名单并重启即可回到关键词召回。Compose 中更改环境变量后需重建应用容器以载入设置。
+先在 `.env` 的 `BP_MEMORY_SHADOW_SESSIONS` 填写会话，例如 `group:onebot:700:42`。已确定唯一账号时也可以使用 `group:42`。多个会话用逗号或空格分隔。重启应用后，影子会话沿用关键词结果，并在 `[memory-shadow]` 日志记录命中数、候选数、解密数、记忆段估算 token 和两条路径的耗时。确认质量和延迟后，把该会话移到 `BP_MEMORY_SEMANTIC_SESSIONS` 并重启。同一会话同时出现在两处时使用语义结果。清空两个名单并重启即可回到关键词召回。Compose 中更改环境变量后需重建应用容器以载入设置。
 
 启用名单后，常驻服务异步编码新增或变更的记忆。索引沿用业务 keyring，按原行版本存储加密向量及用于精确匹配的规范化文本。召回先筛当前会话与允许共享的宠物记忆，排除待复核、日记和关联阅读资料的行，再读取候选向量。进程缓存按估算大小限制为 64 MiB。编辑、改归属、撤销、压缩和删除通过 PG 事务更新索引资格，选中的原文在组成模型输入前再次复核。需要重新编码全部可索引记忆时运行 `python -m bubblepost_pet --rebuild-memory-index`。
 

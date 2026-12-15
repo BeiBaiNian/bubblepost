@@ -164,7 +164,7 @@ def lifecycle(cfg):
         second.add_memory("chat", "cobalt second source", conv=GROUP)
         extra = record_id(second.db, "cobalt second source")
         model = Model()
-        model.respond = lambda rows: {"proposals": [{"source_ids": [r["id"] for r in rows], "text": "cobalt merged"}]}
+        model.respond = lambda rows: {"summary": "cobalt merged"}
         compression = MemoryCompression(second, model)
         draft = compression.prepare([second.admin_memory(held), second.admin_memory(extra)], {})
         compression.start(draft)
@@ -172,7 +172,7 @@ def lifecycle(cfg):
         while compression.get(draft)["status"] == "running" and time.monotonic() < deadline:
             time.sleep(.01)
         group, = compression.get(draft)["groups"]
-        assert compression.confirm(draft, [group["id"]]) == {"removed": 2, "inserted": 1}
+        assert compression.confirm(draft, group["summary"]) == {"removed": 2, "inserted": 1}
         drain(index)
         assert "cobalt merged" in texts(store, "azure") and "cobalt owner unknown" not in texts(store, "azure")
         merged = record_id(second.db, "cobalt merged")

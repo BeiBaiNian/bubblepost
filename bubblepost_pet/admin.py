@@ -37,7 +37,7 @@ from .content_admin import ContentFilters, selected_versions
 from .content_store import CONTENT_PAGE_SIZE, item_version
 from .content_auth import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES, AuthError
 from .content_service import normalize_source
-from .conversation import chat_route
+from .conversation import chat_route, onebot_key, short_key
 from .memory_compression import CompressionError, MemoryCompression
 from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
@@ -46,7 +46,8 @@ from .llm_panel import balance_view, channels, deepseek_page, model_card
 from .memory_filter import KIND_NAMES, memory_kind_label, memory_where, read_memory_filters
 from .social import SocialConfig, SocialError
 from .social_panel import parse_social_form, render_social_page
-from .store import Store
+from .store import Store, scope_of
+from .session_governance import organize
 from .qq_security import origin as qq_origin, request_origin, secure_request, password_request_allowed
 
 PAGE_SIZE = 30
@@ -215,7 +216,7 @@ def _conv_label(conv: str, family: dict[str, str], social: SocialConfig | None =
         return f"私聊·{family.get(qq, qq)}"
     if conv.startswith("group:"):
         return f"群 {conv.rsplit(':', 1)[-1]}"
-    return {"self": "自己的生活", "journal": "日记", "legacy": "老数据"}.get(conv, conv)
+    return {"self": "自己的生活", "journal": "日记", "legacy": "老数据"}.get(conv.partition(":")[0], conv)
 
 
 def _memory_page(params: dict[str, list[str]]) -> int:
@@ -306,8 +307,8 @@ class AdminServer:
                 # 原生表单在 no-referrer 下发送 Origin: null。记忆页仅传 origin，
                 # 保留同源 POST 的校验能力，同时避免将查询串中的管理 token 用作 Referer。
                 path = urllib.parse.urlsplit(self.path).path
-                self.send_header("Referrer-Policy", "strict-origin" if path in ("/", "/quota", "/memory") or
-                                 path.startswith("/memory/compress") or path == "/content" else "no-referrer")
+                native_forms = path in ("/", "/quota", "/content", "/memory") or path.startswith("/memory/")
+                self.send_header("Referrer-Policy", "strict-origin" if native_forms else "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
                 if urllib.parse.urlsplit(self.path).path.startswith("/qq/verify"):
@@ -378,7 +379,7 @@ class AdminServer:
                 active = {
                     "编辑记忆": "记忆", "记忆详情": "记忆", "站点授权": "内容",
                     "内容详情": "内容", "编辑内容": "内容", "汇报详情": "内容", "编辑汇报": "内容",
-                    "压缩记忆": "记忆", "重启": "",
+                    "压缩记忆": "记忆", "核对记忆": "记忆", "重启": "",
                 }.get(title, title)
                 icons = {
                     "概览": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>",
@@ -522,7 +523,7 @@ class AdminServer:
                     self._reject_unread_post("403")
                     return
                 if u.path.startswith("/memory/compress/") or u.path in (
-                        "/content/preview", "/content/semantic-sessions", "/memory/review",
+                        "/content/preview", "/content/semantic-sessions", "/memory/review", "/memory/organize",
                         "/llm/model", "/llm/provider", "/llm/prices"):
                     if not self._same_origin():
                         self._reject_unread_post("请求来源校验失败")
@@ -565,6 +566,8 @@ class AdminServer:
                         self._content_get("语义检索会话已保存。")
                     elif u.path == "/memory/review":
                         self._review_context(form)
+                    elif u.path == "/memory/organize":
+                        self._organize_memory(form, params)
                     else:
                         self._compression(u.path.removeprefix("/memory/compress/"), params, form)
                     return
@@ -673,10 +676,10 @@ class AdminServer:
                         if action == "generate":
                             service.start(draft_id)
                         elif action == "review":
-                            self._send(self._page("压缩记忆", panel.review(draft, form.get("groups", []))))
+                            self._send(self._page("压缩记忆", panel.review(draft, form.get("text", [""])[0])))
                             return
                         elif action == "confirm":
-                            location = panel.confirm(draft, form.get("groups", []))
+                            location = panel.confirm(draft, form.get("text", [""])[0])
                         elif action == "cancel":
                             service.cancel(draft_id)
                             location = panel.list_url(draft, flash="已取消本次压缩。")
@@ -1049,7 +1052,7 @@ class AdminServer:
                     target = (f'<label>已核实的目标范围 <input name="destination" required maxlength="64" '
                               f'placeholder="{example}"></label>')
                 return (f'<form method="post" action="/memory/review?{q}">'
-                        f'<p>记录中的会话标识　<code>{_esc(record.get("conv") or "归属未记录")}</code></p>'
+                        f'<p>原会话　{_esc(outer.conv_label(record.get("conv") or "归属未记录"))}</p>'
                         f'<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">'
                         f'<input type="hidden" name="source" value="{table}">'
                         f'<input type="hidden" name="id" value="{record["id"]}">'
@@ -1068,7 +1071,8 @@ class AdminServer:
                     version = int(form.get("version", ["0"])[0])
                     if not (0 < mid < 2**63 and 0 < version < 2**63):
                         raise ValueError("记录编号或版本无效")
-                    review(table, mid, version, form.get("action", [""])[0], form.get("destination", [""])[0])
+                    destination = onebot_key(form.get("destination", [""])[0].strip(), outer.store.onebot_route)
+                    review(table, mid, version, form.get("action", [""])[0], destination)
                 except ValueError as error:
                     self._send(self._page("归属复核", f"<p>{_esc(str(error))}</p>"), 409)
                     return
@@ -1077,6 +1081,36 @@ class AdminServer:
                 self.send_response(303)
                 self.send_header("Location", f"{path}?{q}")
                 self.end_headers()
+
+            def _organize_memory(self, form, params):
+                filters = read_memory_filters(params)
+                cleanup = filters.get("type") == "commands"
+                proof = form.get("confirm", [""])[0]
+                try:
+                    dest = "" if cleanup else onebot_key(form.get("destination", [""])[0].strip(), outer.store.onebot_route)
+                    ids = [] if cleanup else [int(v) for v in form.get("ids", [])]
+                    if any(not 0 < i < 2**63 for i in ids):
+                        raise ValueError("记忆编号无效")
+                    rows, signature = organize(outer.store, filters, ids, dest, proof)
+                except ValueError as exc:
+                    self._send(self._page("核对记忆", f"<p>{_esc(str(exc))}</p>"), 409)
+                    return
+                if proof:
+                    self._memory_redirect(params)
+                    return
+                title = (f"删除全部筛选结果中的 {len(rows)} 条旧指令记忆" if cleanup else
+                         f"将 {len(rows)} 条老数据指派到 {_esc(outer.conv_label(dest))}（{_esc(dest.split(':')[-1])}）")
+                samples = "".join(f'<p>#{r["id"]} · {_esc(outer.conv_label(r["conv"]))} · {_esc(r["text"][:120])}</p>'
+                                  for r in rows[:100])
+                hidden = "".join(f'<input type="hidden" name="ids" value="{i}">' for i in ids)
+                body = f"""<section class="card"><h2>{title}</h2><p>请核对下方记录，最多展示前 100 条。此操作将修改数据库。</p>
+{samples}<form method="post" action="/memory/organize?{_esc(self._memory_qs(params))}">
+<input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
+<input type="hidden" name="destination" value="{_esc(dest)}">{hidden}
+<input type="hidden" name="confirm" value="{signature}">
+<button class="btn-danger">确认{'删除' if cleanup else '指派'}</button>
+<a class="btn btn-outline" href="/memory?{_esc(self._memory_qs(params))}">取消</a></form></section>"""
+                self._send(self._page("核对记忆", body))
 
             def _memory_records(self, params):
                 table = params.get("source", [""])[0]
@@ -1144,6 +1178,16 @@ class AdminServer:
                 conv_options = [("", "全部会话")] + [(c, outer.conv_label(c)) for c in conversations]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==conv else ''}>{_esc(l)}</option>" for v, l in conv_options)
                 type_options = [("", "全部范围"), ("self", "自己"), ("private", "私聊"), ("group", "群聊"), ("journal", "日记")]
+                type_options.append(("commands", "旧指令记忆"))
+                maintenance = ""
+                if filters.get("type") == "commands" and total:
+                    maintenance = f'<button class="btn-outline btn-sm" formaction="/memory/organize?{q}">核对并清理全部筛选结果</button>'
+                elif conv == "legacy" and outer.store.onebot_route:
+                    destinations = "".join(f'<option value="{_esc(c)}">{_esc(outer.conv_label(c))}</option>'
+                                           for c in conversations if c.startswith(("private:", "group:"))
+                                           and chat_route(c) == outer.store.onebot_route)
+                    maintenance = f"""<label>老数据归属<select name="destination"><option value="">选择会话</option>
+{destinations}</select></label><button class="btn-outline btn-sm" formaction="/memory/organize?{q}">指派本页勾选项</button>"""
                 type_opts = "".join(f"<option value='{v}' {'selected' if v==filters.get('type', '') else ''}>{l}</option>" for v, l in type_options)
                 if kind and kind not in kinds:
                     kinds.append(kind)  # 删除最后一条后仍能看到当前筛选条件
@@ -1176,12 +1220,17 @@ class AdminServer:
 <span class="spacer"></span>
 <button class="btn btn-sm" onclick="openModal('addModal')">添加记忆</button>
 </div>
-<form method="post" action="/memory/batch-delete?{q}" id="batchForm">
+<p class="muted">同一筛选条件下可跨页勾选 2 至 100 条，浓缩为一条。筛选单个会话后不勾选，可直接浓缩全部筛选结果。</p>
+<form method="post" action="/memory/batch-delete?{q}" id="batchForm"
+ data-selection="{hashlib.sha256((outer.panel_csrf + json.dumps(filters, sort_keys=True)).encode()).hexdigest()}">
+<div class="toolbar" id="memory-selection" hidden><span role="status"></span>
+<button class="btn-outline btn-sm" type="button">清空勾选</button></div>
 <input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
 <table class="memory-table"><thead><tr><th class="mem-select"><input type="checkbox" onclick="toggleAll(this)" title="全选" aria-label="全选记忆"></th><th>时间</th><th>会话</th><th>记忆类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
 <div class="toolbar" style="margin-top:14px;margin-bottom:0">
-<button class="btn btn-sm" type="submit" formaction="/memory/compress/prepare?{q}">压缩记忆</button>
-<button class="btn-danger btn-sm" type="submit" onclick="return confirm('确认删除选中的记忆？')">删除选中</button>
+<button class="btn btn-sm" type="submit" formaction="/memory/compress/prepare?{q}">浓缩为一条</button>
+{maintenance}
+<button class="btn-danger btn-sm" type="submit" onclick="return confirm('确认删除本页选中的记忆？')">删除本页选中</button>
 <span class="spacer"></span>
 {pager_html}
 </div>
@@ -1243,7 +1292,7 @@ class AdminServer:
                 conv_options = [("", "其他"), (row["conv"], outer.conv_label(row["conv"]))] + [(r["conv"], outer.conv_label(r["conv"])) for r in scopes if r["conv"] != row["conv"]]
                 conv_opts = "".join(f"<option value='{_esc(v)}' {'selected' if v==row['conv'] else ''}>{_esc(l)}</option>" for v, l in conv_options)
                 if "pg_reviewable" in row.keys() and row["pg_reviewable"]:
-                    conv_opts = f"<option selected value='{_esc(row['conv'])}'>{_esc(row['conv'])}（在详情页复核）</option>"
+                    conv_opts = f"<option selected value='{_esc(row['conv'])}'>{_esc(outer.conv_label(row['conv']))}（在详情页复核）</option>"
                 body = f"""
 <div class="card"><div class="card-title">编辑记忆 #{mid}</div>
 <form method="post" action="/memory/update?{q}">
@@ -1257,7 +1306,7 @@ class AdminServer:
                 self._send(self._page("编辑记忆", body))
 
             def _memory_add(self, form, params):
-                conv = (form.get("conv") or ["self"])[0] or "self"
+                conv = onebot_key((form.get("conv") or ["self"])[0] or "self", outer.store.onebot_route)
                 kind = (form.get("kind") or ["episodic"])[0] or "episodic"
                 weight = float((form.get("weight") or ["1.0"])[0] or 1.0)
                 text = (form.get("text") or [""])[0].strip()
@@ -1268,11 +1317,13 @@ class AdminServer:
             def _memory_update(self, form, params):
                 mid = int((form.get("id") or ["0"])[0] or 0)
                 conv = (form.get("conv") or ["self"])[0] or "self"
+                if conv in ("self", "journal"):
+                    conv = onebot_key(conv, outer.store.onebot_route)
                 kind = (form.get("kind") or ["episodic"])[0] or "episodic"
                 weight = float((form.get("weight") or ["1.0"])[0] or 1.0)
                 text = (form.get("text") or [""])[0].strip()
                 if mid > 0 and text:
-                    scope = conv if conv in ("self", "journal", "legacy") else ("private" if conv.startswith("private:") else "group" if conv.startswith("group:") else "other")
+                    scope = scope_of(conv)
                     try:
                         outer.store.admin_update_memory(mid, conv, scope, kind, weight, text)
                     except ValueError as error:
@@ -1733,7 +1784,7 @@ class AdminServer:
 <p class="muted">这是投递副本，不是 Agent 的阅读资料。编辑文案不会修改原内容，也不会让汇报进入后续追问。</p>
 <div class="content-detail-toolbar"><div class="content-toolbar-group">{actions[0]}</div><div class="content-toolbar-group content-toolbar-main">{''.join(actions[1:])}</div></div></div>
 <div class="card"><div class="card-title">投递信息</div><div class="content-kv">
-<div><span>记录 ID</span><b>#{report_id}</b></div><div><span>目标会话</span><b>{_esc(report.get('target_conv') or '尚未核实')} · {_esc(report.get('route') or '未绑定')}</b></div>
+<div><span>记录 ID</span><b>#{report_id}</b></div><div><span>目标会话</span><b>{_esc(outer.conv_label(report.get('target_conv') or '尚未核实'))}</b></div>
 <div><span>尝试次数</span><b>{int(report.get('attempts') or 0)}</b></div><div><span>创建时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report.get('created_at') or 0)))}</b></div>
 <div><span>发送时间</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['sent_at']))) if float(report.get('sent_at') or 0) else '尚未确认发送'}</b></div>
 <div><span>下次重试</span><b>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(report['next_retry_at']))) if status == 'pending' and float(report.get('next_retry_at') or 0) else '无计划'}</b></div></div>
@@ -1773,7 +1824,7 @@ class AdminServer:
                 self._send(self._page("编辑汇报", body))
 
             def _content_preview(self, form):
-                conv = (form.get("conv") or [""])[0].strip()
+                conv = onebot_key((form.get("conv") or [""])[0].strip(), outer.store.onebot_route)
                 question = (form.get("question") or [""])[0].strip()
                 if not (chat_route(conv) or re.fullmatch(r"(?:private|group):[^\s:]{1,128}", conv)) or not 0 < len(question) <= 2000:
                     self._send("请输入完整会话标识和 1 至 2000 字的问题。", 400)
@@ -1783,7 +1834,7 @@ class AdminServer:
                 evidence = result.direct or result.context or "本轮没有选取文章资料。"
                 if not service.still_visible(result, conv):
                     evidence, result.citation = "资料已更新，请重新预览。", ""
-                body = (f"<div class='card'><h2>检索预览</h2><p>{_esc(conv)}</p>"
+                body = (f"<div class='card'><h2>检索预览</h2><p>{_esc(outer.conv_label(conv))}</p>"
                         f"<pre class='content-fulltext'>{_esc(evidence)}</pre><p>{_esc(result.citation)}</p></div>")
                 self._send(self._page("检索预览", body))
 
@@ -1892,12 +1943,12 @@ class AdminServer:
 <div class="card"><div class="card-title">会话检索预览</div>
 <form method="post" action="/content/semantic-sessions?{q}" class="content-form">
 <input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
-<label>启用语义检索的会话<textarea name="sessions" rows="3" placeholder="private:onebot:机器人QQ:对方QQ">{_esc(chr(10).join(outer.pet.content.semantic_sessions()))}</textarea></label>
+<label>启用语义检索的会话<textarea name="sessions" rows="3" placeholder="private:对方QQ 或 group:群号">{_esc(chr(10).join(short_key(c, outer.store.onebot_route) for c in service.semantic_sessions()))}</textarea></label>
 <p class="muted">每行一个完整会话。留空关闭语义检索，单独填写 * 开放给全部会话。文章仍按各会话的绑定范围查找。</p>
 <button>保存检索范围</button></form>
 <form method="post" action="/content/preview?{q}" class="content-form">
 <input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
-<label>会话<input name="conv" placeholder="private:onebot:机器人QQ:对方QQ" required></label>
+<label>会话<input name="conv" placeholder="private:对方QQ 或 group:群号" required></label>
 <label>问题<input name="question" maxlength="2000" required></label><button>预览原文与出处</button></form></div>
 <div class="card"><div class="card-title">允许来源</div>
 <form method="post" action="/content/source/add?{q}" class="content-add">

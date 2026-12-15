@@ -320,7 +320,7 @@ def project_documents(cfg):
             pass
         for i, (conv, _, _, question, expected) in enumerate(fixtures):
             hit = service.select_evidence(question, conv, touch=False)
-            assert expected in hit.context and hit.citation and fixtures[1-i][4] not in hit.context
+            assert expected in hit.context and hit.citation and fixtures[1-i][4] not in hit.context, question
         print("PASS: public project documents, offline link intake, extraction, original-chat notification, "
               "BGE indexing and scoped citations in two fixture chats")
 

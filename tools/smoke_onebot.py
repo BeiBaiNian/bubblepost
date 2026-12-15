@@ -177,7 +177,7 @@ async def check(temp: str, logs: io.StringIO) -> None:
         lines = await deliver({**event, "message_id": 5, "message": "/state"})
         assert "outcome=unknown error=TimeoutError" in lines and "stage=handler_error" in lines
         lines = await deliver({**event, "message_id": 6, "message": "[CQ:reply,id=smoke-private-id]/state"})
-        assert "stage=quote_lookup" in lines and "stage=quote_error error=HTTPError http_status=403" in lines
+        assert "stage=quote_lookup" not in lines, "指令不应拉取引用正文"
         assert "outcome=ok" in lines
         assert len(sent) == 4 and not task.done(), "发送次数或消费任务状态异常"
 

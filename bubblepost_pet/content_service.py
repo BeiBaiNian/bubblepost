@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from .brain import Brain, BrainUnavailable, build_system, clean_reply, parse_json
 from .config import Config
-from .conversation import chat_key, chat_route, shared_scope, target_peer
+from .conversation import chat_key, chat_route, onebot_key, shared_scope, target_peer
 from .content import (
     ContentError, ExtractedContent, SafeFetcher, canonicalize_url, chunk_text,
     discover_links, extract_content, extract_urls, is_allowed_url,
@@ -29,8 +29,12 @@ _KIND_LABEL = {
     "transcript": "音频转写",
     "metadata": "标题与简介（没有完整正文或字幕）",
 }
-_REF_RE = re.compile(r"文章|视频|字幕|链接|文中|原文|作者|那篇|这篇|那段|这段|这部|这条内容|这个内容|哪一篇|刚才|刚刚|这里|里面")
-_CURRENT_RE = re.compile(r"刚才|刚刚|这篇|这个内容|这条内容|这段|这里|里面|文中|视频里|字幕里")
+_CURRENT_RE = re.compile(r"这篇|这条内容|这个内容|这段(?:话|文字|视频|字幕)|文中|视频里|字幕里|"
+                         r"(?:刚才|刚刚).{0,6}(?:读的|看的|读过|看过|那篇|发的链接)|"
+                         r"(?:这里|里面)(?:为什么这样说|讲|写|说|提到)")
+_REF_RE = re.compile(r"文章|视频|字幕|链接|文中|原文|作者|那篇|这篇|哪一篇|资料|这部(?:片|电影)")
+_GAME_RE = re.compile(r"猜(?:数|一|我|个|的)|[你我]猜|来玩|再来一局|游戏|规则是|比大小|骰子|接龙|轮到[你我]|决胜局")
+_DIALOG_RE = re.compile(r"你|咱们|我们|帮我|陪我|跟我|刚才|刚刚|哈哈|要不要|好不好|来一[个局]|第?几次")
 _CHAT_RE = re.compile(r"你.{0,4}(开心|心情|高兴|饿了|困了|好吗)|早安|晚安|你好|在吗")
 _LIST_RE = re.compile(r"看了什么|读了什么|看过什么|最近.*(?:看|读)|今天.*(?:看|读)|之前.*(?:看|读)|内容状态")
 _FACT_RE = re.compile(r"什么|多少|几[点天次种个块]|哪|谁|怎么|怎样|如何|为何|为什么|能否|能不能")
@@ -157,15 +161,17 @@ class ContentService:
         return self.store.state_value("article_semantic_sessions").split()
 
     def set_semantic_sessions(self, text: str) -> None:
-        sessions = list(dict.fromkeys(text.split()))
+        sessions = list(dict.fromkeys(onebot_key(c, self.store.onebot_route) for c in text.split()))
         if sessions != ["*"] and any(not target_peer(conv, chat_route(conv)) for conv in sessions):
             raise ValueError("请每行填写一个含机器人账号的完整私聊或群聊标识，或单独填写 *")
         self.store.set_state({"article_semantic_sessions": "\n".join(sessions)})
 
-    def _semantic_search(self, question: str, conv: str, item_id: int | None = None):
+    def _semantic_search(self, question: str, conv: str, item_id: int | None = None, *, implicit=False):
         if self.article_index:
             sessions = self.semantic_sessions()
             if sessions == ["*"] or conv in sessions:
+                if implicit:
+                    return self.article_index.search(question, conv, item_id, implicit=True)
                 return self.article_index.search(question, conv, item_id)
         return None
 
@@ -270,9 +276,7 @@ class ContentService:
     def select_evidence(self, text: str, conv: str, *, touch: bool = True) -> ArticleEvidence:
         if not self.cfg.content_enabled or extract_urls(text):
             return ArticleEvidence()
-        reference = bool(_REF_RE.search(text))
-        if (_CHAT_RE.search(text) or _MOOD_RE.search(text)) and not reference:
-            return ArticleEvidence()
+        reference = bool(_REF_RE.search(text) or _CURRENT_RE.search(text))
         query = "".join(text.casefold().split())
         selected = []
         for row in self.db.visible_titles(conv):
@@ -291,6 +295,8 @@ class ContentService:
             item_id = matches[0][1]
         elif re.search(r"#\d+", text):
             return self._numbered_evidence(text, conv, touch)
+        elif not reference and (_CHAT_RE.search(text) or _MOOD_RE.search(text) or _GAME_RE.search(text)):
+            return ArticleEvidence()
         elif _LIST_RE.search(text):
             recent = self.db.recent_for_conv(conv, 8)
             lines = [f"《{i['title']}》｜{i['canonical_url']}\n摘要：{i['summary'][:700]}" for i in recent]
@@ -303,8 +309,8 @@ class ContentService:
                 return ArticleEvidence(direct="当前会话还没有可追问的这篇文章。")
             item_id = current["id"]
         else:
-            if reference or _FACT_RE.search(text):
-                hit = self._semantic_search(text, conv)
+            if reference or (len(query) >= 8 and _FACT_RE.search(text) and not _DIALOG_RE.search(text)):
+                hit = self._semantic_search(text, conv, implicit=not reference)
                 if hit:
                     evidence = self._format_evidence(*hit, text)
                     if touch and evidence.context:

@@ -190,14 +190,15 @@ class Articles(unittest.IsolatedAsyncioTestCase):
             self.db.create_share_report(item, marker)
             compression = MemoryCompression(self.store, self.pet.brain)
             rows = self.store.db.execute("SELECT * FROM memory ORDER BY id").fetchall()
-            draft = compression.prepare(rows, {})
-            groups = compression.get(draft)["groups"]
-            group = next(g for g in groups if len(g["sources"]) == 2)
-            group["proposals"] = [{"source_ids": [r["id"] for r in group["sources"]], "text": marker}]
-            with self.store.atomic():
-                self.store.db.execute("UPDATE memory_compression_draft SET status='ready',groups_json=? WHERE id=?",
-                                      (json.dumps(groups), draft))
-            self.assertEqual(compression.confirm(draft, [group["id"]])["inserted"], 1)
+            draft = compression.prepare(rows[1:], {})
+            self.assertIn(marker, str(self.store.history(12, conv, for_model=True)))
+            with patch.object(self.pet.brain, "chat", return_value=json.dumps({"summary": marker})):
+                compression.start(draft)
+                for _ in range(100):
+                    if compression.get(draft)["status"] != "running":
+                        break
+                    await asyncio.sleep(.01)
+            self.assertEqual(compression.confirm(draft, marker)["inserted"], 1)
             compression.prepare(self.store.db.execute("SELECT * FROM memory").fetchall(), {})
             root = Path(self.cfg.db_path).parent
             snapshot, journal, restored = root / "backup.db", root / "deletions.json", root / "restored.db"
@@ -570,7 +571,7 @@ class OneBotDelivery(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.02)
                 self.assertEqual([action for action, _ in sent], ["send_private_msg"])
                 result = pet.inbox.maintenance("pause")
-                self.assertEqual(result["last_accepted"], 3)
+                self.assertEqual(result["last_accepted"], 1)  # 两条 /state 均不占用持久回执
                 self.assertEqual(await asyncio.to_thread(post, 4, "/state"), 503)
                 self.assertEqual(await asyncio.to_thread(post, 1, "慢问题", True), 200)
                 release.set()
@@ -581,20 +582,20 @@ class OneBotDelivery(unittest.IsolatedAsyncioTestCase):
                 outcomes.append({"status": "failed", "retcode": 23})
                 await asyncio.to_thread(post, 4, "问候")
                 await asyncio.wait_for(adapter.queue.join(), 5)
-                self.assertEqual(pet.inbox.receipts(3)[0]["status"], "failed")
+                self.assertEqual(pet.inbox.receipts(1)[0]["status"], "failed")
                 count = store.db.execute("SELECT COUNT(*) FROM event WHERE kind='msg_out'").fetchone()[0]
-                self.assertEqual(count, 3)
+                self.assertEqual(count, 1)
                 history = store.history_count("private:onebot:700:15")
                 self.assertGreater(history, 0)
-                self.assertTrue(pet.inbox.retry_failed(4))
+                self.assertTrue(pet.inbox.retry_failed(2))
                 account[0] = "701"
                 pending = pet.inbox.recover("700")[0]
                 await adapter._handle_message(pet, pending)
-                self.assertEqual(pet.inbox.receipts(3)[0]["status"], "prepared")
+                self.assertEqual(pet.inbox.receipts(1)[0]["status"], "prepared")
                 self.assertEqual(len(sent), 4)
                 account[0] = "700"
                 await adapter._handle_message(pet, pending)
-                self.assertEqual(pet.inbox.receipts(3)[0]["status"], "sent")
+                self.assertEqual(pet.inbox.receipts(1)[0]["status"], "sent")
                 self.assertEqual(store.history_count("private:onebot:700:15"), history)
                 self.assertEqual(len(sent), 5)
                 # A fresh adapter (no in-memory dedup cache) sees the persisted receipt.
@@ -603,9 +604,9 @@ class OneBotDelivery(unittest.IsolatedAsyncioTestCase):
                 _, reason = fresh._accept_message({"self_id":700, "user_id":15, "message_id":4})
                 self.assertEqual(reason, "duplicate")
                 outcomes.append({})
-                await asyncio.to_thread(post, 5, "/state")
+                await asyncio.to_thread(post, 5, "普通消息超时")
                 await asyncio.wait_for(adapter.queue.join(), 5)
-                receipt = pet.inbox.receipts(4)[0]
+                receipt = pet.inbox.receipts(2)[0]
                 self.assertEqual(receipt["status"], "unknown")
                 self.assertFalse(pet.inbox.retry_failed(receipt["id"]))
             finally:

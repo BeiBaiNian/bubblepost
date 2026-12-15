@@ -23,6 +23,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -34,7 +35,7 @@ from .content import ContentError, canonicalize_url, extract_urls
 from .delivery import DeliveryUnknown
 from .humanlike import ActivityLog, MAX_DEBOUNCE_TOTAL, debounce_delay, message_time, role_pattern
 from .inbox import InboxBusy
-from .life import Pet, ReplySuperseded
+from .life import Pet, ReplySuperseded, command_name
 from .social import SocialConfig
 
 FACE_RE = re.compile(r"\[face:(\d+)\]")
@@ -105,12 +106,6 @@ def _onebot_auth_method(token: str, authorization: str, signature: str, body: by
 CONSOLE_CONV = "private:console"
 
 
-def _command(text: str) -> str:
-    """'/stats@bot 参数' -> '/stats'"""
-    head = (text or "").strip().split(" ", 1)[0]
-    return head.split("@", 1)[0].lower()
-
-
 def _sender(event: dict) -> str:
     return str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or "")
 
@@ -163,36 +158,8 @@ class ConsoleAdapter:
                 continue
             if line in ("/quit", "/exit", "exit", "退出"):
                 return
-            cmd = _command(line)
-            if cmd == "/state":
-                print(pet.describe(), flush=True)
-                continue
-            if cmd == "/stats":
-                print(await asyncio.to_thread(pet.stats_text), flush=True)
-                continue
-            if cmd == "/quota":
-                print(await asyncio.to_thread(pet.quota_text, True), flush=True)
-                continue
-            if cmd == "/memory":
-                from .report import memory_text
-
-                print(memory_text(pet.store, conv=CONSOLE_CONV), flush=True)
-                continue
-            if cmd == "/play":
-                print(await pet.play(announce=False, conv=CONSOLE_CONV), flush=True)
-                print(pet.describe(), flush=True)
-                continue
-            if cmd == "/diary":
-                text = await pet.write_diary(conv=CONSOLE_CONV)
-                print(f"📔 {text}", flush=True)
-                continue
-            if cmd == "/collect":
-                items = pet.store.collect_list(50)
-                print("收藏品：" + ("、".join(items) if items else "还没有"), flush=True)
-                continue
-            quick = pet.try_quick_command(line, conv=CONSOLE_CONV)
-            if quick is not None:
-                await self.send(quick)
+            if pet.is_command(line):
+                await self.send(await pet.command_reply(line, CONSOLE_CONV))
                 continue
             reply = await pet.reply(line, scene="private", conv=CONSOLE_CONV)
             await self.send(reply)
@@ -281,23 +248,8 @@ class TelegramAdapter:
                 scene = "group" if chat_id.startswith("-") else "private"
                 conv = chat_key(self.delivery_route(), scene, chat_id)
                 pet.conv_provider = lambda c=conv: c
-                cmd = _command(text)
-                if cmd == "/state":
-                    await self.send(pet.describe())
-                    continue
-                if cmd == "/stats":
-                    await self.send(await asyncio.to_thread(pet.stats_text))
-                    continue
-                if cmd == "/quota":
-                    await self.send(await asyncio.to_thread(pet.quota_text, True))
-                    continue
-                if cmd == "/play":
-                    line = await pet.play(announce=False, conv=conv)
-                    await self.send(f"{line}\n{pet.describe()}")
-                    continue
-                quick = pet.try_quick_command(text, conv=conv)
-                if quick is not None:
-                    await self.send(quick)
+                if pet.is_command(text):
+                    await self.send(await pet.command_reply(text, conv))
                     continue
                 reply = await pet.reply(
                     text, scene=scene, conv=conv, message_ts=msg.get("date")
@@ -366,6 +318,8 @@ class OneBotAdapter:
         self._targets_loaded = False
         self._accept_lock = threading.RLock()
         self._recovered: set[str] = set()
+        self._commands = OrderedDict()
+        self._segments = OrderedDict()
         self._last_group_reply: dict[str, float] = {}
         self._seed_social = SocialConfig(cfg, None)
         self.activity = ActivityLog()
@@ -770,6 +724,11 @@ class OneBotAdapter:
             return event, "owner_not_allowed"
         assert self.pet is not None
         text, at_me, _, _, _ = self._parse(event.get("message"))
+        command = self.pet.is_command(text)
+        conv = chat_key("onebot:" + account, "group" if group else "private", group or user)
+        key = (account, conv, str(upstream))
+        if key in self._commands:
+            return event, "duplicate"
         if group:
             if not self.cfg.group_enabled or not self.cfg.onebot_group_reply:
                 return event, "group_disabled"
@@ -782,7 +741,7 @@ class OneBotAdapter:
             # 仅 @ 群里允许同一人补全刚才的 @ 提问。后文不能独立触发回复。
             continuing = (last_sender == user and (policy["mode"] == "free" or addressed)
                           and (self._debounce_on() or group_conv in self._arrivals)
-                          and not text.startswith("/") and self.pet.inbox.collecting(last_receipt))
+                          and not command and self.pet.inbox.collecting(last_receipt))
             skipped = None
             if policy["mode"] == "silent":
                 skipped = "group_silent"
@@ -798,10 +757,28 @@ class OneBotAdapter:
                 self.activity.record(group_conv, "in", user, str(upstream), ts=message_time(event))
                 return event, skipped
             event = dict(event, _at_me=at_me, _coalesced=False)
+        if command:
+            if reason := self._policy_reason(event, account):
+                return event, reason
+            if not self.pet.inbox.allow_ephemeral(account, conv, str(upstream)):
+                return event, "duplicate"
+            # 只在本进程保留近期编号。连发合并也不能跨越一条指令。
+            self._commands[key] = False
+            if len(self._commands) > 512:
+                self._commands.popitem(last=False)
+            self._segments[conv] = uuid4().hex
+            self._segments.move_to_end(conv)
+            if len(self._segments) > 512:
+                self._segments.popitem(last=False)
+            if group:
+                self._group_turn.pop(gid, None)
+                self._last_group_reply[gid] = time.time()
+            return dict(event, _ephemeral=True, _receipt=None, self_id=account), ""
         if account not in self._recovered:
             self.pet.inbox.recover(account)
             self._recovered.add(account)
-        conv = chat_key("onebot:" + account, "group" if group else "private", group or user)
+        event = dict(event, _segment=self._segments.get(conv, ""))
+        event.pop("_ephemeral", None)
         urls = []
         for url in extract_urls(text):
             try:
@@ -831,6 +808,8 @@ class OneBotAdapter:
                 return False
             with self._accept_lock:
                 if account != self.self_id:
+                    if self.pet:
+                        self.pet.bind_onebot(account)
                     self.private_target, self.group_targets = {}, {}
                     self._group_turn.clear()
                     self._last_group_reply.clear()
@@ -920,7 +899,8 @@ class OneBotAdapter:
         qtext, _, qimgs, qvids, _ = self._parse(message["message"])
         if sender == self.self_id:
             # An upstream copy can outlive an article deletion or a private-site grant.
-            history = self.pet.store.history(self.cfg.history_turns, conv, for_model=True) if self.pet else ()
+            history = self.pet.store.history(self.cfg.history_turns, conv, for_model=True,
+                                             include_readings=False) if self.pet else ()
             if not any(row["role"] == "assistant" and row["content"] == qtext for row in history):
                 qtext = ""
         elif self.pet and qtext:
@@ -973,12 +953,13 @@ class OneBotAdapter:
                         return
                     reason = await self._handle_message(pet, event)
                     if reason:
-                        pet.inbox.ignore(event["_receipt"])
+                        if event.get("_receipt"):
+                            pet.inbox.ignore(event["_receipt"])
                         _onebot_log("skipped", reason=reason)
                     else:
                         _onebot_log("handled")
             except Exception as exc:
-                if kind == "message":
+                if kind == "message" and event.get("_receipt"):
                     pet.inbox.processing_error(event["_receipt"])
                 frame = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
                 _onebot_log("handler_error", error=type(exc).__name__, at=f"{os.path.basename(frame.filename)}:{frame.lineno}")
@@ -1002,7 +983,7 @@ class OneBotAdapter:
                         self.queue.get(), timeout=max(0.01, next_scan - time.monotonic()))
                 except asyncio.TimeoutError:
                     continue
-                if kind == "message":
+                if kind == "message" and event.get("_receipt"):
                     if event["_receipt"] in scheduled:
                         self.queue.task_done()
                         continue
@@ -1047,7 +1028,7 @@ class OneBotAdapter:
             if (policy["mode"] == "at_only" and not at_me and not followup
                     and not (event.get("_coalesced") and event.get("_at_me"))):
                 return "require_at"
-            if (_command(text) in ("/quota", "/memory") or Pet.is_quota_command(text)) and not soc.is_admin(user_id):
+            if (command_name(text) in ("/quota", "/memory", "/diary", "/play", "/collect") or Pet.is_quota_command(text)) and not soc.is_admin(user_id):
                 return "owner_command"
         elif not soc.dm_allowed(user_id):
             return "owner_not_allowed"
@@ -1076,9 +1057,9 @@ class OneBotAdapter:
     def _debounce_on(self) -> bool:
         return self.cfg.reply_debounce_short > 0 or self.cfg.reply_debounce_long > 0
 
-    def _can_merge(self, event: dict, user_id: str) -> bool:
-        """只接同一人连续发来的后文，斜杠指令单独处理，不能跨人或跨指令合并。"""
-        return _sender(event) == user_id and not self._parse(event.get("message"))[0].startswith("/")
+    def _can_merge(self, event: dict, user_id: str, first: dict) -> bool:
+        return (_sender(event) == user_id and event.get("_segment") == first.get("_segment")
+                and not self._parse(event.get("message"))[0].startswith("/"))
 
     async def _coalesce(self, pet: Pet, account: str, conv: str, user_id: str,
                         batch: list[dict[str, Any]], *, wait: float | None = None) -> bool:
@@ -1101,7 +1082,7 @@ class OneBotAdapter:
                 more = await asyncio.to_thread(pet.inbox.queued_after, account, conv, batch[-1]["receipt"])
                 for item in more:
                     event = item["event"]
-                    if not self._can_merge(event, user_id) or self._policy_reason(event, account, followup=True):
+                    if not self._can_merge(event, user_id, batch[0]["event"]) or self._policy_reason(event, account, followup=True):
                         return len(batch) > initial
                     batch.append(await self._digest(event, conv))
                 if more:
@@ -1136,15 +1117,34 @@ class OneBotAdapter:
     async def _handle_message(self, pet: Pet, event: dict[str, Any]) -> str | None:
         """处理一条消息。被策略过滤时返回可记录的固定原因。"""
         receipt = event.get("_receipt")
-        if not receipt:
+        if not receipt and not event.get("_ephemeral"):
             self.pet = pet
             event, reason = self._accept_message(event)
             if reason:
                 return reason
-            receipt = event["_receipt"]
+            receipt = event.get("_receipt")
         account = str(event.get("self_id") or self.self_id)
         if account != self.self_id:
             return "account_changed"
+        if event.get("_ephemeral"):
+            if reason := self._policy_reason(event, account):
+                return reason
+            user, group = _sender(event), event.get("group_id")
+            conv = chat_key("onebot:" + account, "group" if group else "private", group or user)
+            key = (account, conv, str(event.get("message_id")))
+            with self._accept_lock:
+                if self._commands.get(key):
+                    return "duplicate"
+                if key in self._commands:
+                    self._commands[key] = True
+            text = self._parse(event.get("message"))[0]
+            if not await self.verify_route("onebot:" + account):
+                return "account_changed"
+            reply = await pet.command_reply(text, conv)
+            if reason := self._policy_reason(event, account):
+                return reason
+            await self.send_to_conv(reply, conv, speaker_qq=user)
+            return None
         if not pet.inbox.start(receipt):
             await self._send_prepared(pet, receipt, account)
             return None
@@ -1179,32 +1179,6 @@ class OneBotAdapter:
         soc = self._soc()
         speaker = soc.role_of(user_id)
 
-        cmd = _command(text) if len(batch) == 1 else ""
-        _onebot_log("reply_start", scene=scene, merged=len(batch))
-        reply = None
-        if cmd == "/state":
-            reply = pet.describe()
-        elif cmd == "/stats":
-            reply = await asyncio.to_thread(pet.stats_text)
-        elif cmd == "/quota" or (len(batch) == 1 and self.cfg.provider == "deepseek" and Pet.is_quota_command(text)):
-            reply = await asyncio.to_thread(pet.quota_text, cmd == "/quota")
-        elif cmd == "/memory":
-            from .report import memory_text
-            reply = memory_text(pet.store, limit=6, conv=conv)
-        if reply is not None:
-            pet.inbox.prepare(receipt, reply)
-            await self._send_prepared(pet, receipt, account)
-            return None
-
-        if len(batch) == 1:
-            with pet.store.atomic():
-                quick = pet.try_quick_command(text, conv=conv, who=speaker, receipt=receipt)
-                if quick is not None:
-                    pet.inbox.prepare(receipt, quick)
-            if quick is not None:
-                await self._send_prepared(pet, receipt, account)
-                return None
-
         await self._generate(pet, account, conv, str(user_id), scene, batch, speaker)
         await self._send_prepared(pet, batch[-1]["receipt"], account)
         return None
@@ -1229,7 +1203,7 @@ class OneBotAdapter:
                 if not self._debounce_on():
                     return False
                 queued = pet.inbox.queued_after(account, conv, receipt)
-                return bool(queued and self._can_merge(queued[0]["event"], user_id)
+                return bool(queued and self._can_merge(queued[0]["event"], user_id, batch[0]["event"])
                             and not self._policy_reason(queued[0]["event"], account, followup=True))
 
             outcome: dict[str, Any] = {}
