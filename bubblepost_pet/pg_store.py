@@ -21,7 +21,7 @@ from . import article_dependencies
 from .conversation import chat_route, onebot_key, qualify_legacy, shared_scope, target_peer
 from .pg_records import CONTEXT, ENVELOPE, FORMAT, IDS, KEYS, SCHEMA, RecordKeys, canonical, projection, visibility
 from .pg_tls import connect_verified
-from .store import SCHEMA as LOGICAL_SCHEMA, Store, scope_of
+from .store import HISTORY_MEMORY_KINDS, SCHEMA as LOGICAL_SCHEMA, Store, scope_of
 
 
 _RELATION = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:OR\s+\w+\s+)?(\w+)", re.I)
@@ -81,9 +81,11 @@ def pg_driver():
 
 def memory_scope_filter(keys, conv, legacy_recall=False, *, before=None):
     where, args = _memory_scope(keys, conv, legacy_recall)
+    where = f"({where}) AND m.kind_tag<>%s"
+    args.append(keys.tag("memory.kind", "say"))
     if before is not None:
-        where = f"({where}) AND (m.kind_tag<>%s OR m.ts<%s)"
-        args.extend((keys.tag("memory.kind", "chat"), before))
+        where += " AND (NOT (m.kind_tag=ANY(%s::bytea[])) OR m.ts<%s)"
+        args.extend(([keys.tag("memory.kind", k) for k in HISTORY_MEMORY_KINDS], before))
     return where, args
 
 

@@ -22,8 +22,8 @@ from typing import Any, Awaitable, Callable
 
 from . import __version__
 from .brain import (
-    Brain, BrainUnavailable, _format_ts, build_reply_messages, clean_reply, decide_messages,
-    is_direct_question, offline_reply, parse_control, parse_json,
+    Brain, BrainUnavailable, _format_ts, _now_clock, build_reply_messages, clean_reply,
+    decide_messages, is_direct_question, offline_reply, parse_control, parse_json,
 )
 from .config import Config
 from .conversation import chat_key, chat_route, onebot_key, shared_scope
@@ -280,6 +280,17 @@ class Pet:
 
     def _default_conv(self, scene: str) -> str:
         return f"{scene or 'private'}:default"
+
+    async def _recall_prompts(self, query: str, limit: int, conv: str, *,
+                              before: float | None = None) -> list[str]:
+        if limit <= 0:
+            return []
+        index = getattr(self.store, "memory_index", None)
+        if index and index.mode(conv):
+            timed = await asyncio.to_thread(self.store.recall_timed, query, limit, conv, before=before)
+        else:
+            timed = self.store.recall_timed(query, limit, conv=conv, before=before)
+        return [f"[{_format_ts(ts)}] {text}" for ts, text in timed]
 
     def _peek_conv(self, fallback: str = "self") -> str:
         if callable(self.conv_provider):
@@ -765,16 +776,9 @@ class Pet:
             text = evidence.direct
         else:
             stickers = self.sticker_catalog()
-            index = getattr(self.store, "memory_index", None)
             before = min((h["ts"] for h in history), default=None)
-            if transient:
-                timed = []
-            elif index and index.mode(conv):
-                timed = await asyncio.to_thread(self.store.recall_timed, user_text, self.cfg.memory_recall,
-                                              conv, before=before)
-            else:
-                timed = self.store.recall_timed(user_text, self.cfg.memory_recall, conv=conv, before=before)
-            memories = [f"[{_format_ts(ts)}] {text}" for ts, text in timed]
+            memories = [] if transient else await self._recall_prompts(
+                user_text, self.cfg.memory_recall, conv, before=before)
             guard = at_me or is_direct_question(user_text) or bool(nudge)
             control_args = dict(social=self.social, speaker_qq=speaker_qq, nudge=nudge)
             messages = build_reply_messages(self.cfg, st, memories, history, shown_text, scene,
@@ -1138,7 +1142,9 @@ class Pet:
         st = self.store.state()
         return (
             f"你是「{self.cfg.pet_name}」，一只圆滚滚的电子宠物鱼，现在独处，{self.cfg.owner_name}不在旁边。"
-            f"用第一人称写 1～2 句短句，像自言自语，不要解释规则、不要列举、不要 markdown。"
+            f"现在是 {_now_clock()}。"
+            f"用第一人称写 1～2 句短句，像自言自语，不要解释规则、不要列举、不要 markdown、不要写出时间戳。"
+            f"提到今天、明天、周末或星期几时必须严格对齐当前时间，不要乱猜日期。"
             f"当前心情约 {float(st.get('mood', 70)):.0f}/100，精力约 {float(st.get('energy', 80)):.0f}/100。"
             + mood_note
         )
@@ -1184,11 +1190,11 @@ class Pet:
         return line, f"自己研究：{topic}", True
 
     async def _act_muse(self, conv: str) -> tuple[str, str, bool]:
-        pool = self.store.recall(f"{self._peer_name(conv)} 以前", 4, conv=conv)
-        hint = "；".join(pool) if pool else "什么都想不起来"
+        pool = await self._recall_prompts(self._peer_name(conv), 4, conv=conv)
+        hint = "\n".join(f"- {m}" for m in pool) if pool else "什么都想不起来"
         line = await self._narrate(
-            self._self_system("你在翻旧记忆，语气要有点怀旧。"),
-            f"你想起了这些旧事：{hint}。用一句自言自语说出你现在的感受。",
+            self._self_system("你在翻旧记忆，语气要有点怀旧。旧事前的 [ISO 时间] 是当时的发生时间，已经过去或完成的事不要当成现在正在发生。"),
+            f"你想起了这些旧事：\n{hint}\n用一句自言自语说出你现在的感受。",
             160,
             conv=conv,
             purpose="muse",
@@ -1230,15 +1236,20 @@ class Pet:
         async with self._lock:
             st = self.store.state()
             recent = self.store.recent_diary(3, conv)
-            hint = self.store.recall("今天", 5, conv=conv)
+            history = self.store.history(4, conv=conv, for_model=True, include_readings=False)
+            before = min((h["ts"] for h in history), default=None)
+            hint = await self._recall_prompts(self._peer_name(conv), 5, conv=conv, before=before)
+            recent_turns = [f"[{_format_ts(h['ts'])}] {h['role']}: {h['content']}" for h in history]
             sys_prompt = (
-                f"你是「{self.cfg.pet_name}」，一只电子宠物鱼。写今天的日记，"
-                f"第一人称，2～3 句，口语，带点情绪，不要 markdown、不要标题。"
+                f"你是「{self.cfg.pet_name}」，一只电子宠物鱼。现在是 {_now_clock()}。写今天的日记，"
+                f"第一人称，2～3 句，口语，带点情绪，不要 markdown、不要标题、不要写出时间戳。"
+                f"记录前的 [ISO 时间] 是各自的发生时间，同一事项以最新明确状态为准，已完成的事不要当成待办。"
             )
             user_prompt = (
                 f"状态：饥饿{float(st.get('hunger', 60)):.0f} 精力{float(st.get('energy', 80)):.0f} "
                 f"心情{float(st.get('mood', 70)):.0f} 亲密度{float(st.get('bond', 5)):.0f}。\n"
-                f"最近的事：{'; '.join(hint) or '平平淡淡'}\n"
+                f"早期记忆：{'; '.join(hint) or '无'}\n"
+                f"最近对话：{'; '.join(recent_turns) or '平平淡淡'}\n"
                 f"前几篇日记：{'; '.join(recent) or '还没写过'}\n"
                 "写今天这一篇。"
             )
@@ -1307,7 +1318,8 @@ class Pet:
             }
         )
         self.store.add_history("assistant", text, conv=conv)
-        self.store.add_memory("say", f"我主动说：{text}", 0.8, conv=conv)
+        if kind == "talk":
+            self.store.add_memory("say", f"我主动说：{text}", 0.8, conv=conv)
         self.store.record_event("msg_out", conv=conv, scene=scene, chars=len(text))
         await self.maybe_sticker(conv=conv)
 
@@ -1400,17 +1412,21 @@ class Pet:
         if target is not None:
             conv, scene = target.conv, target.scene
             context = self._target_context(target)
-            hint_key = f"{target.role or self.cfg.owner_name} 今天" if scene == "private" else f"{target.label} 今天"
+            who = (target.role or self.cfg.owner_name) if scene == "private" else target.label
             speaker_qq = target.peer if scene == "private" else ""
         else:
             conv = self._peek_conv("self")
             scene = scene_of_conv(conv)
             context, speaker_qq = "", ""
-            hint_key = f"{self.cfg.owner_name} 今天"
-        hint = "；".join(self.store.recall(hint_key, 4, conv=conv))
+            who = self.cfg.owner_name
         history = self.store.history(self.cfg.history_turns, conv=conv, for_model=True,
                                      include_readings=False) if target else []
-        messages = decide_messages(self.cfg, st, hint, scene=scene, social=self.social,
+        before = min((h["ts"] for h in history), default=None)
+        last_user = next((h["content"] for h in reversed(history)
+                          if h["role"] == "user" and not short_followup(h["content"])), "")
+        hint_key = f"{who} {last_user[:120]}".strip()
+        memories = await self._recall_prompts(hint_key, 4, conv=conv, before=before)
+        messages = decide_messages(self.cfg, st, memories, scene=scene, social=self.social,
                                    context=context, speaker_qq=speaker_qq, history=history,
                                    speaker=target.role if target else "")
         try:

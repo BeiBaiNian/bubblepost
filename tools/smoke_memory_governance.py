@@ -5,6 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -120,6 +121,70 @@ def exercise(store, pg=False):
     _, proof = organize(store, {"conv": "legacy"}, [mid], CONV)
     organize(store, {"conv": "legacy"}, [mid], CONV, proof)
     assert "未知归属" in store.recall("", conv=CONV) and "未知归属" not in store.recall("", conv=GROUP)
+    asyncio.run(proactive_and_quotes(pet, pg=pg))
+
+
+async def proactive_and_quotes(pet, *, pg=False):
+    store = pet.store
+    pro_conv = "private:onebot:700:10015"
+    pet.cfg.quiet_hours = (0.0, 0.0)
+    pet.content.delivery_route = lambda: "onebot:700"
+    pet.conv_sender = AsyncMock(return_value=True)
+    pet.social.save({
+        "members": [{"qq": "10015", "role": "爸爸", "dm": True, "proactive": True, "weight": 1, "admin": True}],
+        "groups": [],
+    })
+    if pg and getattr(store, "memory_index", None):
+        store.memory_index.sessions = frozenset((*store.memory_index.sessions, pro_conv))
+    now = time.time()
+    stale_ts = now - 3 * 86400
+    recent_ts = now - 600
+    with store.atomic():
+        store.db.execute(
+            "INSERT INTO memory(ts, kind, text, weight, scope, conv) VALUES(?,?,?,?,?,?)",
+            (stale_ts, "chat", "cobalt 爸爸今天要回学校答辩", 0.9, "private", pro_conv),
+        )
+    store.add_memory("say", "我主动说：cobalt 爸爸到学校了吗？是拿东西还是见老师？", 0.8, conv=pro_conv)
+    store.add_memory("content_result", "我给对方讲了刚读的内容：cobalt 近期阅读摘要", 0.75, conv=pro_conv)
+    store.add_history("user", "azure 答辩已经结束啦，现在从学校回来了，正常上班了", conv=pro_conv, ts=recent_ts)
+    store.add_history("assistant", "哇，答辩完啦！[face:14]", conv=pro_conv, ts=recent_ts + 2)
+    if pg and getattr(store, "memory_index", None):
+        from smoke_pg_memories import drain
+        store.memory_index.backfill()
+        drain(store.memory_index)
+    # 1. say 主动猜测永不进入召回；近聊时间窗内的 content_result 也被 before 去重
+    assert not any("拿东西还是见老师" in t for t in store.recall("拿东西 见老师", 10, conv=pro_conv))
+    assert not any("拿东西还是见老师" in t for _, t in store.recall_timed("azure", 10, conv=pro_conv))
+    assert not any("近期阅读摘要" in t for _, t in store.recall_timed("azure 近期阅读摘要", 10, conv=pro_conv, before=recent_ts))
+    assert any("近期阅读摘要" in t for _, t in store.recall_timed("azure 近期阅读摘要", 10, conv=pro_conv, before=time.time() + 10))
+    # 2. 主动决策走带时间戳的 recall_timed（PG 下走语义索引），记忆进 system 且末尾锚定当前星期
+    with patch.object(pet.brain, "chat", return_value='{"action":"idle","text":"","thought":"先不打扰"}') as decide:
+        result = await pet.think_and_act()
+        assert result["action"] == "idle"
+        decide_msgs = decide.call_args.args[0]
+        sys_text = decide_msgs[0]["content"]
+        last_user_text = decide_msgs[-1]["content"]
+        assert "星期" in sys_text and "当前时间：" in last_user_text and "星期" in last_user_text
+        assert "拿东西还是见老师" not in json.dumps(decide_msgs, ensure_ascii=False)
+        assert "回学校答辩" in sys_text and "[" in sys_text
+        assert "最近的事：" not in last_user_text
+        assert any("正常上班了" in m["content"] for m in decide_msgs[1:-1])
+    # 3. 独处自言自语与日记也包含当前时间与星期锚点
+    assert "星期" in pet._self_system()
+    with patch.object(pet.brain, "chat", return_value="今天爸爸答辩结束正常上班啦。") as diary_chat:
+        await pet.write_diary(pro_conv, record=False)
+        diary_sys = diary_chat.call_args.args[0][0]["content"]
+        assert "星期" in diary_sys
+    # 4. 引用较早或带 [face:N] 表情后缀的机器人消息时不会丢失引用正文
+    old_bot_line = "爸爸，堵车堵到哪啦？答辩要是赶不上就把运气借给你！"
+    store.add_history("assistant", old_bot_line + "[face:178]", conv=pro_conv, ts=stale_ts + 10)
+    for idx in range(pet.cfg.history_turns * 2 + 2):
+        store.add_history("user" if idx % 2 == 0 else "assistant", f"填充对话 {idx}", conv=pro_conv, ts=recent_ts + 10 + idx)
+    adapter = OneBotAdapter(pet.cfg)
+    adapter.self_id, adapter.pet = "700", pet
+    quoted = {"message_type": "private", "sender": {"user_id": 700}, "target_id": 10015, "message": old_bot_line}
+    with patch.object(adapter, "_api", return_value={"data": quoted}):
+        assert adapter._quoted_content("88", pro_conv)[0] == old_bot_line
 
 
 async def commands(pet):

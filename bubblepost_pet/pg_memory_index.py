@@ -267,8 +267,10 @@ class PgMemoryIndex:
                                      any(name in normalized for name in value.names))
                 if math.isfinite(score) and (matched or score >= self.min_score):
                     age = max(0.0, now - row["ts"]) / 86400
-                    priority = row["weight"] / (1.0 + age * 0.35)
-                    rank = (bool(matched), round(score, 2) if exact else score, priority, score, row["id"])
+                    recency = 1.0 / (1.0 + age * 0.35)
+                    priority = row["weight"] * recency
+                    blended = score + 0.10 * recency * min(1.5, max(0.0, float(row["weight"])))
+                    rank = (bool(matched), round(blended, 2) if exact else blended, priority, score, row["id"])
                     ranked.append((rank, row, spans[best]))
         # Newly committed or edited rows can still supply an exact identifier before encoding.
         if pending and exact:

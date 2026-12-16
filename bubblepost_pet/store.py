@@ -278,6 +278,7 @@ STAGE_NAMES = {1: "鱼苗", 2: "小鱼", 3: "肥鱼", 4: "大肥鱼"}
 STAGE_XP = {1: 0, 2: 120, 3: 450, 4: 1200}
 
 MEMORY_SCOPES = ("self", "journal", "private", "group", "legacy")
+HISTORY_MEMORY_KINDS = ("chat", "content_result", "content_report")
 CONTEXT_TABLES_FOR_PANEL = ("memory", "history", "diary")
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
@@ -669,9 +670,11 @@ class Store:
             if self.legacy_recall:
                 conds.append("scope='legacy'")
             where = "(" + " OR ".join(conds) + ")"
+        where = f"({where}) AND kind<>'say'"
         if before is not None:
-            where += " AND (kind<>'chat' OR ts<?)"
-            params.append(before)
+            kinds = ",".join("?" for _ in HISTORY_MEMORY_KINDS)
+            where += f" AND (kind NOT IN ({kinds}) OR ts<?)"
+            params.extend((*HISTORY_MEMORY_KINDS, before))
         with self._lock:
             return self.db.execute(
                 f"SELECT ts, text, weight FROM memory WHERE ({where}) AND {dependencies.without_readings('memory')} "

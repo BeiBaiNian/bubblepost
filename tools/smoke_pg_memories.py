@@ -221,6 +221,23 @@ def lifecycle(cfg):
         assert texts(store, "azure") == store.recall("azure", conv=GROUP)
         assert store.memory_index.queue_counts()["pending"] == 1
         drain(store.memory_index)
+        fresh_conv = "private:onebot:700:10099"
+        store.memory_index.sessions = frozenset((GROUP, fresh_conv))
+        now_ts = time.time()
+        with store.atomic():
+            store.db.execute(
+                "INSERT INTO memory(ts, kind, text, weight, scope, conv) VALUES(?,?,?,?,?,?)",
+                (now_ts - 7 * 86400, "chat", "cobalt 一周前的旧待办", 1.0, "private", fresh_conv),
+            )
+            store.db.execute(
+                "INSERT INTO memory(ts, kind, text, weight, scope, conv) VALUES(?,?,?,?,?,?)",
+                (now_ts, "chat", "cobalt 今天已经办完啦", 1.0, "private", fresh_conv),
+            )
+        store.add_memory("say", "我主动说：cobalt 自言自语猜测", 0.9, conv=fresh_conv)
+        store.memory_index.backfill()
+        drain(store.memory_index)
+        assert texts(store, "azure", fresh_conv, limit=1) == ["cobalt 今天已经办完啦"]
+        assert "我主动说：cobalt 自言自语猜测" not in texts(store, "azure", fresh_conv, limit=10)
     print("PASS: PG memory queue, scoped cache, late revocation, compression, expiry of old vectors, budget and chat")
 
 

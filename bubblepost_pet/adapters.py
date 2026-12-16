@@ -899,9 +899,11 @@ class OneBotAdapter:
         qtext, _, qimgs, qvids, _ = self._parse(message["message"])
         if sender == self.self_id:
             # An upstream copy can outlive an article deletion or a private-site grant.
-            history = self.pet.store.history(self.cfg.history_turns, conv, for_model=True,
-                                             include_readings=False) if self.pet else ()
-            if not any(row["role"] == "assistant" and row["content"] == qtext for row in history):
+            turns = max(self.cfg.history_turns, self.pet.store.history_keep // 2) if self.pet else self.cfg.history_turns
+            history = self.pet.store.history(turns, conv, for_model=True,
+                                             include_readings=self.cfg.content_enabled) if self.pet else ()
+            plain = strip_faces(qtext)
+            if not any(row["role"] == "assistant" and strip_faces(row["content"]) == plain for row in history):
                 qtext = ""
         elif self.pet and qtext:
             for url in extract_urls(qtext):

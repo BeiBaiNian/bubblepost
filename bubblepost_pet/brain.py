@@ -72,6 +72,8 @@ DECIDE_RULES = """\
 6. 「场合」一栏会告诉你这次要对谁说话：私聊就只对那一个人说，用 TA 的称呼，别提别人的私事；
    在群里要找某位家人时，把对方的称呼填进 mention（例如 "妈妈"），text 里正常说话即可，系统会替你 @ 对方；
    没有明确要找谁、只是自言自语时 mention 留空。
+7. 严格遵守当前时间、真实星期和「时间与事项状态规则」：连续对话里已经明确完成、结束或改期的事项绝不能再当成待办去催问；
+   上一句刚主动问过且对方还没回的话题，不要换个说法重复追问或自行瞎猜原因；提到“今天、明天、周末、星期几”前必须核对当前星期。
 
 输出格式：
 {{"action":"talk|play|diary|sleep|idle","text":"要发给家里人的话，非 talk 时为空字符串","mention":"群里要找的家人称呼，没有就留空","thought":"一句话说明为什么"}}
@@ -497,21 +499,25 @@ def build_reply_messages(
     return msgs
 
 
-def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str, *,
+def decide_messages(cfg: Config, state: dict[str, Any], memory_hint: str | list[str], *,
                     scene: str = "private", social: Any = None, context: str = "",
                     speaker: str = "", speaker_qq: str = "",
                     history: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
     stage = STAGE_NAMES.get(int(state.get("stage", 1)), "鱼苗")
-    sys = build_system(cfg, state, [], scene, None, speaker, social=social,
+    if isinstance(memory_hint, str):
+        memories = [m.strip() for m in memory_hint.split("；") if m.strip()]
+    else:
+        memories = [str(m).strip() for m in (memory_hint or ()) if str(m).strip()]
+    sys = build_system(cfg, state, memories, scene, None, speaker, social=social,
                        speaker_qq=speaker_qq, context=context)
     sys += "\n" + DECIDE_RULES.format()
     user = (
+        f"当前时间：{_now_clock()}\n"
         f"当前数值：饥饿={float(state.get('hunger', 60)):.0f} 精力={float(state.get('energy', 80)):.0f} "
         f"心情={float(state.get('mood', 70)):.0f} 亲密度={float(state.get('bond', 5)):.0f} "
         f"阶段={stage} 连续被忽略={int(float(state.get('ignored_streak', 0)))} "
         f"今日已主动={int(float(state.get('proactive_today', 0)))}次\n"
-        f"最近的事：{memory_hint or '没什么特别的'}\n"
-        "现在决定下一件事，只输出 JSON。"
+        "请结合上方带时间的记忆与最新连续对话决定下一件事（已完成的事不得再当待办追问，提到日期或周末前必须核对当前星期），只输出 JSON。"
     )
     recent = [{"role": row["role"], "content": f"[{_format_ts(row['ts'])}] {row['content']}"}
               for row in history or [] if row["role"] in ("assistant", "user")]
