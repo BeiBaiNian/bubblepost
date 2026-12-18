@@ -4,6 +4,23 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 
+PAGE_SIZE = 30
+PAGE_SIZES = (10, 20, 30, 50, 100)
+
+
+def memory_page_size(params: dict[str, list[str]]) -> int:
+    raw = (params.get("page_size") or [""])[0]
+    return next((n for n in PAGE_SIZES if str(n) == raw), PAGE_SIZE)
+
+
+def memory_list_params(params: dict[str, list[str]]) -> dict[str, str]:
+    """每页条数只用于导航，不参与筛选或跨页勾选的标识。"""
+    values = read_memory_filters(params)
+    if "page_size" in params:
+        values["page_size"] = str(memory_page_size(params))
+    return values
+
+
 KIND_NAMES = {
     "summary": "浓缩记忆", "chat": "聊天", "sticker": "表情包", "feed": "喂食", "rest": "休息",
     "study": "学习", "play": "玩耍", "diary": "日记", "say": "主动发言",

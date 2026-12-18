@@ -18,6 +18,8 @@ from bubblepost_pet.admin import AdminServer
 from bubblepost_pet.config import Config
 from bubblepost_pet.store import Store
 
+BROWSER = "--browser" in sys.argv
+
 
 class FixtureModel:
     mock = False
@@ -25,11 +27,12 @@ class FixtureModel:
 
     def __init__(self):
         self.calls = 0
+        self.summary = "虚构偏好 <月刊>"
 
     def chat(self, messages, **kwargs):
         rows = json.loads(messages[1]["content"])
         self.calls += 1
-        return json.dumps({"summary": "虚构偏好 <月刊>"})
+        return json.dumps({"summary": self.summary})
 
 
 class PanelTest(unittest.TestCase):
@@ -95,7 +98,7 @@ class PanelTest(unittest.TestCase):
 
     def test_all_pages_preview_review_confirm_and_replay(self):
         self.assertEqual(self.request("/prepare", {})[0], 409)
-        self.query += "&conv=private:0"
+        self.query += "&conv=private:0&page_size=10"
         status, url, body = self.request("/prepare", {})
         self.assertEqual(status, 200)
         self.assertIn("当前筛选结果（含所有页）</b> · 18 条", body)
@@ -119,13 +122,129 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(status, 200)
             query = parse_qs(urlsplit(url).query)
             self.assertEqual((query["kind"], query["page"]), (["chat"], ["2"]))
+            self.assertEqual(query["page_size"], ["10"])
             self.assertIn("已用 1 条新记忆替换 18 条原记忆", result)
             self.assertEqual(self.store.memory_count(), 20)
         self.assertIn("修订后的月刊", self.store.recall("月刊", 100, conv="private:0"))
 
+    def test_target_validation_retry_and_long_preview(self):
+        status, url, body = self.request("/prepare", {"ids": [1, 3]})
+        self.assertEqual(status, 200)
+        self.assertIn("智能推荐", body)
+        self.assertIn("原文 ", body)
+        draft = parse_qs(urlsplit(url).query)["draft"][0]
+        for invalid in ("", "-1", "0", "2001", "2.5", ["300", "500"], "9" * 200):
+            self.assertEqual(self.request("/generate", {"draft": draft, "target_chars": invalid})[0], 409)
+        self.assertEqual(self.model.calls, 0)
+
+        def generate(target):
+            self.assertEqual(self.request("/generate", {"draft": draft, "target_chars": target})[0], 200)
+            deadline = time.monotonic() + 5
+            while self.admin.compression.get(draft)["status"] == "running" and time.monotonic() < deadline:
+                time.sleep(.01)
+            with self.opener.open(url) as response:
+                return response.read().decode()
+
+        self.model.summary = ""
+        failed = generate(680)
+        self.assertIn("重新生成预览", failed)
+        self.assertIn('value="680"', failed)
+        self.model.summary = "偏" * 501
+        ready = generate(500)
+        self.assertIn(self.model.summary, ready)
+        self.assertIn("超出目标", ready)
+        self.assertIn("目标 500 字", ready)
+        for action in ("/review", "/confirm"):
+            self.assertEqual(self.request(action, {"draft": draft, "text": "字" * 2001})[0], 409)
+        self.assertEqual(self.store.memory_count(), 37)
+        self.assertIn("501 字", self.request("/review", {"draft": draft, "text": self.model.summary})[2])
+        self.assertEqual(self.request("/confirm", {"draft": draft, "text": self.model.summary})[0], 200)
+        self.assertIn(self.model.summary, self.store.recall("偏", 100, conv="private:0"))
+        with self.opener.open(self.base + "/memory?token=fictional-panel&kind=summary") as response:
+            listing = response.read().decode()
+            self.assertIn("全文 501 字", listing)
+            self.assertNotIn(self.model.summary, listing)
+
+    @unittest.skipUnless(BROWSER, "使用 --browser 检查浏览器")
+    def test_browser_page_selection_and_target(self):
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="chrome" if sys.platform == "win32" else None)
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_default_timeout(6000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            base = self.base + "/memory?" + urlencode({"token": self.cfg.admin_token, "kind": "chat"})
+            page.goto(base)
+            all_box = page.get_by_role("checkbox", name="全选本页")
+            all_box.check()
+            self.assertEqual(page.locator(".mem-cb:checked").count(), 30)
+            self.assertIn("多个会话", page.locator("#memory-selection-hint").inner_text())
+            self.assertTrue(page.locator("#memory-compress").is_disabled())
+            page.get_by_role("button", name="清空勾选").click()
+            self.assertEqual(page.locator(".mem-cb:checked").count(), 0)
+            page.goto(base + "&conv=private%3A0")
+            size = page.locator("#memory-page-size")
+            size.select_option("10")
+            page.wait_for_url("**page_size=10")
+            self.assertEqual(page.locator(".mem-cb").count(), 10)
+            self.assertIn("全部筛选结果", page.locator("#memory-compress").inner_text())
+            all_box.check()
+            page.get_by_role("link", name="下一页").click()
+            self.assertEqual(page.locator(".mem-cb:checked").count(), 0)
+            self.assertTrue(page.locator("#memory-delete").is_disabled())
+            all_box.check()
+            self.assertIn("已选 18 条", page.locator("#memory-count").inner_text())
+            all_box.uncheck()
+            self.assertIn("已选 10 条", page.locator("#memory-count").inner_text())
+            page.locator(".mem-cb").first.check()
+            size.select_option("20")
+            page.wait_for_url("**page_size=20")
+            self.assertEqual(page.locator(".mem-cb:checked").count(), 11)
+            self.assertTrue(all_box.evaluate("el => el.indeterminate"))
+            page.goto(base + "&conv=private%3A0")
+            page.wait_for_url("**page_size=20")
+            self.assertEqual(page.locator(".mem-cb:checked").count(), 11)
+            page.locator("#memory-compress").click()
+            self.assertIn("11 条记忆", page.locator(".compression-card").inner_text())
+            target = page.locator("#target-chars")
+            recommended = int(target.input_value())
+            page.get_by_role("button", name="精简", exact=True).click()
+            self.assertLess(int(target.input_value()), recommended)
+            page.get_by_role("button", name="详细保留").click()
+            self.assertGreater(int(target.input_value()), recommended)
+            target.fill("5")
+            page.get_by_role("button", name="生成预览").click()
+            summary = page.locator("#summary-text")
+            summary.wait_for(timeout=10000)
+            self.assertIn("超出目标", page.locator("#summary-hint").inner_text())
+            summary.fill("鱼🐟")
+            self.assertIn("2 字 · 缩减", page.locator("#summary-count").inner_text())
+            summary.fill("鱼" * 2001)
+            self.assertFalse(summary.evaluate("el => el.checkValidity()"))
+            summary.fill("鱼" * 1999 + "🐟")
+            self.assertTrue(summary.evaluate("el => el.checkValidity()"))
+            page.get_by_role("button", name="取消本次压缩").click()
+            page.wait_for_selector("#memory-selection")
+            self.assertEqual(size.input_value(), "20")
+            self.assertEqual(self.store.memory_count(), 37)
+            # 第 1 页全选后，第 2 页只勾选并删除一条，不能让跨页的 ids 混入删除表单。
+            page.set_viewport_size({"width": 1280, "height": 720})
+            page.goto(base + "&conv=private%3A0&page_size=10")
+            all_box.check()
+            page.get_by_role("link", name="下一页").click()
+            page.locator(".mem-cb").first.check()
+            self.assertIn("已选 11 条", page.locator("#memory-count").inner_text())
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.get_by_role("button", name="删除本页选中").click()
+            page.get_by_text("共 17 条", exact=True).wait_for()
+            self.assertEqual(self.store.memory_count(), 36)
+            self.assertEqual(size.input_value(), "10")
+            self.assertFalse(errors)
+            browser.close()
+
+    @unittest.skipUnless(BROWSER, "使用 --browser 检查浏览器")
     def test_browser(self):
-        if not BROWSER:
-            self.skipTest("使用 --browser 检查浏览器")
         from playwright.sync_api import sync_playwright
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel="chrome" if sys.platform == "win32" else None)
@@ -161,7 +280,6 @@ class PanelTest(unittest.TestCase):
             browser.close()
 
 
-BROWSER = "--browser" in sys.argv
 if __name__ == "__main__":
     if BROWSER:
         sys.argv.remove("--browser")

@@ -142,6 +142,14 @@ class BrainUnavailable(RuntimeError):
     """本次没有得到可用的模型回答。消息可供管理员排查。"""
 
 
+class BrainIncomplete(BrainUnavailable):
+    """正文为空或达到输出上限，可增加预算重试。"""
+
+
+class BrainTimeout(BrainUnavailable):
+    """连接或读取模型响应超时。"""
+
+
 class _UnsupportedResponseFormat(BrainUnavailable):
     pass
 
@@ -161,13 +169,13 @@ class Brain:
         self.last_usage: dict[str, Any] = {}
 
     # ---------------- HTTP ----------------
-    def _post(self, payload: dict[str, Any], target: ModelTarget) -> dict[str, Any]:
+    def _post(self, payload: dict[str, Any], target: ModelTarget, *, timeout: int | None = None) -> dict[str, Any]:
         url = f"{target.base_url}/chat/completions"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         for attempt in range(3):
             try:
                 req = api_request(self.cfg, target, url, body)
-                with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout if timeout is not None else self.cfg.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 with e:
@@ -178,11 +186,16 @@ class Brain:
                         if (("response_format" in detail or "json_object" in detail)
                                 and any(word in detail for word in unsupported)):
                             raise _UnsupportedResponseFormat("网关不接受 JSON 输出格式") from e
+                if timeout is not None and e.code in (408, 504):
+                    raise BrainTimeout("模型网关超时") from e
                 if attempt == 2 or e.code not in (429, 500, 502, 503, 504):
                     hint = {401: "，请检查 API Key", 403: "，请检查模型权限",
                             404: "，请检查接口地址和模型名", 429: "，请检查限流或额度"}
                     raise BrainUnavailable(f"模型接口返回 HTTP {e.code}{hint.get(e.code, '')}") from e
             except (OSError, http.client.HTTPException) as e:
+                # 已单独设置长等待时间的任务，超时后交还调用方，避免连续等待三次。
+                if timeout is not None and isinstance(getattr(e, "reason", e), TimeoutError):
+                    raise BrainTimeout("模型请求超时") from e
                 if attempt == 2:
                     raise BrainUnavailable("模型连接失败或超时，请检查网络和接口地址") from e
             except ValueError as e:
@@ -196,6 +209,8 @@ class Brain:
         max_tokens: int | None = None,
         temperature: float | None = None,
         json_mode: bool = False,
+        timeout: int | None = None,
+        require_complete: bool = False,
         purpose: str = "chat",
         conv: str = "",
         scene: str = "",
@@ -218,10 +233,10 @@ class Brain:
 
         meta = {"purpose": purpose, "conv": conv, "scene": scene}
         mt = self.cfg.max_tokens if max_tokens is None else max_tokens
-        text = self._request(build(mt), meta, target)
+        text = self._request(build(mt), meta, target, timeout=timeout, require_complete=require_complete)
         if not text:
             # 推理模型可能把预算全花在 reasoning 上，加预算再要一次
-            text = self._request(build(min(4096, max(mt * 3, 1200))), meta, target)
+            text = self._request(build(min(4096, max(mt * 3, 1200))), meta, target, timeout=timeout)
         if not text:
             raise BrainUnavailable("模型没有返回可用的回答正文")
         return text
@@ -320,14 +335,16 @@ class Brain:
                            and part.get("type") == "text" and isinstance(part.get("text"), str)).strip()
         return content.strip() if isinstance(content, str) else ""
 
-    def _request(self, payload: dict[str, Any], meta: dict[str, str], target: ModelTarget) -> str:
+    def _request(self, payload: dict[str, Any], meta: dict[str, str], target: ModelTarget, *,
+                 timeout: int | None = None, require_complete: bool = False) -> str:
         at = time.time()
+        options = {} if timeout is None else {"timeout": timeout}
         try:
-            data = self._post(payload, target)
+            data = self._post(payload, target, **options)
         except _UnsupportedResponseFormat:
             # 有些 OpenAI 兼容网关不支持 response_format，降级重试一次
             payload.pop("response_format", None)
-            data = self._post(payload, target)
+            data = self._post(payload, target, **options)
         if not isinstance(data, dict) or "choices" not in data:
             raise BrainUnavailable("模型响应缺少 choices 字段")
         try:
@@ -337,7 +354,19 @@ class Brain:
         except (TypeError, ValueError, OverflowError, AttributeError):
             usage = {}
         self._emit_usage(usage, meta)
-        return self._extract(data)
+        text = self._extract(data)
+        if require_complete:
+            # 有些兼容网关不提供结束原因，此时仍由调用方校验完整的 JSON。
+            choices = data["choices"]
+            choice = choices[0] if isinstance(choices, list) and choices else {}
+            reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+            if reason in ("length", "max_tokens", "max_output_tokens"):
+                raise BrainIncomplete("模型达到输出上限")
+            if reason not in (None, "stop", "end_turn"):
+                raise BrainUnavailable("模型未正常结束输出")
+            if not text:
+                raise BrainIncomplete("模型未返回正文")
+        return text
 
 
 # --------------------------------------------------------------------------

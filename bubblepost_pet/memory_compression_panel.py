@@ -5,8 +5,8 @@ import html
 import time
 from urllib.parse import urlencode
 
-from .memory_compression import MAX_SOURCES, MAX_SUMMARY, CompressionError, summary_text
-from .memory_filter import memory_kind_label, memory_where, read_memory_filters
+from .memory_compression import MAX_SOURCES, MAX_SUMMARY, CompressionError, recommended_chars, summary_text
+from .memory_filter import memory_list_params, memory_where, read_memory_filters
 
 
 def _h(value):
@@ -33,6 +33,13 @@ def _sources(rows):
             f'<pre class="memory-detail-text">{_h(row["text"])}</pre></details>'
         )
     return "".join(entries)
+
+
+def _change(before, after):
+    if not before or before == after:
+        return "字数不变" if before == after else f"增加 {after} 字"
+    direction = "缩减" if after < before else "增加"
+    return f"{direction} {abs(before - after) * 100 / before:.1f}%"
 
 
 class CompressionPanel:
@@ -71,7 +78,16 @@ class CompressionPanel:
             raise CompressionError("当前范围没有记忆。")
         page = params.get("page", ["1"])[0]
         selection = "勾选的记忆" if ids else "当前筛选结果（含所有页）"
-        return self.service.prepare(rows, {**filters, "page": page, "selection": selection})
+        return self.service.prepare(rows, {**memory_list_params(params), "page": page, "selection": selection})
+
+    def generate(self, draft_id, form):
+        values = form.get("target_chars")
+        if values is None:  # 兼容已经打开的旧表单
+            self.service.start(draft_id)
+            return
+        if len(values) != 1 or not values[0].isascii() or not values[0].isdigit() or len(values[0]) > 4:
+            raise CompressionError(f"目标字数须为 1 至 {MAX_SUMMARY} 的整数")
+        self.service.start(draft_id, int(values[0]))
 
     def _form(self, action, draft_id, contents, params=None):
         url = self.url("/memory/compress/" + action, **(params or {}))
@@ -79,43 +95,77 @@ class CompressionPanel:
                 + _hidden("draft", draft_id) + contents + '</form>')
 
     def _group_title(self, group):
-        return (_h(self.conv_label(group["conv"])) + " · " + _h(memory_kind_label(group["kind"]))
-                + f' <small class="muted">({_h(group["scope"])})</small>')
+        sources = group["sources"]
+        first, last = (time.strftime("%Y-%m-%d", time.localtime(r["ts"])) for r in (sources[0], sources[-1]))
+        dates = first if first == last else f"{first} 至 {last}"
+        return f'{_h(self.conv_label(group["conv"]))} · {dates}'
+
+    def _settings(self, draft):
+        group, = draft["groups"]
+        before = sum(len(row["text"]) for row in group["sources"])
+        suggested = recommended_chars(group["sources"])
+        target = group.get("target_chars", suggested)
+        presets = (("精简", max(1, suggested * 2 // 3)), ("智能推荐", suggested),
+                   ("详细保留", max(1, min(before, MAX_SUMMARY, suggested * 3 // 2))))
+        buttons = "".join(
+            f'<button type="button" class="btn-outline btn-sm" data-target="{value}">{label}</button>'
+            for label, value in presets if label == "智能推荐" or value != suggested
+        )
+        submit = "重新生成预览" if draft["status"] == "failed" else "生成预览"
+        return self._form("generate", draft["id"], f"""
+<div class="compression-settings" data-before="{before}">
+  <div class="compression-presets">{buttons}</div>
+  <div class="compression-target">
+    <label for="target-chars">目标上限</label>
+    <input id="target-chars" name="target_chars" type="number" inputmode="numeric"
+           min="1" max="{MAX_SUMMARY}" value="{target}" required> 字
+    <span class="muted" id="target-change">按目标{_change(before, target)}</span>
+  </div>
+  <p class="muted">推荐上限 {suggested} 字，可手动调整。内容简单时模型可以写得更短，保存上限为 {MAX_SUMMARY} 字。</p>
+  <button>{submit}</button>
+</div>""")
 
     def show(self, draft):
         groups, context = draft["groups"], draft["context"]
         draft_id, status = draft["id"], draft["status"]
         back = f'<a class="btn btn-outline" href="{_h(self.list_url(draft))}">返回记忆列表</a>'
         cancel = self._form("cancel", draft_id, '<button class="btn-outline">取消本次压缩</button>')
-        if status == "prepared":
-            count = sum(len(g["sources"]) for g in groups)
-            group_list = "".join(f'<li>{self._group_title(g)} · {len(g["sources"])} 条</li>' for g in groups)
+        if status in ("prepared", "failed"):
+            group, = groups
+            count = len(group["sources"])
+            before = sum(len(row["text"]) for row in group["sources"])
+            error = f'<p class="flash" role="alert">{_h(draft["error"])}</p>' if status == "failed" else ""
             actions = []
-            if draft["model"]:
-                actions.append(self._form("generate", draft_id, '<button>生成预览</button>'))
             if context.get("conv") and context["selection"] == "勾选的记忆":
                 filters = {k: v for k, v in context.items() if k != "selection"}
                 actions.append(self._form("prepare", "", '<button class="btn-outline">改用当前筛选结果（含所有页）</button>',
                                           filters))
             model = _h(draft["model"]) if draft["model"] else "未配置。请设置 OPENCODE_API_KEY 或 DEEPSEEK_API_KEY 后重新加载服务。"
-            return (f'<div class="card"><h2 class="card-title">压缩范围</h2>'
-                    f'<p><b>{_h(context["selection"])}</b> · {count} 条记忆</p><p>模型 · {model}</p>'
-                    f'<ul class="compression-groups">{group_list}</ul>'
-                    '<p class="muted">生成预览会把所有选中的原文交给当前模型，浓缩为一条记忆。你可先编辑，确认后才会替换原文。</p>'
+            settings = self._settings(draft) if draft["model"] else ""
+            return (f'<div class="card compression-card"><h2 class="card-title">压缩范围</h2>{error}'
+                    f'<p><b>{_h(context["selection"])}</b> · {count} 条记忆 · 原文 {before} 字</p>'
+                    f'<p>{self._group_title(group)}</p><p class="muted">模型 · {model}</p>'
+                    '<p class="muted">生成预览会把所有选中的原文交给当前模型，浓缩为一条记忆。可先编辑，确认后才会替换原文。</p>'
+                    f'{settings}'
                     f'<div class="toolbar">{"".join(actions)}{cancel}{back}</div></div>')
         if status == "running":
             return ('<div class="card" data-compression-pending><h2 class="card-title">正在生成预览</h2>'
-                    '<p role="status">模型正在提炼一条记忆，本页会自动更新。</p>'
+                    '<p role="status">模型正在提炼记忆，本页会自动更新。若输出被截断，会自动重试一次。</p>'
                     f'<div class="toolbar"><a class="btn" href="{_h(self.url("/memory/compress", draft=draft_id))}">'
                     f'刷新进度</a>{cancel}{back}</div></div>')
         if status == "ready":
             group, = groups
             rows = group["sources"]
             before = sum(len(r["text"]) for r in rows)
-            preview = f"""<section class="card"><h2 class="card-title">浓缩预览 · {self._group_title(group)}</h2>
-<p>{len(rows)} 条 / {before} 字 → 1 条</p>
-<label for="summary-text">编辑浓缩记忆（最多 {MAX_SUMMARY} 字）</label>
-<textarea name="text" id="summary-text" rows="8" maxlength="{MAX_SUMMARY}" required>{_h(group["summary"])}</textarea>
+            after = len(group["summary"])
+            target = group.get("target_chars") or recommended_chars(rows)
+            preview = f"""<section class="card compression-card"><h2 class="card-title">浓缩预览</h2>
+<p>{self._group_title(group)}</p>
+<p>{len(rows)} 条 / {before} 字 → 1 条 / <b id="summary-count">{after} 字 · {_change(before, after)}</b></p>
+<label for="summary-text">编辑浓缩记忆 <span class="muted">目标 {target} 字，最多 {MAX_SUMMARY} 字</span></label>
+<textarea name="text" id="summary-text" rows="8" data-before="{before}" data-target="{target}"
+          data-max="{MAX_SUMMARY}" aria-describedby="summary-hint" required>{_h(group["summary"])}</textarea>
+<p id="summary-hint" class="muted" role="status">{"正文超出目标，可编辑或保留完整内容。" if after > target else ""}</p>
 <details><summary>核对 {len(rows)} 条原文</summary>{_sources(rows)}</details>
 <button>核对替换</button></section>"""
             return self._form("review", draft_id, preview) + f'<div class="toolbar">{cancel}{back}</div>'
@@ -124,24 +174,23 @@ class CompressionPanel:
             message = f'已用 {result["inserted"]} 条新记忆替换 {result["removed"]} 条原记忆。'
         else:
             message = draft.get("error") or {
-                "failed": "生成失败，请返回重新生成预览。", "expired": "草稿已过期，请重新生成预览。",
+                "expired": "草稿已过期，请重新生成预览。",
                 "cancelled": "已取消本次压缩。", "conflict": "来源已变动，请重新生成预览。",
             }.get(status, "草稿已失效。")
-        retry = ""
-        if status == "failed":
-            retry = self._form("generate", draft_id, "<button>重新生成预览</button>") + cancel
         return (f'<div class="card"><h2 class="card-title">压缩记忆</h2><p>{_h(message)}</p>'
-                f'<div class="toolbar">{retry}{back}</div></div>')
+                f'<div class="toolbar">{back}</div></div>')
 
     def review(self, draft, text):
         if draft["status"] != "ready":
             raise CompressionError("请先生成有效预览")
         text = summary_text(text)
         group, = draft["groups"]
+        before = sum(len(row["text"]) for row in group["sources"])
         submit = self._form("confirm", draft["id"], _hidden("text", text)
                             + '<button class="btn-danger">确认替换</button>')
         preview_url = self.url("/memory/compress", draft=draft["id"])
         return (f'<div class="card"><h2 class="card-title">将用 1 条替换 {len(group["sources"])} 条</h2>'
+                f'<p>原文 {before} 字 → {len(text)} 字 · {_change(before, len(text))}</p>'
                 f'<p>{self._group_title(group)}</p><pre class="memory-detail-text">{_h(text)}</pre>'
                 f'<div class="toolbar">{submit}<a class="btn btn-outline" href="{_h(preview_url)}">返回预览</a>'
                 '</div></div>')

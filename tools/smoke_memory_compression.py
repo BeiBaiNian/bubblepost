@@ -1,6 +1,7 @@
 """记忆压缩临时库回归，全部使用虚构记忆和固定模型，不读取运行数据。"""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import sys
@@ -8,10 +9,14 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+from urllib.error import URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bubblepost_pet.memory_compression import CompressionError, MemoryCompression
+from bubblepost_pet.brain import Brain, BrainIncomplete
+from bubblepost_pet.config import Config
+from bubblepost_pet.memory_compression import MAX_SUMMARY, CompressionError, MemoryCompression, recommended_chars
 from bubblepost_pet.store import Store
 
 
@@ -79,7 +84,7 @@ class CompressionTest(unittest.TestCase):
         self.assertTrue(options["json_mode"])
         self.assertEqual(options["conv"], "private:a")
         self.assertEqual(data["groups"][0]["summary"], "喜爱虚构的月刊")
-        for text in ("", "   ", "很" * 401, None):
+        for text in ("", "   ", "很" * (MAX_SUMMARY + 1), None):
             with self.assertRaises(CompressionError):
                 self.service.confirm(draft, text)
         self.assertEqual(self.service.confirm(draft, "手工修订"), {"removed": 100, "inserted": 1})
@@ -132,13 +137,118 @@ class CompressionTest(unittest.TestCase):
     def test_invalid_model_output(self):
         self.row()
         self.row()
-        for bad in ("", {}, {"summary": []}, {"summary": " "}, {"summary": "甲"*401},
+        for bad in ("", {}, {"summary": []}, {"summary": " "}, {"summary": "甲" * (MAX_SUMMARY + 1)},
                     {"summary": "\ud800"}, {"proposals": []}, {"summary": "x", "ids": [1]}):
             self.model.respond = lambda rows: bad
             draft = self.prepare()
             self.generate(draft, "failed")
             with self.assertRaises(CompressionError):
                 self.service.confirm(draft, "无效")
+        self.assertEqual(len(self.sources()), 2)
+
+    def test_size_estimate_and_soft_target(self):
+        for i in range(50):
+            self.row(text=f"记忆{i} " + "原文" * 90)
+        rows = self.sources()
+        estimate = recommended_chars(rows)
+        self.assertTrue(400 < estimate < MAX_SUMMARY)
+        self.assertLess(recommended_chars(rows[:5]), estimate)
+        self.assertLess(recommended_chars([rows[0]] * 50), estimate)
+        self.assertGreater(estimate, recommended_chars([{"text": "".join(r["text"] for r in rows)}]))
+        draft = self.prepare()
+        for invalid in (0, -1, 2001, 4.5, True):
+            with self.assertRaises(CompressionError):
+                self.service.start(draft, invalid)
+        self.model.respond = lambda rows: {"summary": "甲" * 401}
+        self.service.start(draft, 350)
+        group, = self.wait_status(draft, "ready")["groups"]
+        self.assertEqual(len(group["summary"]), 401)
+        self.assertEqual(group["target_chars"], 350)
+        messages, options = self.model.calls[0]
+        self.assertIn("350 字", messages[0]["content"])
+        self.assertEqual(len(json.loads(messages[1]["content"])), 50)
+        self.assertEqual(options["max_tokens"], 2048)
+        self.assertEqual(self.sources(), rows)
+        # 转义后的 JSON 可以超过原先的 8192 字符限制。
+        self.model.respond = lambda rows: json.dumps({"summary": "鱼" * 2000})
+        draft = self.prepare()
+        self.service.start(draft, 2000)
+        self.wait_status(draft, "ready")
+        self.assertTrue(2048 < self.model.calls[-1][1]["max_tokens"] < 8192)
+        self.service.confirm(draft, "鱼" * 1998 + "\r\n尾")
+        self.assertEqual(self.sources()[0]["text"], "鱼" * 1998 + "\n尾")
+
+    def test_length_stop_retries_once_and_accounts_for_both_calls(self):
+        for _ in range(2):
+            self.row()
+        brain = Brain(Config(api_key="fixture", timeout=13, memory_compression_timeout=197))
+        self.service = MemoryCompression(self.store, brain)
+        usage = []
+        brain.usage_hook = lambda u, meta: usage.append((u["completion_tokens"], meta["purpose"]))
+
+        def response(reason, text):
+            choice = {"message": {"content": text}, "finish_reason": reason}
+            return io.BytesIO(json.dumps({"choices": [choice], "usage": {"completion_tokens": 80}}).encode())
+
+        # 即使 JSON 已闭合，模型显式报告截断时也不能进入 ready。
+        cut = '{"summary":"只说了半句"}'
+        ok = '{"summary":"完整。"}'
+        with patch("urllib.request.urlopen", side_effect=[
+                response("length", cut), response("stop", ok), response("stop", "普通聊天")]) as send:
+            draft = self.prepare()
+            self.service.start(draft, 2000)
+            group, = self.wait_status(draft, "ready")["groups"]
+            self.assertEqual(group["summary"], "完整。")
+            self.assertEqual(usage, [(80, "memory_compression")] * 2)
+            self.assertEqual(brain.chat([]), "普通聊天")
+            self.assertEqual([call.kwargs["timeout"] for call in send.call_args_list], [197, 197, 13])
+            first, retry, _ = [json.loads(call.args[0].data) for call in send.call_args_list]
+            self.assertEqual(first["messages"], retry["messages"])
+            self.assertLess(first["max_tokens"], retry["max_tokens"])
+            self.assertEqual(retry["max_tokens"], 8192)
+        for reason, text in (("length", cut), ("max_tokens", ""), (None, '{"summary":"断句')):
+            with patch("urllib.request.urlopen", side_effect=lambda *a, **k: response(reason, text)) as send:
+                failed = self.generate(self.prepare(), "failed")
+                self.assertEqual(send.call_count, 2)
+                self.assertIn("完整摘要", failed["error"])
+                self.assertEqual(failed["groups"][0]["summary"], "")
+        with patch("urllib.request.urlopen", return_value=response("content_filter", cut)) as send:
+            self.generate(self.prepare(), "failed")
+            send.assert_called_once()
+        self.assertEqual(len(self.sources()), 2)
+
+    def test_timeout_does_not_wait_three_times(self):
+        self.row()
+        self.row()
+        self.service = MemoryCompression(self.store, Brain(Config(api_key="fixture")))
+        for error in (TimeoutError(), URLError(TimeoutError())):
+            with patch("urllib.request.urlopen", side_effect=error) as send:
+                draft = self.prepare()
+                self.service.start(draft, 700)
+                failed = self.wait_status(draft, "failed")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.kwargs["timeout"], 180)
+                self.assertIn("超时", failed["error"])
+                self.assertEqual(failed["groups"][0]["target_chars"], 700)
+        self.assertEqual(len(self.sources()), 2)
+
+    def test_retry_rechecks_quota_and_cancellation(self):
+        self.row()
+        self.row()
+        for cancel in (False, True):
+            draft = self.prepare()
+
+            def interrupted(rows):
+                if cancel:
+                    self.service.cancel(draft)
+                else:
+                    self.guard = True
+                raise BrainIncomplete("截断")
+
+            self.guard = False
+            self.model.respond = interrupted
+            self.generate(draft, "cancelled" if cancel else "failed")
+        self.assertEqual(len(self.model.calls), 2)
         self.assertEqual(len(self.sources()), 2)
 
     def test_model_quota_and_expiry(self):

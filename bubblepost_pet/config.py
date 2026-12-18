@@ -150,6 +150,7 @@ class Config:
     temperature: float = 0.95
     max_tokens: int = 900
     timeout: int = 60
+    memory_compression_timeout: int = 180
     session_id: str = ""
     opencode_api_key: str = field(default="", repr=False)
     opencode_base_url: str = OPENCODE_URL
@@ -349,6 +350,7 @@ class Config:
             temperature=_float("LLM_TEMPERATURE", 0.95),
             max_tokens=_int("LLM_MAX_TOKENS", 420),
             timeout=_int("LLM_TIMEOUT", 60),
+            memory_compression_timeout=max(1, _int("MEMORY_COMPRESSION_TIMEOUT", 180)),
             session_id=os.environ.get("LLM_SESSION_ID", "").strip() or _default_session(),
             pet_name=os.environ.get("PET_NAME", "").strip() or PROJECT_NAME,
             owner_name=os.environ.get("OWNER_NAME", "爸爸").strip() or "爸爸",

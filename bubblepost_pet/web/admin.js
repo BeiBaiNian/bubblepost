@@ -8,62 +8,142 @@ function setTheme(light) {
 function toggleTheme() {
   const light = !document.body.classList.contains("light");
   setTheme(light);
-  localStorage.setItem("theme", light ? "light" : "dark");
+  try { localStorage.setItem("theme", light ? "light" : "dark"); } catch { /* 仅本页 */ }
 }
-setTheme(localStorage.getItem("theme") === "light");
+try { setTheme(localStorage.getItem("theme") === "light"); } catch { setTheme(false); }
 
-function toggleAll(input) {
-  for (const checkbox of document.querySelectorAll(".mem-cb")) checkbox.checked = input.checked;
-  input.dispatchEvent(new Event("change", {bubbles: true}));
+const memoryPageSize = document.getElementById("memory-page-size");
+if (memoryPageSize) {
+  const key = "memory-page-size";
+  const url = new URL(location.href);
+  // App WebView 关闭了 Cookie，优先沿用链接里的条数，首次进入时恢复本机偏好。
+  if (!url.searchParams.has("page_size")) {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved !== memoryPageSize.dataset.default && [...memoryPageSize.options].some(o => o.value === saved)) {
+        url.searchParams.set("page_size", saved);
+        location.replace(url);
+      }
+    } catch { /* 禁用存储时仍可用链接翻页。 */ }
+  }
+  memoryPageSize.addEventListener("change", () => {
+    try { localStorage.setItem(key, memoryPageSize.value); } catch { /* 仅本次 */ }
+    memoryPageSize.form.submit();
+  });
 }
 
 const memoryForm = document.querySelector("#batchForm[data-selection]");
 if (memoryForm) {
-  const key = "memory-selection-" + memoryForm.dataset.selection;
-  const bar = document.getElementById("memory-selection");
+  const key = "memory-selection-v2-" + memoryForm.dataset.selection;
+  const max = Number(memoryForm.dataset.max);
+  const filtered = Number(memoryForm.dataset.filtered);
   const boxes = [...memoryForm.querySelectorAll(".mem-cb")];
-  const all = memoryForm.querySelector("thead input");
-  let selected = new Set();
-  try {
-    selected = new Set(JSON.parse(sessionStorage.getItem(key) || "[]"));
-  } catch { /* WebView 禁用存储时仍可勾选本页。 */ }
-  function updateSelection() {
+  const all = document.getElementById("memory-select-all");
+  const clear = document.getElementById("memory-clear");
+  const compress = document.getElementById("memory-compress");
+  const remove = document.getElementById("memory-delete");
+  const countLabel = document.getElementById("memory-count");
+  const hint = document.getElementById("memory-selection-hint");
+  let selected = new Map();
+  function restoreSelection() {
+    try {
+      selected = new Map(JSON.parse(sessionStorage.getItem(key) || "[]"));
+    } catch { /* 禁用存储时仍可勾选本页。 */ }
     for (const box of boxes) box.checked = selected.has(box.value);
+    updateSelection();
+  }
+  function updateSelection() {
+    for (const box of boxes) {
+      if (box.checked) selected.set(box.value, box.dataset.session);
+      else selected.delete(box.value);
+    }
     const count = boxes.filter(box => box.checked).length;
+    all.disabled = !boxes.length;
     all.checked = count > 0 && count === boxes.length;
     all.indeterminate = count > 0 && !all.checked;
-    bar.hidden = !selected.size;
-    bar.querySelector("span").textContent = "待浓缩 " + selected.size + " 条（本页 " + count + " 条）";
+    clear.disabled = !selected.size;
+    remove.disabled = !count;
+    countLabel.textContent = `已选 ${selected.size} 条 · 本页 ${count} 条`;
+    const sessions = new Set(selected.values());
+    const total = selected.size || filtered;
+    const label = !selected.size && filtered ? "浓缩全部筛选结果" : "浓缩为一条";
+    compress.textContent = total ? `${label}（${total}）` : label;
+    compress.setAttribute("aria-label", label);
+    compress.disabled = total < 2 || total > max || sessions.size > 1 || sessions.has("");
+    if (sessions.has("")) hint.textContent = "请先确认老数据的会话归属。";
+    else if (sessions.size > 1) hint.textContent = "已选多个会话，请只勾选同一会话的记忆。";
+    else if (total > max) hint.textContent = `每次最多浓缩 ${max} 条，请减少勾选或缩小筛选范围。`;
+    else if (total === 1) hint.textContent = "至少需要 2 条记忆才能浓缩。";
+    else hint.textContent = "";
     try {
       if (selected.size) sessionStorage.setItem(key, JSON.stringify([...selected]));
       else sessionStorage.removeItem(key);
     } catch { /* 仅保留内存中的选择。 */ }
   }
-  updateSelection();
-  memoryForm.addEventListener("change", () => {
-    for (const box of boxes) {
-      if (box.checked) selected.add(box.value);
-      else selected.delete(box.value);
-    }
+  restoreSelection();
+  window.addEventListener("pageshow", event => { if (event.persisted) restoreSelection(); });
+  all.addEventListener("change", () => {
+    for (const box of boxes) box.checked = all.checked;
     updateSelection();
   });
-  bar.querySelector("button").onclick = () => { selected.clear(); updateSelection(); };
+  for (const box of boxes) box.addEventListener("change", updateSelection);
+  clear.onclick = () => {
+    selected.clear();
+    for (const box of boxes) box.checked = false;
+    updateSelection();
+  };
   let compressing = false;
   memoryForm.addEventListener("submit", event => {
-    compressing = event.submitter?.formAction.includes("/memory/compress/");
-    if (compressing && (selected.size > 100 || selected.size === 1)) {
-      event.preventDefault();
-      bar.querySelector("span").textContent = "已选 " + selected.size + " 条，请选择 2 至 100 条";
-      return;
-    }
+    compressing = event.submitter === compress;
     try { sessionStorage.removeItem(key); } catch { /* 无存储权限。 */ }
   });
   memoryForm.addEventListener("formdata", event => {
     if (!compressing) return;
     event.formData.delete("ids");
-    for (const id of selected) event.formData.append("ids", id);
+    for (const id of selected.keys()) event.formData.append("ids", id);
     compressing = false;
   });
+}
+
+function sizeChange(before, after) {
+  if (before === after) return "字数不变";
+  if (!before) return `增加 ${after} 字`;
+  const ratio = (Math.abs(before - after) * 100 / before).toFixed(1);
+  return (after < before ? "缩减 " : "增加 ") + ratio + "%";
+}
+
+const settings = document.querySelector(".compression-settings");
+if (settings) {
+  const target = document.getElementById("target-chars");
+  const presets = settings.querySelectorAll("[data-target]");
+  function updateTarget() {
+    for (const button of presets) button.setAttribute("aria-pressed", button.dataset.target === target.value);
+    document.getElementById("target-change").textContent = target.validity.valid
+      ? "按目标" + sizeChange(Number(settings.dataset.before), target.valueAsNumber)
+      : `请填写 1 至 ${target.max} 的整数`;
+  }
+  for (const button of presets) button.onclick = () => {
+    target.value = button.dataset.target;
+    updateTarget();
+  };
+  target.addEventListener("input", updateTarget);
+  updateTarget();
+}
+
+const summaryText = document.getElementById("summary-text");
+if (summaryText) {
+  function updateSummary() {
+    // 与 Python len 一样按 Unicode 码点计数，避免截掉含表情的完整句子。
+    const count = [...summaryText.value.trim()].length;
+    const {before, target, max} = summaryText.dataset;
+    const error = !count ? "请填写浓缩正文。" : count > Number(max) ? `正文过长，请精简至 ${max} 字以内。` : "";
+    summaryText.setCustomValidity(error);
+    document.getElementById("summary-count").textContent = count + " 字 · " + sizeChange(Number(before), count);
+    document.getElementById("summary-hint").textContent =
+      error || (count > Number(target) ? "正文超出目标，可编辑或保留完整内容。" : "");
+  }
+  summaryText.addEventListener("input", updateSummary);
+  updateSummary();
 }
 
 const contentSelection = document.getElementById("content-selection");

@@ -38,19 +38,18 @@ from .content_store import CONTENT_PAGE_SIZE, item_version
 from .content_auth import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES, AuthError
 from .content_service import normalize_source
 from .conversation import chat_route, onebot_key, short_key
-from .memory_compression import CompressionError, MemoryCompression
+from .memory_compression import MAX_SOURCES, CompressionError, MemoryCompression
 from .memory_compression_panel import CompressionPanel
 from .life import CUSTOM_COMMAND_FIELDS, STICKER_EXT, parse_custom_commands
 from .llm import ModelError, list_models
 from .llm_panel import balance_view, channels, deepseek_page, model_card
-from .memory_filter import KIND_NAMES, memory_kind_label, memory_where, read_memory_filters
+from .memory_filter import (KIND_NAMES, PAGE_SIZE, PAGE_SIZES, memory_kind_label, memory_list_params,
+                            memory_page_size, memory_where, read_memory_filters)
 from .social import SocialConfig, SocialError
 from .social_panel import parse_social_form, render_social_page
 from .store import Store, scope_of
 from .session_governance import organize
 from .qq_security import origin as qq_origin, request_origin, secure_request, password_request_allowed
-
-PAGE_SIZE = 30
 
 BUILTIN_COMMANDS = [
     ("加餐加餐", "喂食", "饥饿 +10（可调）"),
@@ -660,8 +659,7 @@ class AdminServer:
                     self._send("记忆库未连接", 503)
                     return
                 service = panel.service
-                location = panel.url("/memory", **read_memory_filters(params),
-                                     page=params.get("page", ["1"])[0])
+                location = "/memory?" + self._memory_qs(params)
                 try:
                     if action == "prepare":
                         draft_id = panel.prepare(params, form)
@@ -674,7 +672,7 @@ class AdminServer:
                             self._send(self._page("压缩记忆", panel.show(draft)))
                             return
                         if action == "generate":
-                            service.start(draft_id)
+                            panel.generate(draft_id, form)
                         elif action == "review":
                             self._send(self._page("压缩记忆", panel.review(draft, form.get("text", [""])[0])))
                             return
@@ -1019,7 +1017,7 @@ class AdminServer:
                     self._send_json({"ok": False, "error": "验证处理失败，请返回 QQ 页查询状态"}, 400)
 
             def _memory_qs(self, params, page=None):
-                filters = read_memory_filters(params)
+                filters = memory_list_params(params)
                 return urllib.parse.urlencode(dict(filters, page=page or _memory_page(params),
                                                    token=outer.cfg.admin_token))
 
@@ -1028,11 +1026,21 @@ class AdminServer:
                     return [r["kind"] for r in outer.store.db.execute(
                         "SELECT DISTINCT kind FROM memory ORDER BY kind")]
 
-            def _record_links(self):
-                q = _esc(urllib.parse.urlencode({"token": outer.cfg.admin_token}))
+            def _record_links(self, size):
+                q = _esc(urllib.parse.urlencode({"token": outer.cfg.admin_token, "page_size": size}))
                 return (f"<p><a href='/memory?{q}'>长期记忆</a> · "
                         f"<a href='/memory/records?source=history&amp;{q}'>对话历史</a> · "
                         f"<a href='/memory/records?source=diary&amp;{q}'>日记</a></p>")
+
+            def _memory_size_control(self, path, filters, size):
+                hidden = "".join(f'<input type="hidden" name="{key}" value="{_esc(value)}">'
+                                 for key, value in dict(filters, token=outer.cfg.admin_token).items())
+                options = "".join(f'<option value="{n}"{" selected" if n == size else ""}>{n} 条</option>'
+                                  for n in PAGE_SIZES)
+                return (f'<form method="get" action="{path}" class="memory-size">{hidden}'
+                        f'<label for="memory-page-size">每页</label>'
+                        f'<select name="page_size" id="memory-page-size" data-default="{PAGE_SIZE}">{options}</select>'
+                        '<noscript><button class="btn-sm">应用</button></noscript></form>')
 
             def _review_form(self, table, record):
                 if not record.get("pg_reviewable"):
@@ -1118,11 +1126,13 @@ class AdminServer:
                 if table not in titles:
                     self._send("404", 404)
                     return
-                total, page, rows = outer.store.admin_record_page(table, _memory_page(params), PAGE_SIZE)
-                pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                size = memory_page_size(params)
+                total, page, rows = outer.store.admin_record_page(table, _memory_page(params), size)
+                pages = max(1, (total + size - 1) // size)
                 body = [f"<div class='card'><div class='card-title'>{titles[table]}</div>",
-                        f"<p class='muted'>存储位置：{_esc(outer.store.storage_label)}</p>", self._record_links(),
-                        f"<p>共 {total} 条 · 第 {page}/{pages} 页</p>"]
+                        f"<p class='muted'>存储位置：{_esc(outer.store.storage_label)}</p>", self._record_links(size),
+                        f"<div class='toolbar'><span>共 {total} 条 · 第 {page}/{pages} 页</span>",
+                        self._memory_size_control("/memory/records", {"source": table}, size), "</div>"]
                 for row in rows:
                     record = dict(row)
                     when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["ts"]))
@@ -1135,43 +1145,50 @@ class AdminServer:
                                 f"{self._review_form(table, record)}</details>")
                 for label, target in (("上一页", page-1), ("下一页", page+1)):
                     if 1 <= target <= pages:
-                        q = urllib.parse.urlencode(dict(source=table, page=target, token=outer.cfg.admin_token))
+                        q = urllib.parse.urlencode(dict(source=table, page=target, page_size=size, token=outer.cfg.admin_token))
                         body.append(f" <a class='btn btn-outline' href='/memory/records?{_esc(q)}'>{label}</a>")
                 self._send(self._page(titles[table], "".join(body) + "</div>"))
 
             def _memory(self, params):
-                fam = getattr(outer.cfg, "family", {}) or {}
+                size = memory_page_size(params)
                 filters = read_memory_filters(params)
                 conv = filters.get("conv", "")
                 kind = filters.get("kind", "")
                 where, args = memory_where(filters)
                 with outer.store._lock:
                     if not filters:
-                        total, page, rows = outer.store.admin_record_page("memory", _memory_page(params), PAGE_SIZE)
+                        total, page, rows = outer.store.admin_record_page("memory", _memory_page(params), size)
                     else:
                         total = outer.store.db.execute("SELECT count(*) FROM memory" + where, args).fetchone()[0]
-                        page = min(_memory_page(params), max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE))
+                        page = min(_memory_page(params), max(1, (total + size - 1) // size))
                         rows = outer.store.db.execute(
                             "SELECT * FROM memory" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
-                            [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                            [*args, size, (page - 1) * size],
                         ).fetchall()
-                    total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                    total_pages = max(1, (total + size - 1) // size)
                     scopes = outer.store.memory_scopes()
                     kinds = self._memory_kinds()
                 q = _esc(self._memory_qs(params, page))
                 trs = []
                 for r in rows:
                     detail_link = f"/memory/detail?id={r['id']}&amp;{q}"
+                    preview = _esc(r["text"][:100])
+                    if len(r["text"]) > 100:
+                        preview += f'… <small class="muted">（全文 {len(r["text"])} 字）</small>'
+                    # 浏览器仅需判断会话是否相同，无需将会话号写入跨页勾选缓存。
+                    session = "" if r["scope"] == "legacy" else hashlib.sha256(
+                        json.dumps([outer.panel_csrf, r["scope"], r["conv"]]).encode()).hexdigest()[:16]
                     trs.append(
                         f"<tr>"
-                        f"<td class='mem-select'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}' aria-label='选择记忆 {r['id']}'></td>"
+                        f"<td class='mem-select'><input type='checkbox' class='mem-cb' name='ids' value='{r['id']}' "
+                        f"data-session='{session}' aria-label='选择记忆 {r['id']}'></td>"
                         f"<td class='mem-time muted'>{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))}</td>"
                         f"<td class='mem-conv'>{_esc(outer.conv_label(r['conv']))}</td>"
                         f"<td class='mem-kind'><span class='chip chip-cyan'>{_esc(memory_kind_label(r['kind']))}</span></td>"
-                        f"<td class='mem-text'>{_esc(r['text'][:100])}{'...' if len(r['text']) > 100 else ''}</td>"
+                        f"<td class='mem-text'>{preview}</td>"
                         f"<td class='col-action'><a href='{detail_link}' class='btn btn-outline btn-sm memory-detail-link'>查看详情</a></td></tr>"
                     )
-                pager_html = _build_pager(page, total_pages, filters, outer.cfg.admin_token)
+                pager_html = _build_pager(page, total_pages, memory_list_params(params), outer.cfg.admin_token)
                 conversations = list(dict.fromkeys(r["conv"] for r in scopes))
                 if conv and conv not in conversations:
                     conversations.append(conv)
@@ -1199,12 +1216,15 @@ class AdminServer:
                 flash_html = f"<div class='flash' role='status'>{_esc(flash)}</div>" if flash else ""
 
                 body = f"""
-{flash_html}<div class="card"><div class="card-title">记忆管理</div>
+{flash_html}<div class="card"><div class="memory-heading"><div class="card-title">记忆管理</div>
+<button class="btn btn-sm" onclick="openModal('addModal')">添加记忆</button></div>
 <p class="muted">存储位置：{_esc(outer.store.storage_label)}</p>
-{self._record_links()}
+<div class="memory-navigation">{self._record_links(size)}
 <button type="button" class="btn-outline filter-toggle" aria-expanded="false" aria-controls="memory-filters" onclick="const f=document.getElementById('memory-filters');f.classList.toggle('show');this.setAttribute('aria-expanded',f.classList.contains('show'))">筛选与搜索</button>
+</div>
 <form method="get" action="/memory" class="filter-bar" id="memory-filters">
 <input type="hidden" name="token" value="{_esc(outer.cfg.admin_token)}">
+<input type="hidden" name="page_size" value="{size}">
 <input type="hidden" name="scope" value="{_esc(filters.get('scope', ''))}">
 <div class="field"><label for="conv-type">会话范围</label><select id="conv-type" name="type">{type_opts}</select></div>
 <div class="field"><label for="filter-conv">会话</label><select id="filter-conv" name="conv">{conv_opts}</select></div>
@@ -1214,23 +1234,28 @@ class AdminServer:
 <div class="field"><label for="mem-search">搜索内容</label><input id="mem-search" type="text" name="q" value="{_esc(filters.get('q', ''))}" placeholder="关键词..."></div>
 <div class="field"><label>&nbsp;</label><button type="submit" class="filter-btn">搜索</button></div>
 </form>
-<div class="toolbar">
+<div class="toolbar memory-pages">
 <span class="chip chip-violet">共 {total} 条</span>
 <span class="muted">第 {page}/{total_pages} 页</span>
-<span class="spacer"></span>
-<button class="btn btn-sm" onclick="openModal('addModal')">添加记忆</button>
+{self._memory_size_control("/memory", filters, size)}
 </div>
-<p class="muted">同一筛选条件下可跨页勾选 2 至 100 条，浓缩为一条。筛选单个会话后不勾选，可直接浓缩全部筛选结果。</p>
+<p class="muted">可跨页勾选同一会话的 2 至 {MAX_SOURCES} 条记忆。筛选单个会话后，也可浓缩全部筛选结果。</p>
 <form method="post" action="/memory/batch-delete?{q}" id="batchForm"
+ data-max="{MAX_SOURCES}" data-filtered="{total if conv and conv != 'legacy' else 0}"
  data-selection="{hashlib.sha256((outer.panel_csrf + json.dumps(filters, sort_keys=True)).encode()).hexdigest()}">
-<div class="toolbar" id="memory-selection" hidden><span role="status"></span>
-<button class="btn-outline btn-sm" type="button">清空勾选</button></div>
+<div class="toolbar" id="memory-selection">
+<label><input type="checkbox" id="memory-select-all">全选本页</label>
+<span class="muted" id="memory-count" role="status"></span>
+<button class="btn-outline btn-sm" id="memory-clear" type="button">清空勾选</button>
+<button class="btn btn-sm" id="memory-compress" type="submit" aria-describedby="memory-count memory-selection-hint"
+ formaction="/memory/compress/prepare?{q}">浓缩为一条</button>
+<span id="memory-selection-hint" role="status"></span>
+</div>
 <input type="hidden" name="csrf" value="{_esc(outer.panel_csrf)}">
-<table class="memory-table"><thead><tr><th class="mem-select"><input type="checkbox" onclick="toggleAll(this)" title="全选" aria-label="全选记忆"></th><th>时间</th><th>会话</th><th>记忆类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
+<table class="memory-table"><thead><tr><th class="mem-select">选择</th><th>时间</th><th>会话</th><th>记忆类型</th><th>内容</th><th>操作</th></tr></thead><tbody>{''.join(trs) or '<tr class="memory-empty"><td colspan=6 class=muted>暂无记录</td></tr>'}</tbody></table>
 <div class="toolbar" style="margin-top:14px;margin-bottom:0">
-<button class="btn btn-sm" type="submit" formaction="/memory/compress/prepare?{q}">浓缩为一条</button>
 {maintenance}
-<button class="btn-danger btn-sm" type="submit" onclick="return confirm('确认删除本页选中的记忆？')">删除本页选中</button>
+<button class="btn-danger btn-sm" id="memory-delete" type="submit" onclick="return confirm('确认删除本页选中的记忆？')">删除本页选中</button>
 <span class="spacer"></span>
 {pager_html}
 </div>

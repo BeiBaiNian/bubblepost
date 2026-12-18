@@ -112,6 +112,30 @@ class MemoryAdminTest(unittest.TestCase):
         self.assertEqual(returned_query, query)
         self.assertIn(f"共 {PAGE_SIZE + 1} 条", after)
 
+    def test_page_size_validation_and_navigation(self):
+        for i in range(103):
+            self.store.add_memory("chat", f"分页测试 {i}", conv="private:1")
+        for size in (10, 20, 30, 50, 100, 101, -1, "xxx", "9" * 80):
+            with self.subTest(size=size):
+                view, _ = self.fetch(self.memory(page_size=size))
+                expected = size if size in (10, 20, 30, 50, 100) else PAGE_SIZE
+                self.assertEqual(view.count("class='mem-cb'"), expected)
+                self.assertIn(f'<option value="{expected}" selected>', view)
+        view, _ = self.fetch(self.memory(page_size=50, kind="chat", q="分页"))
+        self.assertEqual(view.count("class='mem-cb'"), 50)
+        next_link = html.unescape(re.search(r"<a href='([^']+)'>下一页</a>", view)[1])
+        second, query = self.fetch(next_link)
+        self.assertEqual(query["page_size"], ["50"])
+        self.assertEqual(query["page"], ["2"])
+        self.assertEqual(query["q"], ["分页"])
+        detail, detail_query = self.fetch(attribute_link(second, "href", "/memory/detail"))
+        self.assertEqual(detail_query["page_size"], ["50"])
+        edit, _ = self.fetch(attribute_link(detail, "href", "/memory/edit"))
+        self.assertIn("page_size=50", attribute_link(edit, "action", "/memory/update"))
+        end, _ = self.fetch(self.memory(page_size=50, kind="chat", page=999))
+        self.assertIn("第 3/3 页", end)
+        self.assertEqual(end.count("class='mem-cb'"), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
