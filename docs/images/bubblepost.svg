@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108" role="img" aria-labelledby="title">
+  <title id="title">泡泡来信 BubblePost</title>
+  <!-- Fish and bubbles from android/app/src/main/res/drawable/ic_launcher.xml -->
+  <rect width="108" height="108" rx="24" fill="#172026"/>
+  <path fill="#99D8C6" d="M25,54c0,-15 12,-27 29,-27 15,0 27,10 30,24l10,-8 -2,15 2,15 -12,-8c-5,12 -15,19 -28,19 -17,0 -29,-13 -29,-30z"/>
+  <path fill="#172026" d="M43,45a4,4 0,1 0,0.1 0z"/>
+  <path fill="#99D8C6" d="M78,20a7,7 0,1 0,0.1 0zM91,31a4,4 0,1 0,0.1 0z"/>
+</svg>
